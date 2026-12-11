@@ -1,10 +1,14 @@
-"""Tests for knowledge store."""
+"""Tests for KnowledgeStore security, search ranking, and approval workflow."""
+
+from __future__ import annotations
 
 import os
 import tempfile
+from pathlib import Path
 
 import pytest
 
+from query_agent.assumptions import extract_assumptions
 from query_agent.knowledge.store import KnowledgeStore
 
 
@@ -19,148 +23,227 @@ def store(knowledge_dir):
     return KnowledgeStore(knowledge_dir)
 
 
-class TestKnowledgeStore:
+class TestFilesystemSecurity:
+    @pytest.mark.parametrize(
+        "bad_domain",
+        ["../../etc", "../outside", "/tmp/evil", "sales/nested", "a\\b", "_staging", ".hidden", ""],
+    )
+    def test_propose_rejects_path_traversal_domain(self, store, bad_domain):
+        with pytest.raises(ValueError):
+            store.propose("term_mapping", bad_domain, "bad", "content")
+
+    @pytest.mark.parametrize("bad_domain", ["../../etc", "../outside", "/tmp/evil", "_validation"])
+    def test_save_active_rejects_path_traversal_domain(self, store, bad_domain):
+        with pytest.raises(ValueError):
+            store.save_active("term_mapping", bad_domain, "bad", "content")
+
+    def test_approve_rejects_paths_outside_staging(self, store, tmp_path):
+        outside_file = tmp_path / "outside.md"
+        outside_file.write_text("---\ntype: gotcha\ndomain: sales\n---\n# Outside\n\nSecret\n")
+
+        with pytest.raises(ValueError, match="escapes allowed directory"):
+            store.approve(str(outside_file))
+        # Outside file must remain untouched
+        assert outside_file.exists()
+
+    def test_approve_rejects_relative_traversal(self, store):
+        with pytest.raises(ValueError, match="escapes allowed directory"):
+            store.approve("../../etc/passwd")
+
+    def test_reject_refuses_paths_outside_staging(self, store, tmp_path):
+        victim = tmp_path / "important.txt"
+        victim.write_text("do not delete")
+
+        with pytest.raises(ValueError, match="escapes allowed directory"):
+            store.reject(str(victim))
+        assert victim.exists()
+
+    def test_reject_refuses_relative_traversal(self, store):
+        with pytest.raises(ValueError, match="escapes allowed directory"):
+            store.reject("../domains/something.md")
+
+    def test_invalid_entry_type_rejected(self, store):
+        with pytest.raises(ValueError, match="Unsupported entry_type"):
+            store.save_active("not_a_real_type", "sales", "Bad type", "Content")
+        with pytest.raises(ValueError, match="Unsupported entry_type"):
+            store.propose("not_a_real_type", "sales", "Bad type", "Content")
+
+
+class TestApprovalAndDirectWorkflows:
     def test_init_creates_dirs(self, knowledge_dir):
         KnowledgeStore(knowledge_dir)
         assert os.path.isdir(os.path.join(knowledge_dir, "_staging"))
         assert os.path.isdir(os.path.join(knowledge_dir, "_validation"))
         assert os.path.isdir(os.path.join(knowledge_dir, "domains"))
 
-    def test_propose_creates_file(self, store, knowledge_dir):
+    def test_save_active_writes_directly_and_is_searchable(self, store):
+        filepath = store.save_active(
+            entry_type="term_mapping",
+            domain="commerce",
+            title="Gross Merchandise Value",
+            content="GMV is SUM(order_total) from sales.orders.",
+            tables=["sales.orders"],
+        )
+        assert os.path.exists(filepath)
+        assert "/domains/commerce/" in filepath
+        assert store.list_staged() == []
+
+        results = store.search("Gross Merchandise Value")
+        assert len(results) == 1
+        assert results[0].status == "active"
+
+    def test_staged_entries_do_not_leak_into_search_before_approval(self, store):
         filepath = store.propose(
             entry_type="term_mapping",
             domain="sales",
-            title="rides table",
-            content="The primary rides table is sales.orders.",
+            title="Active Orders Definition",
+            content="Orders with status = 'completed' in sales.orders.",
             tables=["sales.orders"],
         )
         assert os.path.exists(filepath)
         assert "_staging" in filepath
-        assert filepath.endswith(".md")
 
-    def test_propose_and_search(self, store):
-        store.propose(
-            entry_type="term_mapping",
-            domain="sales",
-            title="rides means orders",
-            content="The primary rides table is sales.orders.",
-            tables=["sales.orders"],
-        )
-        results = store.search("rides")
-        assert len(results) >= 1
-        assert any("rides" in r.title.lower() for r in results)
+        # Must NOT appear in search or default get() while staged
+        assert store.search("Active Orders") == []
+        assert store.search("sales.orders") == []
+        assert store.get() == []
+        assert len(store.get(include_staged=True)) == 1
+        assert len(store.list_staged()) == 1
 
-    def test_propose_and_approve(self, store, knowledge_dir):
-        filepath = store.propose(
-            entry_type="term_mapping",
-            domain="sales",
-            title="test entry",
-            content="Test content.",
-            tables=["test.table"],
-        )
+        # Once approved, becomes searchable
         dest = store.approve(filepath)
         assert os.path.exists(dest)
-        assert "domains/sales/" in dest
         assert not os.path.exists(filepath)
+        assert "/domains/sales/" in dest
+
+        results = store.search("Active Orders")
+        assert len(results) == 1
+        assert results[0].title == "Active Orders Definition"
+        assert results[0].status == "active"
+
+    def test_same_day_slug_collision_does_not_overwrite(self, store):
+        p1 = store.save_active("gotcha", "sales", "Orders Gotcha", "First note", ["sales.orders"])
+        p2 = store.save_active("gotcha", "sales", "Orders Gotcha", "Second note", ["sales.orders"])
+        assert p1 != p2
+        assert Path(p1).exists()
+        assert Path(p2).exists()
+        assert "First note" in Path(p1).read_text()
+        assert "Second note" in Path(p2).read_text()
+
+        s1 = store.propose("gotcha", "sales", "Staged Note", "Draft 1")
+        s2 = store.propose("gotcha", "sales", "Staged Note", "Draft 2")
+        assert s1 != s2
+        assert len(store.list_staged()) == 2
+
+        approved = store.approve_all()
+        assert len(approved) == 2
+        assert len(set(approved)) == 2
 
     def test_propose_and_reject(self, store):
-        filepath = store.propose(
-            entry_type="term_mapping",
-            domain="sales",
-            title="bad entry",
-            content="This should be rejected.",
-        )
+        filepath = store.propose("term_mapping", "sales", "Bad Entry", "Should be deleted")
         assert os.path.exists(filepath)
         store.reject(filepath)
         assert not os.path.exists(filepath)
-
-    def test_list_staged(self, store):
-        store.propose("term_mapping", "sales", "entry 1", "Content 1")
-        store.propose("gotcha", "vehicle", "entry 2", "Content 2")
-        staged = store.list_staged()
-        assert len(staged) == 2
-
-    def test_search_empty(self, store):
-        results = store.search("nonexistent")
-        assert results == []
-
-    def test_get_by_domain(self, store):
-        store.propose("term_mapping", "sales", "market entry", "Content", ["t1"])
-        store.propose("term_mapping", "vehicle", "vehicle entry", "Content", ["t2"])
-        # Approve both
-        staged = store.list_staged()
-        for entry in staged:
-            store.approve(entry.filepath)
-
-        sales_entries = store.get(domain="sales")
-        assert len(sales_entries) >= 1
-
-    def test_get_by_type(self, store):
-        store.propose("term_mapping", "sales", "mapping entry", "Content")
-        store.propose("gotcha", "sales", "gotcha entry", "Content")
-        # Both are staged, so they should be findable
-        entries = store.get(entry_type="term_mapping")
-        assert any(e.entry_type == "term_mapping" for e in entries)
-
-    def test_approve_by_title(self, store):
-        store.propose("term_mapping", "sales", "rides table info", "Content")
-        store.propose("gotcha", "sales", "rides gotcha", "Content")
-        destinations = store.approve_by_title("rides")
-        assert len(destinations) == 2
         assert store.list_staged() == []
 
+    def test_approve_by_title(self, store):
+        store.propose("term_mapping", "sales", "orders table info", "Content 1")
+        store.propose("gotcha", "sales", "orders gotcha", "Content 2")
+        store.propose("gotcha", "billing", "invoice gotcha", "Content 3")
+
+        destinations = store.approve_by_title("orders")
+        assert len(destinations) == 2
+        assert len(store.list_staged()) == 1
+
     def test_approve_by_title_no_match(self, store):
-        store.propose("term_mapping", "sales", "rides table", "Content")
+        store.propose("term_mapping", "sales", "orders table", "Content")
         with pytest.raises(FileNotFoundError):
             store.approve_by_title("nonexistent")
 
-    def test_approve_all(self, store):
-        store.propose("term_mapping", "sales", "entry 1", "Content")
-        store.propose("gotcha", "vehicle", "entry 2", "Content")
-        destinations = store.approve_all()
-        assert len(destinations) == 2
-        assert store.list_staged() == []
-
     def test_approve_all_empty(self, store):
-        destinations = store.approve_all()
-        assert destinations == []
+        assert store.approve_all() == []
 
-    def test_update_entry(self, store):
-        store.propose("term_mapping", "sales", "rides info", "Old content")
-        store.approve_all()
-        filepath = store.update_entry("rides info", "New updated content")
+    def test_update_and_deprecate(self, store):
+        store.save_active("term_mapping", "sales", "Orders Info", "Old content", ["sales.orders"])
+        filepath = store.update_entry("Orders Info", "Updated content")
         assert os.path.exists(filepath)
-        # Verify content was updated
-        results = store.search("rides info")
-        assert any("New updated content" in r.body for r in results)
+        results = store.search("Updated content")
+        assert len(results) == 1
 
-    def test_update_entry_not_found(self, store):
+        # Deprecate removes from search
+        store.deprecate("Orders Info")
+        assert store.search("Orders Info") == []
+        assert len(store.get(include_deprecated=True)) == 1
+
+    def test_update_entry_ambiguous_and_not_found(self, store):
         with pytest.raises(FileNotFoundError):
-            store.update_entry("nonexistent", "Content")
-
-    def test_update_entry_ambiguous(self, store):
-        store.propose("term_mapping", "sales", "rides info A", "Content A")
-        store.propose("term_mapping", "sales", "rides info B", "Content B")
-        store.approve_all()
+            store.update_entry("missing", "x")
+        store.save_active("gotcha", "sales", "Order Rule A", "A")
+        store.save_active("gotcha", "sales", "Order Rule B", "B")
         with pytest.raises(ValueError, match="Multiple entries"):
-            store.update_entry("rides info", "New content")
+            store.update_entry("Order Rule", "C")
 
-    def test_deprecate(self, store):
-        store.propose("term_mapping", "sales", "old pattern", "Outdated content")
-        store.approve_all()
-        filepath = store.deprecate("old pattern")
-        assert os.path.exists(filepath)
-        # Deprecated entries should not appear in search
-        results = store.search("old pattern")
-        assert len(results) == 0
 
-    def test_deprecate_not_found(self, store):
-        with pytest.raises(FileNotFoundError):
-            store.deprecate("nonexistent")
+class TestGuardrailMetadataAndSearchRanking:
+    def test_guardrail_frontmatter_roundtrip_and_assumptions_integration(self, store):
+        staged = store.propose(
+            entry_type="gotcha",
+            domain="analytics",
+            title="Events Partitioning",
+            content="Always filter analytics.events by event_date and tenant_id.",
+            tables=["analytics.events"],
+            partition_by=["event_date"],
+            required_filters=["tenant_id"],
+            columns=["event_id", "event_date", "tenant_id"],
+        )
+        store.approve(staged)
 
-    def test_search_exact_table_scores_higher(self, store):
-        store.propose("term_mapping", "sales", "general rides overview", "Rides info", ["sales.order_summary"])
-        store.propose("column_semantic", "sales", "orders schema", "Schema details", ["sales.orders"])
+        entries = store.get(domain="analytics")
+        assert len(entries) == 1
+        entry = entries[0]
+        assert entry.partition_by == ["event_date"]
+        assert entry.required_filters == ["tenant_id"]
+        assert entry.columns == ["event_id", "event_date", "tenant_id"]
+
+        rules = store.get_table_rules()
+        assumptions = extract_assumptions(
+            "SELECT count(*) FROM prod.analytics.events",
+            knowledge_tables=store.get_known_tables(),
+            table_rules=rules,
+        )
+        assert any("event_date" in w for w in assumptions.warnings)
+        assert any("tenant_id" in w for w in assumptions.warnings)
+
+    def test_search_ranking_prioritizes_table_and_title_matches(self, store):
+        store.save_active(
+            "term_mapping",
+            "sales",
+            "General Sales Overview",
+            "Mentions orders casually in passing.",
+            ["sales.order_summary"],
+        )
+        store.save_active(
+            "column_semantic",
+            "sales",
+            "Orders Schema Details",
+            "Core line-item details.",
+            ["sales.orders"],
+        )
+        store.save_active(
+            "gotcha",
+            "billing",
+            "Billing Refunds",
+            "Refund logic for invoices.",
+            ["billing.refunds"],
+        )
+
         results = store.search("sales.orders")
-        # The entry with exact table match should rank first
-        assert results[0].title == "orders schema"
+        assert len(results) >= 1
+        assert results[0].title == "Orders Schema Details"
+
+        domain_results = store.search("billing")
+        assert domain_results[0].domain == "billing"
+
+    def test_search_empty(self, store):
+        assert store.search("nonexistent") == []
+        assert store.search("   ") == []

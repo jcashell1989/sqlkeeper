@@ -39,6 +39,24 @@ def rules_from_entries(entries: Iterable[object]) -> list[TableRule]:
     rules: list[TableRule] = []
     for entry in entries:
         meta = getattr(entry, "metadata", None) or {}
+        # Support per-table rules dict (used by multi-table domain_catalog files)
+        per_table = meta.get("table_rules")
+        if isinstance(per_table, dict):
+            for tbl, cfg in per_table.items():
+                if not isinstance(cfg, dict):
+                    continue
+                p_by = _as_str_list(cfg.get("partition_by"))
+                r_flt = _as_str_list(cfg.get("required_filters"))
+                if tbl and (p_by or r_flt):
+                    rules.append(
+                        TableRule(
+                            table=str(tbl),
+                            partition_by=p_by,
+                            required_filters=r_flt,
+                        )
+                    )
+
+        # Support entry-level partition_by / required_filters applying to entry.tables
         tables = getattr(entry, "tables", None) or meta.get("tables") or []
         partition_by = _as_str_list(meta.get("partition_by"))
         required_filters = _as_str_list(meta.get("required_filters"))
