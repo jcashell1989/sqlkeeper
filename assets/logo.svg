@@ -5,127 +5,189 @@
     .accent { fill: #0D9488; }
     .pole { stroke: #1E293B; }
     .flag-stroke { stroke: #1E293B; }
-    .parapet { fill: #E6FAF7; }
     @media (prefers-color-scheme: dark) {
       .accent { fill: #14B8A6; }
       .pole { stroke: #E2E8F0; }
       .flag-stroke { stroke: #E2E8F0; }
-      .parapet { fill: #0F766E; }
     }
   </style>
 
   <defs>
-    <!-- Clip for cylinder body shading and doorway halo -->
-    <clipPath id="tower-body-clip">
-      <path d="M 58 106 L 198 106 L 198 220 A 70 17 0 0 1 58 220 Z" />
+    <!-- Inner archway clip for portcullis bars -->
+    <clipPath id="arch-interior-clip">
+      <path d="M 94 190 L 94 130 A 34 34 0 0 1 162 130 L 162 190 Z" />
     </clipPath>
-    <!-- Clip for front battlement wall shading -->
-    <clipPath id="crown-front-clip">
-      <path d="
-        M 48 80
-        L 62 84 L 62 94 A 78 16 0 0 0 80 98 L 80 88
-        A 78 16 0 0 0 100 91 L 100 101 A 78 16 0 0 0 118 102 L 118 92
-        A 78 16 0 0 0 138 92 L 138 102 A 78 16 0 0 0 156 101 L 156 91
-        A 78 16 0 0 0 176 88 L 176 98 A 78 16 0 0 0 194 94 L 194 84
-        L 208 80
-        L 208 108
-        A 80 18 0 0 1 48 108
-        Z" />
+    <!-- Clip for database cylinder shading -->
+    <clipPath id="db-body-clip">
+      <path d="M 106 151 L 150 151 L 150 185 A 22 6.5 0 0 1 106 185 Z" />
     </clipPath>
   </defs>
 
-  <!-- ==================== CYLINDER TOWER BODY ==================== -->
-  <path d="M 58 106 L 198 106 L 198 220 A 70 17 0 0 1 58 220 Z" fill="#FFFFFF" />
-
-  <!-- Subtle flat cel-shading -->
-  <g clip-path="url(#tower-body-clip)">
-    <rect x="160" y="100" width="42" height="145" fill="#CCFBF1" />
-    <rect x="58" y="100" width="12" height="145" fill="#E6FAF7" />
-  </g>
-
-  <!-- Groove 1 (upper emerald-teal database band) -->
+  <!-- ==================== OPEN HARDCOVER BOOK (BASE) ==================== -->
+  <!-- Emerald-teal outer hardcover binding -->
   <path class="accent ink" d="
-    M 58 136
-    A 70 17 0 0 0 198 136
-    L 198 148
-    A 70 17 0 0 1 58 148
-    Z" stroke-width="6" stroke-linejoin="round" />
+    M 44 174
+    L 212 174
+    L 233 227
+    Q 235 234 227 234
+    L 141 234
+    Q 138 240 128 240
+    Q 118 240 115 234
+    L 29 234
+    Q 21 234 23 227
+    Z" stroke-width="5.5" stroke-linejoin="round" />
 
-  <!-- Groove 2 (lower emerald-teal database band) -->
-  <path class="accent ink" d="
-    M 58 178
-    A 70 17 0 0 0 198 178
-    L 198 190
-    A 70 17 0 0 1 58 190
-    Z" stroke-width="6" stroke-linejoin="round" />
-
-  <!-- Outer cylinder silhouette stroke -->
+  <!-- Mint stacked page-edge block -->
   <path class="ink" d="
-    M 58 106
-    L 58 220
-    A 70 17 0 0 0 198 220
-    L 198 106" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" />
+    M 46 174
+    L 210 174
+    L 222 223
+    Q 175 212 128 226
+    Q 81 212 34 223
+    Z" fill="#CCFBF1" stroke-width="5" stroke-linejoin="round" />
 
-  <!-- ==================== ARCHED KEYHOLE DOORWAY ==================== -->
-  <!-- Halo clipped strictly inside cylinder so it never pokes below bottom arc -->
-  <g clip-path="url(#tower-body-clip)">
-    <path d="M 102 242 L 102 200 A 26 26 0 0 1 154 200 L 154 242 Z" fill="#FFFFFF" />
+  <!-- Top open white pages -->
+  <path class="ink" d="
+    M 50 170
+    L 206 170
+    L 218 207
+    Q 172 195 128 214
+    Q 84 195 38 207
+    Z" fill="#FFFFFF" stroke-width="5" stroke-linejoin="round" />
+
+  <!-- Curved page-stack edge lines -->
+  <path class="ink" d="M 39 215 Q 83 204 123 221" stroke-width="3" stroke-linecap="round" />
+  <path class="ink" d="M 217 215 Q 173 204 133 221" stroke-width="3" stroke-linecap="round" />
+
+  <!-- Center spine crease & wedge -->
+  <line class="ink" x1="128" y1="190" x2="128" y2="228" stroke-width="4.5" stroke-linecap="round" />
+  <polygon class="ink-fill" points="116,228 128,220 140,228 136,234 120,234" />
+
+  <!-- ==================== ARCH INTERIOR + PORTCULLIS + SQL DB ==================== -->
+  <!-- Bright interior fill so portcullis & DB stay crisp in both light & dark modes -->
+  <path d="M 92 186 L 92 130 A 36 36 0 0 1 164 130 L 164 186 Z" fill="#F0FDFA" />
+
+  <!-- Wrought-iron portcullis grille (clipped inside arch) -->
+  <g clip-path="url(#arch-interior-clip)">
+    <!-- Vertical bars with pointed tips -->
+    <g class="ink" stroke-width="4.2" stroke-linecap="round">
+      <line x1="104" y1="96" x2="104" y2="136" />
+      <line x1="116" y1="94" x2="116" y2="136" />
+      <line x1="128" y1="94" x2="128" y2="136" />
+      <line x1="140" y1="94" x2="140" y2="136" />
+      <line x1="152" y1="96" x2="152" y2="136" />
+    </g>
+    <!-- Horizontal crossbars -->
+    <line class="ink" x1="94" y1="113" x2="162" y2="113" stroke-width="4.2" />
+    <line class="ink" x1="94" y1="125" x2="162" y2="125" stroke-width="4.2" />
+    <!-- Pointed portcullis spikes -->
+    <polygon class="ink-fill" points="100.5,134 107.5,134 104,141" />
+    <polygon class="ink-fill" points="112.5,134 119.5,134 116,141" />
+    <polygon class="ink-fill" points="136.5,134 143.5,134 140,141" />
+    <polygon class="ink-fill" points="148.5,134 155.5,134 152,141" />
   </g>
-  <!-- Solid dark slate arched doorway -->
-  <path class="ink-fill" d="M 108 236 L 108 200 A 20 20 0 0 1 148 200 L 148 236 A 70 17 0 0 1 108 236 Z" />
-  <!-- Crisp keyhole cutout -->
-  <circle cx="128" cy="204" r="6.5" fill="#FFFFFF" />
-  <polygon points="124.5,208 131.5,208 134,227 122,227" fill="#FFFFFF" />
 
-  <!-- Re-stroke bottom arc cleanly across base -->
-  <path class="ink" d="M 58 220 A 70 17 0 0 0 198 220" stroke-width="6.5" stroke-linecap="round" />
-
-  <!-- ==================== BATTLEMENT CROWN ==================== -->
-  <!-- Back crenellated inner wall (teal interior visible behind parapet) -->
+  <!-- Emerald-teal keyhole shield centered on portcullis -->
   <path class="accent ink" d="
-    M 48 80
-    A 80 18 0 0 1 68 69 L 68 62 A 80 18 0 0 1 88 58 L 88 65
-    A 80 18 0 0 1 108 63 L 108 56 A 80 18 0 0 1 148 56 L 148 63
-    A 80 18 0 0 1 168 65 L 168 58 A 80 18 0 0 1 188 62 L 188 69
-    A 80 18 0 0 1 208 80
-    L 208 98
-    A 80 18 0 0 1 48 98
-    Z" stroke-width="6" stroke-linejoin="round" />
+    M 114 112
+    L 142 112
+    L 142 126
+    Q 142 136 128 142
+    Q 114 136 114 126
+    Z" stroke-width="4.2" stroke-linejoin="round" />
+  <circle class="ink-fill" cx="128" cy="122.5" r="3.5" />
+  <polygon class="ink-fill" points="126.2,124.5 129.8,124.5 131,134 125,134" />
 
-  <!-- Inner parapet floor -->
-  <ellipse class="ink parapet" cx="128" cy="87" rx="58" ry="12" stroke-width="5.5" />
+  <!-- Stacked SQL database cylinder guarded inside archway -->
+  <path d="M 106 151 L 150 151 L 150 185 A 22 6.5 0 0 1 106 185 Z" fill="#FFFFFF" />
+  <g clip-path="url(#db-body-clip)">
+    <rect x="134" y="148" width="18" height="46" fill="#99F6E4" />
+  </g>
+  <!-- Database tier dividers -->
+  <path class="ink" d="M 106 163 A 22 6.5 0 0 0 150 163" stroke-width="3.8" />
+  <path class="ink" d="M 106 174 A 22 6.5 0 0 0 150 174" stroke-width="3.8" />
+  <!-- Database outer silhouette & top lid -->
+  <path class="ink" d="M 106 151 L 106 185 A 22 6.5 0 0 0 150 185 L 150 151" stroke-width="4.2" stroke-linejoin="round" />
+  <ellipse class="ink" cx="128" cy="151" rx="22" ry="6.5" fill="#E6FAF7" stroke-width="4.2" />
 
-  <!-- Flagpole and pennant flag (clean clearance above back merlons) -->
-  <line class="pole" x1="128" y1="88" x2="128" y2="18" stroke-width="6" stroke-linecap="round" />
-  <polygon class="accent flag-stroke" points="128,20 172,34 128,48" stroke-width="5.5" stroke-linejoin="round" />
+  <!-- ==================== FORTRESS GATEHOUSE ==================== -->
+  <!-- Flagpole and waving emerald-teal flag -->
+  <line class="pole" x1="128" y1="52" x2="128" y2="14" stroke-width="5.2" stroke-linecap="round" />
+  <path class="accent flag-stroke" d="
+    M 128 17
+    C 141 13, 152 24, 168 20
+    C 162 29, 150 38, 128 36
+    Z" stroke-width="4.5" stroke-linejoin="round" />
 
-  <!-- Front crenellated battlement wall -->
+  <!-- Gatehouse main facade & twin pillars (around arched opening) -->
   <path d="
-    M 48 80
-    L 62 84 L 62 94 A 78 16 0 0 0 80 98 L 80 88
-    A 78 16 0 0 0 100 91 L 100 101 A 78 16 0 0 0 118 102 L 118 92
-    A 78 16 0 0 0 138 92 L 138 102 A 78 16 0 0 0 156 101 L 156 91
-    A 78 16 0 0 0 176 88 L 176 98 A 78 16 0 0 0 194 94 L 194 84
-    L 208 80
-    L 208 108
-    A 80 18 0 0 1 48 108
+    M 66 76
+    L 190 76
+    L 190 186
+    L 164 186
+    L 164 130
+    A 36 36 0 0 0 92 130
+    L 92 186
+    L 66 186
     Z" fill="#FFFFFF" />
 
-  <!-- Subtle flat cel-shading on crown -->
-  <g clip-path="url(#crown-front-clip)">
-    <rect x="166" y="75" width="46" height="55" fill="#CCFBF1" />
-    <rect x="48" y="75" width="14" height="55" fill="#E6FAF7" />
-  </g>
+  <!-- Flat cel-shading on right wall & inner left pillar -->
+  <rect x="174" y="76" width="16" height="110" fill="#CCFBF1" />
+  <rect x="82" y="130" width="10" height="56" fill="#CCFBF1" />
+  <rect x="66" y="76" width="124" height="8" fill="#CCFBF1" />
 
-  <!-- Crisp outline of front battlement wall -->
+  <!-- Gatehouse facade outline -->
   <path class="ink" d="
-    M 48 80
-    L 62 84 L 62 94 A 78 16 0 0 0 80 98 L 80 88
-    A 78 16 0 0 0 100 91 L 100 101 A 78 16 0 0 0 118 102 L 118 92
-    A 78 16 0 0 0 138 92 L 138 102 A 78 16 0 0 0 156 101 L 156 91
-    A 78 16 0 0 0 176 88 L 176 98 A 78 16 0 0 0 194 94 L 194 84
-    L 208 80
-    L 208 108
-    A 80 18 0 0 1 48 108
-    Z" stroke-width="6.5" stroke-linejoin="round" />
+    M 66 76
+    L 190 76
+    L 190 186
+    L 164 186
+    L 164 130
+    A 36 36 0 0 0 92 130
+    L 92 186
+    L 66 186
+    Z" stroke-width="5.5" stroke-linejoin="round" />
+
+  <!-- Architectural outer arch ring -->
+  <path class="ink" d="M 84 130 A 44 44 0 0 1 172 130" stroke-width="4.5" stroke-linecap="round" />
+
+  <!-- Keystone at crown of arch -->
+  <polygon class="ink" points="121,83 135,83 133,97 123,97" fill="#FFFFFF" stroke-width="4.2" stroke-linejoin="round" />
+
+  <!-- Pillar mid-capitals -->
+  <rect class="ink" x="61" y="130" width="35" height="9" rx="2" fill="#E6FAF7" stroke-width="4.5" stroke-linejoin="round" />
+  <rect class="ink" x="160" y="130" width="35" height="9" rx="2" fill="#E6FAF7" stroke-width="4.5" stroke-linejoin="round" />
+
+  <!-- Pillar plinth bases resting on the open book -->
+  <rect class="ink" x="61" y="177" width="35" height="10" rx="2" fill="#E6FAF7" stroke-width="4.5" stroke-linejoin="round" />
+  <rect class="ink" x="160" y="177" width="35" height="10" rx="2" fill="#E6FAF7" stroke-width="4.5" stroke-linejoin="round" />
+
+  <!-- Crenellated gatehouse battlement top -->
+  <path d="
+    M 56 48
+    L 74 48 L 74 58 L 88 58 L 88 48
+    L 106 48 L 106 58 L 119 58 L 119 48
+    L 137 48 L 137 58 L 150 58 L 150 48
+    L 168 48 L 168 58 L 182 58 L 182 48
+    L 200 48
+    L 200 70
+    L 190 77
+    L 66 77
+    L 56 70
+    Z" fill="#FFFFFF" />
+  <!-- Cornice bevel shadow -->
+  <polygon points="58,69 198,69 190,77 66,77" fill="#CCFBF1" />
+  <path class="ink" d="
+    M 56 48
+    L 74 48 L 74 58 L 88 58 L 88 48
+    L 106 48 L 106 58 L 119 58 L 119 48
+    L 137 48 L 137 58 L 150 58 L 150 48
+    L 168 48 L 168 58 L 182 58 L 182 48
+    L 200 48
+    L 200 70
+    L 190 77
+    L 66 77
+    L 56 70
+    Z" stroke-width="5.5" stroke-linejoin="round" />
+  <line class="ink" x1="57" y1="69" x2="199" y2="69" stroke-width="4" />
 </svg>
