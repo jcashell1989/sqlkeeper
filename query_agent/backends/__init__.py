@@ -1,0 +1,51 @@
+"""Pluggable execution backends for direct databases and upstream MCP proxies."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from query_agent.backends.base import (
+    BackendAuthError,
+    BackendError,
+    BackendExecutionResult,
+    ColumnInfo,
+    ExecutionBackend,
+    TableInfo,
+    extract_keywords,
+)
+from query_agent.backends.direct import DirectBackend
+
+if TYPE_CHECKING:
+    from query_agent.config import Config
+
+
+def create_backend(config: Config) -> ExecutionBackend | None:
+    """Instantiate the configured ExecutionBackend, or return None if knowledge-only."""
+    backend_type = config.effective_backend_type
+    if backend_type == "direct":
+        dsn = config.effective_dsn
+        if not dsn:
+            return None
+        return DirectBackend(
+            dsn=dsn,
+            catalog=config.catalog,
+            connect_args=config.backend.connect_args,
+        )
+    if backend_type == "mcp_proxy":
+        from query_agent.backends.mcp_proxy import McpProxyBackend
+
+        return McpProxyBackend(config.backend)
+    return None
+
+
+__all__ = [
+    "BackendAuthError",
+    "BackendError",
+    "BackendExecutionResult",
+    "ColumnInfo",
+    "DirectBackend",
+    "ExecutionBackend",
+    "TableInfo",
+    "create_backend",
+    "extract_keywords",
+]

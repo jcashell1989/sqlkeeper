@@ -1,0 +1,659 @@
+"""Direct database execution backend (SQLite, native DuckDB, SQLAlchemy 2.0)."""
+
+from __future__ import annotations
+
+import re
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+import anyio
+from loguru import logger
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.pool import StaticPool
+
+from query_agent.backends.base import (
+    BackendAuthError,
+    BackendError,
+    BackendExecutionResult,
+    ColumnInfo,
+    ExecutionBackend,
+    TableInfo,
+)
+from query_agent.validator import normalize_table_name
+
+_SYSTEM_SCHEMAS: frozenset[str] = frozenset(
+    {
+        "information_schema",
+        "pg_catalog",
+        "pg_toast",
+        "sys",
+        "mysql",
+        "performance_schema",
+        "sqlite_temp_master",
+        "temp",
+    }
+)
+
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _parse_table_parts(table_name: str) -> tuple[str, str, str]:
+    """Split a 1-, 2-, or 3-part table identifier into (catalog, schema, name)."""
+    cleaned = [p.strip().strip('"`[]') for p in table_name.strip().split(".") if p.strip()]
+    if len(cleaned) == 1:
+        return "", "", cleaned[0]
+    if len(cleaned) == 2:
+        return "", cleaned[0], cleaned[1]
+    if len(cleaned) >= 3:
+        return cleaned[0], cleaned[1], cleaned[2]
+    return "", "", ""
+
+
+def _parse_duckdb_dsn(dsn: str) -> tuple[str, bool]:
+    """Parse duckdb:// DSN into (database_path, read_only)."""
+    parsed = urlparse(dsn)
+    qs = parse_qs(parsed.query)
+    read_only = str(qs.get("read_only", ["false"])[0]).lower() in ("1", "true", "yes")
+
+    # Handle duckdb:///:memory:, duckdb://:memory:, duckdb:///abs/path, duckdb://rel/path
+    raw_after_scheme = dsn.split("://", 1)[1].split("?", 1)[0]
+    if raw_after_scheme in ("", ":memory:", "/:memory:"):
+        return ":memory:", False
+
+    if raw_after_scheme.startswith("/"):
+        # duckdb:///relative.duckdb -> relative.duckdb; duckdb:////abs/path -> /abs/path
+        path = raw_after_scheme[1:]
+        if path == ":memory:":
+            return ":memory:", False
+        return unquote(path), read_only
+
+    return unquote(raw_after_scheme), read_only
+
+
+def _infer_catalog_from_dsn(dsn: str) -> str:
+    """Extract default catalog name from DSN path for multi-catalog engines (e.g. Trino)."""
+    if not dsn or "://" not in dsn:
+        return ""
+    scheme = dsn.split("://", 1)[0].split("+", 1)[0].lower()
+    if scheme not in ("trino", "presto", "snowflake", "bigquery", "databricks"):
+        return ""
+    parsed = urlparse(dsn)
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    return unquote(segments[0]) if segments else ""
+
+
+def _is_auth_failure(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "401" in msg
+        or "unauthorized" in msg
+        or "authentication failed" in msg
+        or "invalid credentials" in msg
+        or "password authentication failed" in msg
+    )
+
+
+class DirectBackend(ExecutionBackend):
+    """Direct SQL execution backend supporting SQLite, native DuckDB, and SQLAlchemy 2.0.
+
+    - ``sqlite://`` works out of the box with zero optional dependencies.
+    - ``duckdb://`` uses the native ``duckdb`` Python package directly.
+    - All other DSNs (``postgresql://``, ``trino://``, ``snowflake://``,
+      ``bigquery://``, ``mysql://``, etc.) use SQLAlchemy 2.0 with ``pool_pre_ping=True``.
+    """
+
+    def __init__(
+        self,
+        dsn: str = "",
+        *,
+        catalog: str = "",
+        connect_args: dict[str, Any] | None = None,
+        cache_ttl_seconds: float = 300.0,
+        engine: Engine | None = None,
+    ):
+        if not dsn and engine is None:
+            raise BackendError(
+                "No database DSN configured. Provide a DSN (e.g. sqlite:///app.db, "
+                "duckdb:///analytics.duckdb, postgresql://...) or configure an MCP proxy backend."
+            )
+        self.dsn = dsn
+        self.catalog = catalog or _infer_catalog_from_dsn(dsn)
+        self.connect_args = dict(connect_args or {})
+        self.cache_ttl_seconds = cache_ttl_seconds
+
+        self._lock = threading.Lock()
+        self._engine: Engine | None = engine
+        self._owns_engine: bool = engine is None
+        self._duckdb_conn: Any = None
+        self._is_duckdb: bool = (
+            engine is None
+            and bool(dsn)
+            and dsn.split("://", 1)[0].split("+", 1)[0].lower() == "duckdb"
+        )
+
+        # In-memory TTL metadata caches
+        self._tables_cache: tuple[float, list[TableInfo]] | None = None
+        self._schema_cache: dict[str, tuple[float, TableInfo | None]] = {}
+
+    def invalidate_cache(self) -> None:
+        """Clear cached table lists and table schemas."""
+        with self._lock:
+            self._tables_cache = None
+            self._schema_cache.clear()
+
+    def _get_duckdb_conn(self) -> Any:
+        with self._lock:
+            if self._duckdb_conn is not None:
+                return self._duckdb_conn
+            try:
+                import duckdb
+            except ImportError as exc:
+                raise BackendError(
+                    "DuckDB driver is not installed. Install it with: "
+                    "pip install duckdb (or uv sync --extra duckdb)"
+                ) from exc
+
+            db_path, read_only = _parse_duckdb_dsn(self.dsn)
+            try:
+                self._duckdb_conn = duckdb.connect(db_path, read_only=read_only)
+            except Exception as exc:
+                raise BackendError(f"Cannot connect to DuckDB ({db_path}): {exc}") from exc
+            return self._duckdb_conn
+
+    def _get_engine(self) -> Engine:
+        with self._lock:
+            if self._engine is not None:
+                return self._engine
+
+            scheme = self.dsn.split("://", 1)[0].split("+", 1)[0].lower()
+            kwargs: dict[str, Any] = {}
+            c_args = dict(self.connect_args)
+
+            if scheme == "sqlite":
+                c_args.setdefault("check_same_thread", False)
+                if ":memory:" in self.dsn or self.dsn.rstrip("/") in ("sqlite:", "sqlite://"):
+                    kwargs["poolclass"] = StaticPool
+                else:
+                    kwargs["pool_pre_ping"] = True
+            else:
+                kwargs["pool_pre_ping"] = True
+
+            if c_args:
+                kwargs["connect_args"] = c_args
+
+            try:
+                self._engine = create_engine(self.dsn, **kwargs)
+            except ModuleNotFoundError as exc:
+                raise BackendError(
+                    f"Database driver missing for DSN scheme '{scheme}': {exc}. "
+                    f"Install the appropriate driver package or optional extra."
+                ) from exc
+            except Exception as exc:
+                raise BackendError(f"Cannot initialize database engine: {exc}") from exc
+
+            return self._engine
+
+    async def execute(self, sql: str, max_rows: int = 100) -> BackendExecutionResult:
+        return await anyio.to_thread.run_sync(self._execute_sync, sql, max_rows)
+
+    def _execute_sync(self, sql: str, max_rows: int = 100) -> BackendExecutionResult:
+        if max_rows <= 0:
+            raise ValueError(f"max_rows must be positive, got {max_rows}")
+
+        start = time.monotonic()
+        if self._is_duckdb:
+            return self._execute_duckdb(sql, max_rows, start)
+        return self._execute_sqlalchemy(sql, max_rows, start)
+
+    def _execute_duckdb(
+        self, sql: str, max_rows: int, start: float
+    ) -> BackendExecutionResult:
+        conn = self._get_duckdb_conn()
+        cur = conn.cursor()
+        try:
+            cur.execute(sql)
+            if cur.description:
+                columns = [desc[0] for desc in cur.description]
+                fetched = cur.fetchmany(max_rows + 1)
+                truncated = len(fetched) > max_rows
+                rows = [list(r) for r in fetched[:max_rows]]
+            else:
+                columns = []
+                rows = []
+                truncated = False
+        except Exception as exc:
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            raise BackendError(f"DuckDB query failed: {exc}") from exc
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        return BackendExecutionResult(
+            columns=columns,
+            rows=rows,
+            row_count=len(rows),
+            truncated=truncated,
+            execution_time_ms=elapsed_ms,
+        )
+
+    def _execute_sqlalchemy(
+        self, sql: str, max_rows: int, start: float
+    ) -> BackendExecutionResult:
+        engine = self._get_engine()
+        try:
+            with engine.connect() as conn:
+                result = conn.execute(text(sql))
+                if result.returns_rows:
+                    columns = list(result.keys())
+                    fetched = result.fetchmany(max_rows + 1)
+                    truncated = len(fetched) > max_rows
+                    rows = [list(r) for r in fetched[:max_rows]]
+                else:
+                    columns = []
+                    rows = []
+                    truncated = False
+        except Exception as exc:
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            raise BackendError(f"Query execution failed: {exc}") from exc
+
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        return BackendExecutionResult(
+            columns=columns,
+            rows=rows,
+            row_count=len(rows),
+            truncated=truncated,
+            execution_time_ms=elapsed_ms,
+        )
+
+    async def list_tables(self) -> list[TableInfo]:
+        return await anyio.to_thread.run_sync(self._list_tables_sync)
+
+    def _list_tables_sync(self) -> list[TableInfo]:
+        now = time.monotonic()
+        with self._lock:
+            if self._tables_cache is not None:
+                cached_at, cached_tables = self._tables_cache
+                if now - cached_at < self.cache_ttl_seconds:
+                    return list(cached_tables)
+
+        tables = (
+            self._list_tables_duckdb()
+            if self._is_duckdb
+            else self._list_tables_sqlalchemy()
+        )
+
+        with self._lock:
+            self._tables_cache = (time.monotonic(), list(tables))
+        return tables
+
+    def _list_tables_duckdb(self) -> list[TableInfo]:
+        conn = self._get_duckdb_conn()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                """
+                SELECT table_catalog, table_schema, table_name
+                FROM information_schema.tables
+                WHERE lower(table_schema) NOT IN ('information_schema', 'pg_catalog')
+                ORDER BY table_catalog, table_schema, table_name
+                """
+            )
+            rows = cur.fetchall()
+            return [
+                TableInfo(catalog=r[0] or "", schema=r[1] or "", name=r[2])
+                for r in rows
+            ]
+        except Exception as exc:
+            raise BackendError(f"Failed to list DuckDB tables: {exc}") from exc
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+
+    def _list_tables_sqlalchemy(self) -> list[TableInfo]:
+        engine = self._get_engine()
+        try:
+            insp = inspect(engine)
+        except Exception as exc:
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            raise BackendError(f"Failed to inspect database metadata: {exc}") from exc
+
+        tables: list[TableInfo] = []
+        seen: set[tuple[str, str]] = set()
+
+        try:
+            schemas = list(insp.get_schema_names())
+        except Exception:
+            schemas = [""]
+
+        if not schemas:
+            schemas = [""]
+
+        for schema in schemas:
+            if schema and schema.lower() in _SYSTEM_SCHEMAS:
+                continue
+
+            schema_arg = schema or None
+            names: list[str] = []
+            try:
+                names.extend(insp.get_table_names(schema=schema_arg))
+            except Exception as exc:
+                logger.debug("Skipping table listing for schema '{}': {}", schema, exc)
+            try:
+                names.extend(insp.get_view_names(schema=schema_arg))
+            except Exception as exc:
+                logger.debug("Skipping view listing for schema '{}': {}", schema, exc)
+
+            for name in sorted(set(names)):
+                key = (schema.lower(), name.lower())
+                if key in seen:
+                    continue
+                seen.add(key)
+                # For SQLite default "main" schema, omit schema if single-schema unless explicit
+                display_schema = "" if (schema == "main" and len(schemas) == 1) else schema
+                tables.append(
+                    TableInfo(
+                        catalog=self.catalog,
+                        schema=display_schema,
+                        name=name,
+                    )
+                )
+
+        return tables
+
+    async def discover_tables(
+        self, keywords: list[str], limit: int = 20
+    ) -> list[TableInfo]:
+        return await anyio.to_thread.run_sync(self._discover_tables_sync, keywords, limit)
+
+    def _discover_tables_sync(
+        self, keywords: list[str], limit: int = 20
+    ) -> list[TableInfo]:
+        all_tables = self._list_tables_sync()
+        if not keywords:
+            return all_tables[:limit]
+
+        kw_lower = [kw.strip().lower() for kw in keywords if kw.strip()]
+        if not kw_lower:
+            return all_tables[:limit]
+
+        scored: list[tuple[int, str, TableInfo]] = []
+        for tbl in all_tables:
+            name_l = tbl.name.lower()
+            schema_l = tbl.schema.lower()
+            qual_l = tbl.qualified_name.lower()
+            comment_l = tbl.comment.lower()
+            score = 0
+            for kw in kw_lower:
+                if kw == name_l:
+                    score += 10
+                elif kw in name_l:
+                    score += 5
+                if kw in schema_l:
+                    score += 3
+                if kw in comment_l:
+                    score += 2
+                if kw in qual_l and score == 0:
+                    score += 1
+            if score > 0:
+                scored.append((score, qual_l, tbl))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [item[2] for item in scored[:limit]]
+
+    async def get_table_schema(self, table_name: str) -> TableInfo | None:
+        return await anyio.to_thread.run_sync(self._get_table_schema_sync, table_name)
+
+    def _get_table_schema_sync(self, table_name: str) -> TableInfo | None:
+        cache_key = normalize_table_name(table_name)
+        if not cache_key:
+            return None
+
+        now = time.monotonic()
+        with self._lock:
+            cached = self._schema_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < self.cache_ttl_seconds:
+                return cached[1]
+
+        info = (
+            self._get_table_schema_duckdb(table_name)
+            if self._is_duckdb
+            else self._get_table_schema_sqlalchemy(table_name)
+        )
+
+        with self._lock:
+            self._schema_cache[cache_key] = (time.monotonic(), info)
+        return info
+
+    def _get_table_schema_duckdb(self, table_name: str) -> TableInfo | None:
+        catalog, schema, name = _parse_table_parts(table_name)
+        if not name:
+            return None
+
+        conn = self._get_duckdb_conn()
+        cur = conn.cursor()
+        try:
+            conditions = ["lower(table_name) = lower(?)"]
+            params: list[str] = [name]
+            if schema:
+                conditions.append("lower(table_schema) = lower(?)")
+                params.append(schema)
+            else:
+                conditions.append("lower(table_schema) NOT IN ('information_schema', 'pg_catalog')")
+            if catalog:
+                conditions.append("lower(table_catalog) = lower(?)")
+                params.append(catalog)
+
+            where_sql = " AND ".join(conditions)
+            cur.execute(
+                f"""
+                SELECT table_catalog, table_schema, table_name, column_name, data_type, is_nullable
+                FROM information_schema.columns
+                WHERE {where_sql}
+                ORDER BY ordinal_position
+                """,
+                params,
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return None
+
+            resolved_catalog = rows[0][0] or catalog
+            resolved_schema = rows[0][1] or schema
+            resolved_name = rows[0][2] or name
+
+            columns = [
+                ColumnInfo(
+                    name=r[3],
+                    data_type=str(r[4]),
+                    nullable=str(r[5]).upper() != "NO",
+                )
+                for r in rows
+            ]
+
+            comment = ""
+            try:
+                cur.execute(
+                    """
+                    SELECT comment FROM duckdb_tables()
+                    WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+                    LIMIT 1
+                    """,
+                    [resolved_schema, resolved_name],
+                )
+                c_row = cur.fetchone()
+                if c_row and c_row[0]:
+                    comment = str(c_row[0])
+            except Exception:
+                pass
+
+            return TableInfo(
+                catalog=resolved_catalog,
+                schema=resolved_schema,
+                name=resolved_name,
+                comment=comment,
+                columns=columns,
+            )
+        except Exception as exc:
+            raise BackendError(f"Failed to inspect DuckDB table '{table_name}': {exc}") from exc
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+
+    def _get_table_schema_sqlalchemy(self, table_name: str) -> TableInfo | None:
+        catalog, schema, name = _parse_table_parts(table_name)
+        if not name:
+            return None
+
+        engine = self._get_engine()
+        try:
+            insp = inspect(engine)
+        except Exception as exc:
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            raise BackendError(f"Failed to inspect database metadata: {exc}") from exc
+
+        # If a different 3-part catalog is requested, try cross-catalog information_schema first
+        if catalog and self.catalog and catalog.lower() != self.catalog.lower():
+            cross = self._get_schema_from_catalog_info_schema(engine, catalog, schema, name)
+            if cross is not None:
+                return cross
+
+        schema_arg = schema or None
+        raw_cols: list[dict[str, Any]] = []
+        resolved_schema = schema
+        resolved_name = name
+
+        try:
+            raw_cols = list(insp.get_columns(name, schema=schema_arg))
+        except Exception:
+            raw_cols = []
+
+        # If 3-part catalog.schema.table failed with schema=schema, try schema="catalog.schema"
+        if not raw_cols and catalog and schema:
+            try:
+                raw_cols = list(insp.get_columns(name, schema=f"{catalog}.{schema}"))
+            except Exception:
+                raw_cols = []
+
+        # Case-insensitive / unqualified lookup via cached table list
+        if not raw_cols:
+            for candidate in self._list_tables_sync():
+                if candidate.name.lower() != name.lower():
+                    continue
+                if schema and candidate.schema.lower() != schema.lower():
+                    continue
+                try:
+                    raw_cols = list(
+                        insp.get_columns(
+                            candidate.name,
+                            schema=candidate.schema or None,
+                        )
+                    )
+                    if raw_cols:
+                        resolved_schema = candidate.schema
+                        resolved_name = candidate.name
+                        break
+                except Exception:
+                    continue
+
+        if not raw_cols:
+            return None
+
+        columns = [
+            ColumnInfo(
+                name=str(col["name"]),
+                data_type=str(col.get("type", "")),
+                comment=str(col.get("comment") or ""),
+                nullable=bool(col.get("nullable", True)),
+            )
+            for col in raw_cols
+        ]
+
+        table_comment = ""
+        try:
+            comment_info = insp.get_table_comment(
+                resolved_name, schema=resolved_schema or None
+            )
+            if isinstance(comment_info, dict) and comment_info.get("text"):
+                table_comment = str(comment_info["text"])
+        except Exception:
+            pass
+
+        return TableInfo(
+            catalog=catalog or self.catalog,
+            schema=resolved_schema,
+            name=resolved_name,
+            comment=table_comment,
+            columns=columns,
+        )
+
+    def _get_schema_from_catalog_info_schema(
+        self, engine: Engine, catalog: str, schema: str, name: str
+    ) -> TableInfo | None:
+        """Query <catalog>.information_schema.columns for 3-part cross-catalog lookups."""
+        if not (_SAFE_IDENT_RE.match(catalog) and schema):
+            return None
+        try:
+            with engine.connect() as conn:
+                res = conn.execute(
+                    text(
+                        f"SELECT column_name, data_type, is_nullable "
+                        f"FROM {catalog}.information_schema.columns "
+                        f"WHERE lower(table_schema) = lower(:schema) "
+                        f"AND lower(table_name) = lower(:table) "
+                        f"ORDER BY ordinal_position"
+                    ),
+                    {"schema": schema, "table": name},
+                )
+                rows = res.fetchall()
+            if not rows:
+                return None
+            return TableInfo(
+                catalog=catalog,
+                schema=schema,
+                name=name,
+                columns=[
+                    ColumnInfo(
+                        name=str(r[0]),
+                        data_type=str(r[1]),
+                        nullable=str(r[2]).upper() != "NO",
+                    )
+                    for r in rows
+                ],
+            )
+        except Exception as exc:
+            logger.debug("Cross-catalog lookup for {}.{}.{} failed: {}", catalog, schema, name, exc)
+            return None
+
+    async def close(self) -> None:
+        await anyio.to_thread.run_sync(self._close_sync)
+
+    def _close_sync(self) -> None:
+        with self._lock:
+            if self._duckdb_conn is not None:
+                try:
+                    self._duckdb_conn.close()
+                except Exception as exc:
+                    logger.debug("Failed to close DuckDB connection: {}", exc)
+                self._duckdb_conn = None
+            if self._engine is not None and self._owns_engine:
+                try:
+                    self._engine.dispose()
+                except Exception as exc:
+                    logger.debug("Failed to dispose SQLAlchemy engine: {}", exc)
+                self._engine = None
+            self._tables_cache = None
+            self._schema_cache.clear()
