@@ -2,39 +2,69 @@
 
 from __future__ import annotations
 
+import asyncio
 import getpass
+import json
+from pathlib import Path
 
 import click
 from rich.console import Console
 from rich.table import Table
 
-from query_agent.config import load_config
+from query_agent.config import Config, infer_dialect_from_dsn, load_config
 from query_agent.knowledge.store import KnowledgeStore
 
 console = Console()
 
 
+def _apply_cli_overrides(
+    config: Config,
+    *,
+    dialect: str | None = None,
+    dsn: str | None = None,
+) -> Config:
+    if dsn:
+        config.dsn = dsn
+        config.backend.dsn = dsn
+        config.backend.type = "direct"
+        if not dialect and not config.dialect:
+            config.dialect = infer_dialect_from_dsn(dsn)
+    if dialect:
+        config.dialect = dialect.strip().lower()
+    return config
+
+
 @click.group()
 @click.option("--config", "config_path", default=None, help="Path to query_agent.yaml")
+@click.option(
+    "--dialect",
+    default=None,
+    help="Override SQL dialect (e.g., sqlite, duckdb, postgres, trino, snowflake, bigquery)",
+)
+@click.option(
+    "--dsn",
+    default=None,
+    help="Override direct database DSN (e.g., sqlite:///demo.db, postgresql://...)",
+)
 @click.option(
     "--prompt-password",
     is_flag=True,
     default=False,
     help=(
         "Prompt for TRINO_PASSWORD securely (no echo). "
-        "Use with TRINO_USERNAME set to enable username/password auth without writing credentials to disk."
+        "Use with TRINO_USERNAME set to enable password auth without writing credentials to disk."
     ),
 )
 @click.pass_context
-def cli(ctx, config_path, prompt_password):
-    """Query Agent — MCP server for conversational warehouse querying."""
+def cli(ctx, config_path, dialect, dsn, prompt_password):
+    """Query Agent — Git-backed tribal knowledge + SQL guardrail MCP server."""
     ctx.ensure_object(dict)
     config = load_config(config_path)
+    config = _apply_cli_overrides(config, dialect=dialect, dsn=dsn)
     if prompt_password:
         if not config.trino_username:
             raise click.UsageError(
-                "--prompt-password requires TRINO_USERNAME to be set "
-                "(e.g. you@example.com)"
+                "--prompt-password requires TRINO_USERNAME to be set (e.g. you@example.com)"
             )
         password = getpass.getpass(
             f"Trino password for {config.trino_username}: "
@@ -48,17 +78,85 @@ def cli(ctx, config_path, prompt_password):
 
 
 @cli.command()
+@click.argument("sql")
+@click.option("--limit", "-l", default=None, type=int, help="Target row limit")
+@click.option(
+    "--strict",
+    is_flag=True,
+    default=False,
+    help="Fail with non-zero exit code if guardrail warnings are present",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit machine-readable JSON output (ideal for CI and PreToolUse hooks)",
+)
+@click.pass_context
+def check(ctx, sql, limit, strict, as_json):
+    """Check SQL offline against sqlglot safety gates and knowledge guardrails."""
+    from query_agent.executor import check_query
+
+    config: Config = ctx.obj["config"]
+    store = KnowledgeStore(config.knowledge_dir)
+    result = check_query(
+        sql,
+        config,
+        limit=limit,
+        knowledge_tables=store.get_known_tables(),
+        table_rules=store.get_table_rules(),
+    )
+
+    warnings = result.assumptions.warnings if result.assumptions else []
+    unknowns = result.assumptions.unknowns if result.assumptions else []
+    ok = result.error is None and (not strict or not warnings)
+
+    if as_json:
+        payload = {
+            "ok": ok,
+            "error": result.error,
+            "sql_rewritten": result.sql_executed,
+            "dialect": config.dialect,
+            "tables": result.validation.tables_referenced if result.validation else [],
+            "warnings": warnings,
+            "unknowns": unknowns,
+        }
+        click.echo(json.dumps(payload, indent=2))
+    elif result.error:
+        console.print(f"[red]BLOCKED:[/red] {result.error}")
+    else:
+        console.print("[green]VALID[/green]")
+        if result.assumptions_text:
+            console.print(f"\n{result.assumptions_text}")
+        console.print(f"\n[bold]Rewritten SQL:[/bold]\n{result.sql_executed}")
+        if strict and warnings:
+            console.print("\n[red]Failed --strict check due to guardrail warnings.[/red]")
+
+    if not ok:
+        raise SystemExit(1)
+
+
+@cli.command()
 @click.argument("table_name")
 @click.pass_context
 def schema(ctx, table_name):
-    """Get the full schema for a table."""
-    from query_agent.connection import get_trino_connection
-    from query_agent.schema import get_schema
+    """Get the full schema for a table via the configured backend."""
+    from query_agent.backends import create_backend
 
-    config = ctx.obj["config"]
-    conn = get_trino_connection(config)
-    result = get_schema(conn, table_name, config.catalog)
+    config: Config = ctx.obj["config"]
+    backend = create_backend(config)
+    if backend is None:
+        console.print(
+            "[red]No backend configured.[/red] Pass --dsn or configure a backend in query_agent.yaml."
+        )
+        raise SystemExit(1)
 
+    async def _run():
+        async with backend:
+            return await backend.get_table_schema(table_name)
+
+    result = asyncio.run(_run())
     if result is None:
         console.print(f"[red]Table '{table_name}' not found[/red]")
         raise SystemExit(1)
@@ -71,16 +169,14 @@ def schema(ctx, table_name):
     table.add_column("Column")
     table.add_column("Type")
     table.add_column("Comment")
-
     for col in result.columns:
         table.add_row(col.name, col.data_type, col.comment)
-
     console.print(table)
 
 
 @cli.group()
 def knowledge():
-    """Manage the knowledge base."""
+    """Manage the git-backed knowledge base."""
 
 
 @knowledge.command("list")
@@ -88,7 +184,7 @@ def knowledge():
 @click.pass_context
 def knowledge_list(ctx, staged):
     """List knowledge entries."""
-    config = ctx.obj["config"]
+    config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
 
     if staged:
@@ -122,7 +218,7 @@ def knowledge_list(ctx, staged):
 @click.pass_context
 def knowledge_approve(ctx, file, approve_all):
     """Approve staged knowledge entries."""
-    config = ctx.obj["config"]
+    config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
 
     if approve_all:
@@ -142,8 +238,8 @@ def knowledge_approve(ctx, file, approve_all):
     try:
         dest = store.approve(file)
         console.print(f"[green]Approved![/green] Moved to {dest}")
-    except FileNotFoundError as e:
-        console.print(f"[red]{e}[/red]")
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
         raise SystemExit(1)
 
 
@@ -152,28 +248,61 @@ def knowledge_approve(ctx, file, approve_all):
 @click.pass_context
 def knowledge_reject(ctx, file):
     """Reject a staged knowledge entry."""
-    config = ctx.obj["config"]
+    config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
-    store.reject(file)
+    try:
+        store.reject(file)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise SystemExit(1)
     console.print("[yellow]Rejected and removed.[/yellow]")
 
 
 @knowledge.command("validate")
 @click.option("--domain", default=None, help="Validate specific domain only")
+@click.option(
+    "--offline",
+    is_flag=True,
+    default=False,
+    help="Validate offline against seeded domain catalogs (no DB connection required)",
+)
+@click.option(
+    "--fail-on-issues",
+    is_flag=True,
+    default=False,
+    help="Exit with code 1 if any stale or broken references are detected",
+)
 @click.pass_context
-def knowledge_validate(ctx, domain):
-    """Validate knowledge against live INFORMATION_SCHEMA."""
-    from query_agent.connection import get_trino_connection
-    from query_agent.knowledge.validator import validate_all, write_report
+def knowledge_validate(ctx, domain, offline, fail_on_issues):
+    """Validate knowledge entries against a live backend or offline seeded catalogs."""
+    from query_agent.backends import create_backend
+    from query_agent.knowledge.validator import validate_all_async, write_report
 
-    config = ctx.obj["config"]
-    conn = get_trino_connection(config)
+    config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
+    backend = None if offline else create_backend(config)
 
-    report = validate_all(store, conn, config.catalog, domain)
+    async def _run():
+        if backend is not None:
+            async with backend:
+                return await validate_all_async(
+                    store,
+                    backend=backend,
+                    domain=domain,
+                    dialect=config.dialect or None,
+                )
+        return await validate_all_async(
+            store,
+            backend=None,
+            domain=domain,
+            dialect=config.dialect or None,
+        )
+
+    report = asyncio.run(_run())
     report_path = write_report(report, config.knowledge_dir)
 
-    console.print("\n[bold]Validation Results[/bold]")
+    mode = "offline" if backend is None else "live"
+    console.print(f"\n[bold]Validation Results ({mode})[/bold]")
     console.print(f"  Checked: {report.checked}")
     console.print(f"  Valid:   [green]{report.valid}[/green]")
     console.print(f"  Stale:   [yellow]{report.stale}[/yellow]")
@@ -188,37 +317,75 @@ def knowledge_validate(ctx, domain):
             )
 
     console.print(f"\nFull report: {report_path}")
+    if fail_on_issues and (report.stale or report.broken):
+        raise SystemExit(1)
 
 
 @knowledge.command("seed")
+@click.option(
+    "--schema-dir",
+    default=None,
+    help="Directory containing CREATE TABLE DDL .sql files (default: <repo_root>/schema)",
+)
+@click.option(
+    "--dbt-dir",
+    default=None,
+    help="dbt project directory (target/manifest.json and/or models/**/*.yml)",
+)
+@click.option(
+    "--sqlmesh-dir",
+    default=None,
+    help="Directory containing SQLMesh model .sql files (default: <repo_root>/sqlmesh/models)",
+)
 @click.pass_context
-def knowledge_seed(ctx):
-    """Bootstrap knowledge from schema/ and sqlmesh/models/."""
-    from query_agent.knowledge.seeder import seed_from_schema, seed_from_sqlmesh
+def knowledge_seed(ctx, schema_dir, dbt_dir, sqlmesh_dir):
+    """Bootstrap knowledge idempotently from DDL schemas, dbt, and SQLMesh."""
+    from query_agent.knowledge.seeder import (
+        seed_from_dbt,
+        seed_from_schema,
+        seed_from_sqlmesh,
+    )
 
-    config = ctx.obj["config"]
-    repo_root = config.repo_root
+    config: Config = ctx.obj["config"]
+    repo_root = Path(config.repo_root)
+    dialect = config.dialect or None
+
+    resolved_schema = schema_dir or str(repo_root / "schema")
+    resolved_sqlmesh = sqlmesh_dir or str(repo_root / "sqlmesh" / "models")
+    resolved_dbt = dbt_dir
+    if resolved_dbt is None:
+        for candidate in (repo_root / "dbt", repo_root):
+            if (candidate / "target" / "manifest.json").exists() or (
+                candidate / "dbt_project.yml"
+            ).exists():
+                resolved_dbt = str(candidate)
+                break
 
     console.print("[bold]Seeding knowledge base...[/bold]\n")
 
-    schema_dir = f"{repo_root}/schema"
-    models_dir = f"{repo_root}/sqlmesh/models"
+    domains = seed_from_schema(resolved_schema, config.knowledge_dir, dialect=dialect)
+    console.print(f"  Schema:  [green]{domains} domains[/green] seeded")
 
-    domains = seed_from_schema(schema_dir, config.knowledge_dir)
-    console.print(f"  Schema: [green]{domains} domains[/green] seeded")
+    if resolved_dbt:
+        dbt_models = seed_from_dbt(resolved_dbt, config.knowledge_dir)
+        console.print(f"  dbt:     [green]{dbt_models} models[/green] processed")
+    else:
+        console.print("  dbt:     [dim]not detected (use --dbt-dir to specify)[/dim]")
 
-    models = seed_from_sqlmesh(models_dir, config.knowledge_dir)
+    models = seed_from_sqlmesh(resolved_sqlmesh, config.knowledge_dir, dialect=dialect)
     console.print(f"  SQLMesh: [green]{models} models[/green] processed")
 
     console.print(f"\nKnowledge base: {config.knowledge_dir}")
 
 
 @cli.command()
-def serve():
-    """Start the MCP server (stdio transport)."""
+@click.pass_context
+def serve(ctx):
+    """Start the MCP server (stdio transport) using the resolved CLI configuration."""
     from query_agent.mcp_server import run_server
 
-    run_server()
+    config: Config = ctx.obj["config"]
+    run_server(config)
 
 
 @cli.command()
@@ -226,13 +393,29 @@ def serve():
 @click.pass_context
 def discover(ctx, question):
     """Discover tables relevant to a natural language question."""
-    from query_agent.connection import get_trino_connection
+    from query_agent.backends import TableInfo, create_backend
     from query_agent.schema import discover_tables
 
-    config = ctx.obj["config"]
-    conn = get_trino_connection(config)
+    config: Config = ctx.obj["config"]
+    store = KnowledgeStore(config.knowledge_dir)
+    knowledge_hits = [
+        TableInfo(name=tbl)
+        for entry in store.search(question)[:5]
+        for tbl in entry.tables
+    ]
 
-    results = discover_tables(conn, question, config.catalog)
+    backend = create_backend(config)
+    if backend is None:
+        results = knowledge_hits
+    else:
+
+        async def _run():
+            async with backend:
+                return await discover_tables(
+                    backend, question, knowledge_results=knowledge_hits
+                )
+
+        results = asyncio.run(_run())
 
     if not results:
         console.print("[dim]No tables found matching your question.[/dim]")
@@ -243,11 +426,9 @@ def discover(ctx, question):
     table.add_column("Catalog")
     table.add_column("Schema")
     table.add_column("Name")
-    table.add_column("Full Name")
-
+    table.add_column("Qualified Name")
     for result in results:
-        table.add_row(result.catalog, result.schema, result.name, result.full_name)
-
+        table.add_row(result.catalog, result.schema, result.name, result.qualified_name)
     console.print(table)
 
 
@@ -256,15 +437,32 @@ def discover(ctx, question):
 @click.option("--limit", "-l", default=None, type=int, help="Maximum rows to return")
 @click.pass_context
 def query(ctx, sql, limit):
-    """Execute a SQL query with validation and automatic LIMIT enforcement."""
-    from query_agent.connection import get_trino_connection
+    """Execute a SQL query with validation, LIMIT clamping, and knowledge guardrails."""
+    from query_agent.backends import create_backend
     from query_agent.executor import execute_query
 
-    config = ctx.obj["config"]
-    conn = get_trino_connection(config)
+    config: Config = ctx.obj["config"]
+    backend = create_backend(config)
+    if backend is None:
+        console.print(
+            "[red]No backend configured.[/red] Pass --dsn or configure a backend in query_agent.yaml."
+        )
+        raise SystemExit(1)
 
-    result = execute_query(conn, sql, config, limit=limit)
+    store = KnowledgeStore(config.knowledge_dir)
 
+    async def _run():
+        async with backend:
+            return await execute_query(
+                backend,
+                sql,
+                config,
+                limit=limit,
+                knowledge_tables=store.get_known_tables(),
+                table_rules=store.get_table_rules(),
+            )
+
+    result = asyncio.run(_run())
     if result.error:
         console.print(f"[red]Error:[/red] {result.error}")
         if result.validation and result.validation.errors:
@@ -281,14 +479,14 @@ def query(ctx, sql, limit):
     if result.assumptions_text:
         console.print(f"\n[dim]{result.assumptions_text}[/dim]")
 
-    if result.columns:
+    if result.raw_text is not None and not result.columns:
+        console.print(result.raw_text)
+    elif result.columns:
         table = Table(show_header=True, header_style="bold")
         for col in result.columns:
             table.add_column(col)
-
         for row in result.rows:
             table.add_row(*[str(val) if val is not None else "NULL" for val in row])
-
         console.print(table)
 
     console.print(f"\n[bold]{result.row_count}[/bold] row(s) returned")
@@ -303,11 +501,10 @@ def query(ctx, sql, limit):
 @click.pass_context
 def get_knowledge(ctx, topic):
     """Search the knowledge base for a topic."""
-    config = ctx.obj["config"]
+    config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
 
     results = store.search(topic)
-
     if not results:
         console.print(f"[dim]No knowledge found for topic: '{topic}'[/dim]")
         return

@@ -1,0 +1,294 @@
+"""Tests for FastMCP server wiring, tool gating, graceful degradation, and proxy passthrough."""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+import textwrap
+from unittest.mock import AsyncMock
+
+import pytest
+
+from query_agent.backends import BackendError, DirectBackend
+from query_agent.config import BackendConfig, Config
+from query_agent.knowledge.store import KnowledgeStore
+from query_agent.mcp_server import create_server
+
+
+def _extract_text(call_tool_result) -> str:
+    """Extract text from FastMCP.call_tool() return value."""
+    content = call_tool_result[0] if isinstance(call_tool_result, tuple) else call_tool_result
+    return "\n".join(getattr(c, "text", str(c)) for c in content)
+
+
+@pytest.fixture
+def sqlite_dsn(tmp_path):
+    db_path = tmp_path / "mcp_test.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE orders (
+            order_id INTEGER PRIMARY KEY,
+            amount REAL,
+            order_date TEXT
+        );
+        CREATE TABLE products (
+            product_id INTEGER PRIMARY KEY,
+            sku TEXT
+        );
+        INSERT INTO orders VALUES
+            (1, 25.0, '2026-03-01'),
+            (2, 50.0, '2026-03-02');
+        """
+    )
+    conn.commit()
+    conn.close()
+    return f"sqlite:///{db_path}"
+
+
+class TestToolGatingByApprovalMode:
+    @pytest.mark.asyncio
+    async def test_default_mode_exposes_direct_write_tools(self, tmp_path):
+        cfg = Config(knowledge_dir=str(tmp_path / "k"), require_approval=False)
+        server = create_server(cfg)
+        tool_names = {t.name for t in await server.list_tools()}
+
+        assert {"save_learning", "update_learning", "deprecate_learning"} <= tool_names
+        assert "propose_learning" not in tool_names
+        assert "approve_learning" not in tool_names
+
+        # Save, search, update, deprecate end-to-end
+        save_out = _extract_text(
+            await server.call_tool(
+                "save_learning",
+                {
+                    "entry_type": "gotcha",
+                    "domain": "sales",
+                    "title": "Orders Partitioning",
+                    "content": "Filter orders by order_date.",
+                    "tables": ["orders"],
+                    "partition_by": ["order_date"],
+                },
+            )
+        )
+        assert "Saved active learning" in save_out
+
+        get_out = _extract_text(await server.call_tool("get_knowledge", {"topic": "orders"}))
+        assert "Orders Partitioning" in get_out
+        assert "order_date" in get_out
+
+        upd_out = _extract_text(
+            await server.call_tool(
+                "update_learning",
+                {"title": "Orders Partitioning", "new_content": "Always filter by order_date."},
+            )
+        )
+        assert "Updated entry" in upd_out
+
+        dep_out = _extract_text(
+            await server.call_tool("deprecate_learning", {"title": "Orders Partitioning"})
+        )
+        assert "Deprecated entry" in dep_out
+
+        after_dep = _extract_text(await server.call_tool("get_knowledge", {"topic": "orders"}))
+        assert "No knowledge found" in after_dep
+
+    @pytest.mark.asyncio
+    async def test_approval_mode_exposes_only_propose_learning(self, tmp_path):
+        cfg = Config(knowledge_dir=str(tmp_path / "k"), require_approval=True)
+        server = create_server(cfg)
+        tool_names = {t.name for t in await server.list_tools()}
+
+        assert "propose_learning" in tool_names
+        assert "save_learning" not in tool_names
+        assert "update_learning" not in tool_names
+        assert "deprecate_learning" not in tool_names
+        assert "approve_learning" not in tool_names
+
+        prop_out = _extract_text(
+            await server.call_tool(
+                "propose_learning",
+                {
+                    "entry_type": "term_mapping",
+                    "domain": "sales",
+                    "title": "Net Revenue",
+                    "content": "Revenue after refunds.",
+                    "tables": ["orders"],
+                },
+            )
+        )
+        assert "Learning staged" in prop_out
+
+        # Must NOT appear in search until human approves via CLI/store
+        search_before = _extract_text(
+            await server.call_tool("get_knowledge", {"topic": "Net Revenue"})
+        )
+        assert "No knowledge found" in search_before
+
+        store = KnowledgeStore(cfg.knowledge_dir)
+        store.approve_all()
+        search_after = _extract_text(
+            await server.call_tool("get_knowledge", {"topic": "Net Revenue"})
+        )
+        assert "Net Revenue" in search_after
+
+
+class TestLiveAndKnowledgeOnlyDegradation:
+    @pytest.mark.asyncio
+    async def test_live_sqlite_discover_schema_query_and_validate(self, tmp_path, sqlite_dsn):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        store.save_active(
+            "gotcha",
+            "commerce",
+            "Orders Partition Rule",
+            "Filter orders by order_date.",
+            tables=["orders"],
+            partition_by=["order_date"],
+            columns=["order_id", "amount", "order_date"],
+        )
+
+        cfg = Config(dsn=sqlite_dsn, knowledge_dir=kdir, default_limit=10, max_limit=100)
+        async with DirectBackend(sqlite_dsn) as backend:
+            server = create_server(cfg, backend=backend)
+
+            disc = _extract_text(
+                await server.call_tool("discover_tables", {"question": "products and orders"})
+            )
+            assert "orders" in disc
+            assert "products" in disc
+
+            schema_out = _extract_text(
+                await server.call_tool("get_table_schema", {"table_name": "orders"})
+            )
+            assert "`order_id`" in schema_out
+            assert "Orders Partition Rule" in schema_out
+
+            query_out = _extract_text(
+                await server.call_tool(
+                    "run_query",
+                    {"sql": "SELECT order_id, amount FROM orders ORDER BY order_id"},
+                )
+            )
+            assert "**2 rows**" in query_out
+            assert "order_date" in query_out  # partition warning fired
+            assert "LIMIT 10" in query_out
+
+            blocked_out = _extract_text(
+                await server.call_tool("run_query", {"sql": "DROP TABLE orders"})
+            )
+            assert "**Error:** Validation failed" in blocked_out
+
+            val_out = _extract_text(await server.call_tool("validate_knowledge", {}))
+            assert "live database backend" in val_out
+            assert "Broken references (missing column / invalid SQL): 0" in val_out
+
+    @pytest.mark.asyncio
+    async def test_graceful_degradation_without_backend_and_on_unreachable_backend(self, tmp_path):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        store.save_active(
+            "gotcha",
+            "sales",
+            "Orders Notes",
+            "Core order table info.",
+            tables=["sales.orders"],
+            partition_by=["order_date"],
+        )
+
+        # 1. Knowledge-only (no backend configured)
+        cfg_none = Config(knowledge_dir=kdir)
+        server_none = create_server(cfg_none)
+
+        disc = _extract_text(
+            await server_none.call_tool("discover_tables", {"question": "sales orders"})
+        )
+        assert "Knowledge-only mode" in disc
+        assert "sales.orders" in disc
+
+        schema_out = _extract_text(
+            await server_none.call_tool("get_table_schema", {"table_name": "sales.orders"})
+        )
+        assert "Knowledge-only mode" in schema_out
+        assert "Orders Notes" in schema_out
+
+        run_out = _extract_text(
+            await server_none.call_tool("run_query", {"sql": "SELECT * FROM sales.orders"})
+        )
+        assert "No execution backend configured" in run_out
+        assert "order_date" in run_out  # offline guardrail warning still returned!
+
+        val_out = _extract_text(await server_none.call_tool("validate_knowledge", {}))
+        assert "offline (seeded domain catalogs)" in val_out
+
+        # 2. Backend unreachable error -> degrades gracefully to knowledge-only
+        broken_backend = AsyncMock()
+        broken_backend.discover_tables.side_effect = BackendError("Connection refused")
+        broken_backend.get_table_schema.side_effect = BackendError("Connection refused")
+
+        server_broken = create_server(cfg_none, backend=broken_backend)
+        disc_broken = _extract_text(
+            await server_broken.call_tool("discover_tables", {"question": "sales orders"})
+        )
+        assert "Backend unreachable" in disc_broken
+        assert "sales.orders" in disc_broken
+
+        schema_broken = _extract_text(
+            await server_broken.call_tool("get_table_schema", {"table_name": "sales.orders"})
+        )
+        assert "Backend unreachable" in schema_broken
+        assert "Orders Notes" in schema_broken
+
+
+class TestMcpProxyPassthroughOnServer:
+    @pytest.mark.asyncio
+    async def test_allowlisted_passthrough_tool_exposed_and_dangerous_tool_hidden(self, tmp_path):
+        upstream = tmp_path / "upstream.py"
+        upstream.write_text(
+            textwrap.dedent(
+                """
+                import json
+                from mcp.server.fastmcp import FastMCP
+
+                mcp = FastMCP("upstream")
+
+                @mcp.tool()
+                def read_query(query: str) -> str:
+                    return json.dumps({"columns": ["val"], "rows": [[1]]})
+
+                @mcp.tool()
+                def list_databases() -> str:
+                    return json.dumps(["analytics", "staging"])
+
+                @mcp.tool()
+                def drop_table(table_name: str) -> str:
+                    return f"dropped {table_name}"
+
+                if __name__ == "__main__":
+                    mcp.run(transport="stdio")
+                """
+            )
+        )
+        cfg = Config(
+            dialect="sqlite",
+            knowledge_dir=str(tmp_path / "k"),
+            backend=BackendConfig(
+                type="mcp_proxy",
+                command=sys.executable,
+                args=[str(upstream)],
+                query_tool="read_query",
+                sql_arg="query",
+                passthrough_tools=["list_databases"],
+            ),
+        )
+        server = create_server(cfg)
+        tool_names = {t.name for t in await server.list_tools()}
+        assert "list_databases" in tool_names
+        assert "drop_table" not in tool_names
+
+        # Run inside lifespan so backend connects and closes cleanly
+        async with server.settings.lifespan(server):
+            out = _extract_text(await server.call_tool("list_databases", {}))
+            assert "analytics" in out
+            q_out = _extract_text(await server.call_tool("run_query", {"sql": "SELECT 1"}))
+            assert "**1 rows**" in q_out

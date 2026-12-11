@@ -1,4 +1,4 @@
-"""Query execution with validation, LIMIT enforcement, and assumption extraction."""
+"""Query validation, LIMIT clamping, assumption extraction, and execution."""
 
 from __future__ import annotations
 
@@ -10,15 +10,33 @@ from loguru import logger
 
 from query_agent.assumptions import (
     Assumptions,
+    TableRule,
     extract_assumptions,
     format_assumptions_block,
 )
-from query_agent.validator import ValidationResult, inject_limit, validate
+from query_agent.backends.base import BackendAuthError, BackendError, ExecutionBackend
+from query_agent.validator import (
+    ValidationResult,
+    inject_limit,
+    table_matches,
+    validate,
+)
 
 if TYPE_CHECKING:
-    from trino.dbapi import Connection
-
     from query_agent.config import Config
+
+_SYSTEM_SCHEMAS: frozenset[str] = frozenset(
+    {
+        "information_schema",
+        "system",
+        "pg_catalog",
+        "metadata",
+        "jmx",
+        "sys",
+        "sqlite_master",
+        "sqlite_temp_master",
+    }
+)
 
 
 @dataclass
@@ -27,78 +45,60 @@ class QueryResult:
     rows: list[list[Any]] = field(default_factory=list)
     row_count: int = 0
     truncated: bool = False
+    raw_text: str | None = None
     execution_time_ms: int = 0
     sql_executed: str = ""
     validation: ValidationResult | None = None
     assumptions: Assumptions | None = None
     assumptions_text: str = ""
-    suggested_learnings: list[dict] = field(default_factory=list)
+    suggested_learnings: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
 
 
-def execute_query(
-    conn: Connection,
+def check_query(
     sql: str,
     config: Config,
+    *,
     limit: int | None = None,
     knowledge_tables: list[str] | None = None,
+    table_rules: list[TableRule] | None = None,
 ) -> QueryResult:
-    """Validate, execute, and return results with assumptions."""
-    effective_limit = min(max(limit, 1) if limit is not None and limit > 0 else config.default_limit, config.max_limit)
+    """Validate SQL, enforce outer LIMIT, and evaluate knowledge guardrails offline."""
+    dialect = config.dialect or None
+    effective_limit = min(
+        max(limit, 1) if limit is not None and limit > 0 else config.default_limit,
+        config.max_limit,
+    )
 
-    # Step 1: Validate
-    validation = validate(sql)
+    validation = validate(sql, dialect=dialect)
     if not validation.is_valid:
         return QueryResult(
             validation=validation,
             error="Validation failed: " + "; ".join(validation.errors),
         )
 
-    # Step 2: Inject LIMIT if needed
-    if not validation.has_limit:
-        sql_to_run = inject_limit(sql, effective_limit)
-    else:
-        sql_to_run = sql
-
-    # Step 3: Extract assumptions
-    assumptions = extract_assumptions(sql, knowledge_tables)
-
-    # Step 4: Execute
-    start = time.monotonic()
     try:
-        cur = conn.cursor()
-        cur.execute(sql_to_run)
-        columns = [desc[0] for desc in cur.description] if cur.description else []
-        rows = cur.fetchall()
-        elapsed_ms = int((time.monotonic() - start) * 1000)
-    except Exception as e:
-        elapsed_ms = int((time.monotonic() - start) * 1000)
-        error_msg = str(e)
-        logger.error("Query execution failed after {}ms: {}", elapsed_ms, error_msg)
+        sql_to_run = inject_limit(
+            sql,
+            effective_limit,
+            max_limit=config.max_limit,
+            dialect=dialect,
+        )
+    except ValueError as exc:
         return QueryResult(
-            sql_executed=sql_to_run,
-            execution_time_ms=elapsed_ms,
             validation=validation,
-            assumptions=assumptions,
-            error=_format_trino_error(error_msg),
+            error=f"LIMIT enforcement failed: {exc}",
         )
 
-    # Step 5: Build result
-    truncated = len(rows) >= effective_limit and not validation.has_limit
-    row_count = len(rows)
-
-    # Convert rows to lists (from tuples)
-    rows_as_lists = [list(row) for row in rows]
-
-    # Step 6: Detect suggested learnings
+    assumptions = extract_assumptions(
+        sql_to_run,
+        knowledge_tables=knowledge_tables,
+        dialect=dialect,
+        table_rules=table_rules,
+    )
     suggested = _detect_learnings(validation, assumptions, knowledge_tables or [])
 
-    result = QueryResult(
-        columns=columns,
-        rows=rows_as_lists,
-        row_count=row_count,
-        truncated=truncated,
-        execution_time_ms=elapsed_ms,
+    return QueryResult(
         sql_executed=sql_to_run,
         validation=validation,
         assumptions=assumptions,
@@ -106,9 +106,89 @@ def execute_query(
         suggested_learnings=suggested,
     )
 
+
+async def execute_query(
+    backend: ExecutionBackend,
+    sql: str,
+    config: Config,
+    *,
+    limit: int | None = None,
+    knowledge_tables: list[str] | None = None,
+    table_rules: list[TableRule] | None = None,
+) -> QueryResult:
+    """Validate, enforce outer LIMIT, extract assumptions, and execute on ``backend``."""
+    checked = check_query(
+        sql,
+        config,
+        limit=limit,
+        knowledge_tables=knowledge_tables,
+        table_rules=table_rules,
+    )
+    if checked.error:
+        return checked
+
+    effective_limit = min(
+        max(limit, 1) if limit is not None and limit > 0 else config.default_limit,
+        config.max_limit,
+    )
+    validation = checked.validation
+    if validation and validation.has_limit and validation.limit_value is not None:
+        fetch_max = min(validation.limit_value, config.max_limit)
+    else:
+        fetch_max = effective_limit
+
+    start = time.monotonic()
+    try:
+        backend_res = await backend.execute(checked.sql_executed, max_rows=fetch_max)
+    except BackendAuthError:
+        raise
+    except BackendError as exc:
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        logger.error("Query execution failed after {}ms: {}", elapsed_ms, exc)
+        return QueryResult(
+            sql_executed=checked.sql_executed,
+            execution_time_ms=elapsed_ms,
+            validation=checked.validation,
+            assumptions=checked.assumptions,
+            assumptions_text=checked.assumptions_text,
+            error=_format_db_error(str(exc)),
+        )
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        logger.error("Query execution failed after {}ms: {}", elapsed_ms, exc)
+        return QueryResult(
+            sql_executed=checked.sql_executed,
+            execution_time_ms=elapsed_ms,
+            validation=checked.validation,
+            assumptions=checked.assumptions,
+            assumptions_text=checked.assumptions_text,
+            error=_format_db_error(str(exc)),
+        )
+
+    elapsed_ms = backend_res.execution_time_ms or int((time.monotonic() - start) * 1000)
+    truncated = backend_res.truncated or (
+        backend_res.is_structured
+        and backend_res.row_count >= effective_limit
+        and not (validation and validation.has_limit)
+    )
+
+    result = QueryResult(
+        columns=backend_res.columns,
+        rows=backend_res.rows,
+        row_count=backend_res.row_count,
+        truncated=truncated,
+        raw_text=backend_res.raw_text,
+        execution_time_ms=elapsed_ms,
+        sql_executed=checked.sql_executed,
+        validation=checked.validation,
+        assumptions=checked.assumptions,
+        assumptions_text=checked.assumptions_text,
+        suggested_learnings=checked.suggested_learnings,
+    )
+
     logger.info(
         "Query returned {} rows in {}ms (truncated: {})",
-        row_count,
+        result.row_count,
         elapsed_ms,
         truncated,
     )
@@ -119,44 +199,47 @@ def _detect_learnings(
     validation: ValidationResult,
     assumptions: Assumptions,
     knowledge_tables: list[str],
-) -> list[dict]:
-    """Detect patterns worth learning from a successful query."""
-    learnings = []
+) -> list[dict[str, Any]]:
+    """Detect undocumented tables or join patterns worth capturing in knowledge."""
+    learnings: list[dict[str, Any]] = []
 
-    # Tables not in knowledge (skip system schemas)
-    system_schemas = {"information_schema", "system", "metadata", "jmx"}
     for table in validation.tables_referenced:
-        table_parts = table.split(".")
-        # Skip system/internal tables
-        if any(part in system_schemas for part in table_parts):
+        table_parts = [p.lower() for p in table.split(".")]
+        if any(part in _SYSTEM_SCHEMAS for part in table_parts):
             continue
-        table_base = table_parts[-1]
-        if not any(table_base in kt for kt in knowledge_tables):
-            learnings.append({
-                "type": "term_mapping",
-                "suggestion": f"Table '{table}' was queried but is not in the knowledge base. "
-                "Consider documenting its purpose and key columns.",
-                "tables": [table],
-            })
+        if not any(table_matches(table, kt) for kt in knowledge_tables):
+            learnings.append(
+                {
+                    "type": "term_mapping",
+                    "suggestion": (
+                        f"Table '{table}' was queried but is not in the knowledge base. "
+                        "Consider documenting its purpose and key columns."
+                    ),
+                    "tables": [table],
+                }
+            )
 
-    # Join patterns
     if assumptions.join_logic:
-        learnings.append({
-            "type": "join_pattern",
-            "suggestion": f"Join pattern detected: {'; '.join(assumptions.join_logic)}. "
-            "Consider documenting this join if commonly used.",
-            "tables": validation.tables_referenced,
-        })
+        learnings.append(
+            {
+                "type": "join_pattern",
+                "suggestion": (
+                    f"Join pattern detected: {'; '.join(assumptions.join_logic)}. "
+                    "Consider documenting this join if commonly used."
+                ),
+                "tables": list(validation.tables_referenced),
+            }
+        )
 
     return learnings
 
 
-def _format_trino_error(error: str) -> str:
-    """Make Trino errors more readable."""
+def _format_db_error(error: str) -> str:
+    """Surface database errors cleanly."""
     if "TABLE_NOT_FOUND" in error or ("Table" in error and "does not exist" in error):
         return f"Table not found. {error}"
-    if "COLUMN_NOT_FOUND" in error:
+    if "COLUMN_NOT_FOUND" in error or "no such column" in error.lower():
         return f"Column not found. {error}"
-    if "PERMISSION_DENIED" in error:
+    if "PERMISSION_DENIED" in error or "permission denied" in error.lower():
         return f"Permission denied. {error}"
     return error

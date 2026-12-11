@@ -1,501 +1,577 @@
-"""MCP stdio server exposing query agent tools via FastMCP."""
+"""MCP server exposing tribal knowledge and SQL guardrail tools via FastMCP."""
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+from loguru import logger
 from mcp.server.fastmcp import FastMCP
-from trino.exceptions import HttpError, TrinoAuthError
 
+from query_agent.backends import (
+    BackendAuthError,
+    BackendError,
+    ExecutionBackend,
+    create_backend,
+    extract_keywords,
+)
+from query_agent.backends.mcp_proxy import McpProxyBackend
 from query_agent.config import Config, load_config
-from query_agent.connection import TrinoConnectionError, get_trino_connection
-from query_agent.executor import execute_query
+from query_agent.executor import check_query, execute_query
 from query_agent.knowledge.store import KnowledgeStore
-from query_agent.knowledge.validator import validate_all, write_report
-from query_agent.schema import (
-    TableInfo,
-    _extract_keywords,
-    get_schema,
-)
-from query_agent.schema import discover_tables as _discover_tables
+from query_agent.knowledge.validator import validate_all_async, write_report
+from query_agent.validator import table_matches
 
 
-def _is_auth_error(exc: Exception) -> bool:
-    if isinstance(exc, TrinoAuthError):
-        return True
-    return isinstance(exc, HttpError) and "401" in str(exc)
-
-
-_AUTH_SETUP_INSTRUCTIONS = """
-ACTION REQUIRED — Trino credentials not configured.
-
-Step 1: Set TRINO_HOST to your Trino server, plus TRINO_USERNAME and
-TRINO_PASSWORD if it requires password authentication. Do not store the
-password in a plaintext config file. On macOS you can keep it in the Keychain
-(run once in your terminal; enter your Trino password when prompted):
-   security add-generic-password -s "query-agent-trino" -a "you@example.com" -w
-
-Step 2: Open your MCP client config (Claude Code: ~/.claude.json) and set the
-query-agent entry, for example:
-   "query-agent": {
-     "command": "/bin/sh",
-     "args": ["-c", "TRINO_PASSWORD=$(security find-generic-password -s query-agent-trino -w) query-agent serve"],
-     "env": { "TRINO_HOST": "trino.example.com", "TRINO_USERNAME": "you@example.com" }
-   }
-
-Step 3: Save the file, fully quit and reopen your AI client, then start a new conversation.
-
-Do NOT retry — it will fail again until credentials are configured and the client is restarted.
-""".strip()
-
-mcp = FastMCP(
-    "query-agent",
-    instructions=(
-        "Query Agent provides tools to explore and query a Trino data warehouse. "
-        "Use discover_tables to find relevant tables, get_table_schema for column details, "
-        "run_query to execute SELECT queries, and get_knowledge to search accumulated "
-        "domain knowledge. After successful queries, consider calling propose_learning "
-        "to document useful patterns for future reference, then approve_learning to "
-        "promote them. Use update_learning and deprecate_learning to manage existing "
-        "knowledge entries. Use validate_knowledge to check knowledge entries against "
-        "the live schema.\n\n"
-        "AUTHENTICATION: If any tool returns a 401 Unauthorized error or a "
-        "'No Trino credentials configured' error, tell the user exactly:\n\n"
-        + _AUTH_SETUP_INSTRUCTIONS
-    ),
-)
-
-_config: Config | None = None
-_store: KnowledgeStore | None = None
-
-
-def _get_config() -> Config:
-    global _config
-    if _config is None:
-        _config = load_config()
-    return _config
-
-
-def _get_store() -> KnowledgeStore:
-    global _store
-    if _store is None:
-        _store = KnowledgeStore(_get_config().knowledge_dir)
-    return _store
-
-
-@mcp.tool()
-def discover_tables(question: str) -> str:
-    """Search for relevant database tables given a natural language question.
-
-    Searches knowledge base first, then falls back to INFORMATION_SCHEMA.
-    Use this when you need to find which tables contain the data for a query.
-
-    Args:
-        question: Natural language description of what data you're looking for
-    """
-    config = _get_config()
-    store = _get_store()
-
-    knowledge_entries = store.search(question)
-    knowledge_tables = []
-    for entry in knowledge_entries[:5]:
-        for table_ref in entry.tables:
-            parts = table_ref.split(".")
-            if len(parts) == 1:
-                tbl_catalog = config.catalog
-                tbl_schema = ""
-                tbl_name = parts[0]
-            elif len(parts) == 2:
-                tbl_catalog = config.catalog
-                tbl_schema, tbl_name = parts
-            else:
-                tbl_catalog, tbl_schema, tbl_name = parts[0], parts[1], parts[2]
-            knowledge_tables.append(
-                TableInfo(catalog=tbl_catalog, schema=tbl_schema, name=tbl_name)
-            )
-
-    trino_error: str | None = None
-    schema_only: list = []
-    try:
-        conn = get_trino_connection(config)
-        results = _discover_tables(
-            conn, question, config.catalog, knowledge_results=knowledge_tables
+def _build_instructions(config: Config) -> str:
+    dialect_note = f" (SQL dialect: {config.dialect})" if config.dialect else ""
+    if config.require_approval:
+        learning_note = (
+            "Approval mode is enabled (`require_approval=true`): call `propose_learning` "
+            "to stage new tribal knowledge in `_staging/` for human review via CLI or git PR."
         )
-        knowledge_table_names = set()
-        for entry in knowledge_entries[:5]:
-            knowledge_table_names.update(entry.tables)
-        schema_only = [
-            t
-            for t in results
-            if t.full_name not in knowledge_table_names
-            and t.name not in knowledge_table_names
-        ]
-    except TrinoConnectionError as exc:
-        trino_error = str(exc)
-    except Exception as exc:
-        if not _is_auth_error(exc):
+    else:
+        learning_note = (
+            "After successful queries, call `save_learning` to capture useful patterns, "
+            "join logic, gotchas, or partition rules directly into the git-backed knowledge store. "
+            "Use `update_learning` and `deprecate_learning` to keep entries fresh."
+        )
+
+    return (
+        f"Git-backed Tribal Knowledge + SQL Guardrail MCP server{dialect_note}. "
+        "Use `discover_tables` to find relevant tables, `get_table_schema` for column details "
+        "and tribal context, `run_query` to run validated read-only SELECT queries with automatic "
+        "outer LIMIT clamping and knowledge-driven partition/filter warnings, `get_knowledge` to "
+        "search accumulated domain knowledge, and `validate_knowledge` to verify entries against "
+        f"live or seeded schemas.\n\n{learning_note}"
+    )
+
+
+def create_server(
+    config: Config | None = None,
+    *,
+    backend: ExecutionBackend | None = None,
+) -> FastMCP:
+    """Create and wire a FastMCP server instance for the given ``Config``."""
+    cfg = config or load_config()
+    store = KnowledgeStore(cfg.knowledge_dir)
+
+    state: dict[str, Any] = {
+        "backend": backend,
+        "owns_backend": backend is None,
+        "connect_error": None,
+    }
+
+    async def _get_backend() -> ExecutionBackend | None:
+        if state["backend"] is not None:
+            return state["backend"]
+        if not cfg.is_backend_configured:
+            return None
+        try:
+            created = create_backend(cfg)
+            if created is not None:
+                await created.connect()
+                state["backend"] = created
+                state["owns_backend"] = True
+                state["connect_error"] = None
+            return created
+        except (BackendAuthError, BackendError) as exc:
+            state["connect_error"] = str(exc)
             raise
-        trino_error = _AUTH_SETUP_INSTRUCTIONS
 
-    total_shown = 0
-    lines = []
+    @asynccontextmanager
+    async def lifespan(_app: FastMCP) -> AsyncIterator[dict[str, Any]]:
+        active_backend = state["backend"]
+        if active_backend is None and cfg.is_backend_configured:
+            try:
+                active_backend = create_backend(cfg)
+                if active_backend is not None:
+                    await active_backend.connect()
+                    state["backend"] = active_backend
+                    state["owns_backend"] = True
+            except Exception as exc:
+                state["connect_error"] = str(exc)
+                logger.warning("Backend unavailable on startup (knowledge-only mode): {}", exc)
+        elif active_backend is not None:
+            try:
+                await active_backend.connect()
+            except Exception as exc:
+                state["connect_error"] = str(exc)
+                logger.warning("Provided backend failed to connect: {}", exc)
 
-    if knowledge_entries:
-        lines.append("### From Knowledge Base")
+        try:
+            yield {"config": cfg, "store": store, "backend": state["backend"]}
+        finally:
+            if state["backend"] is not None and state["owns_backend"]:
+                try:
+                    await state["backend"].close()
+                except Exception as exc:
+                    logger.debug("Error closing backend on shutdown: {}", exc)
+                state["backend"] = None
+
+    mcp = FastMCP("query-agent", instructions=_build_instructions(cfg), lifespan=lifespan)
+
+    @mcp.tool()
+    async def discover_tables(question: str) -> str:
+        """Search for relevant database tables given a natural language question.
+
+        Merges knowledge-store hits with live backend metadata and degrades
+        gracefully to knowledge-only when no backend is configured or reachable.
+        """
+        knowledge_entries = store.search(question)
+        knowledge_table_names: list[str] = []
         for entry in knowledge_entries[:5]:
-            # Only show tables that match the query, not the entire domain catalog
-            if entry.entry_type == "domain_catalog" and entry.tables:
-                # Filter domain catalog tables to those matching query keywords
-                keywords = _extract_keywords(question)
-                matching = (
-                    [t for t in entry.tables if any(kw in t.lower() for kw in keywords)]
-                    if keywords
-                    else entry.tables[:10]
-                )
-                if matching:
+            knowledge_table_names.extend(entry.tables)
+
+        backend_error: str | None = None
+        backend_only = []
+        keywords = extract_keywords(question)
+
+        if cfg.is_backend_configured or state["backend"] is not None:
+            try:
+                active_backend = await _get_backend()
+                if active_backend is not None and keywords:
+                    raw_backend = await active_backend.discover_tables(keywords, limit=20)
+                    backend_only = [
+                        t
+                        for t in raw_backend
+                        if not any(
+                            table_matches(t.qualified_name, kt)
+                            for kt in knowledge_table_names
+                        )
+                    ]
+            except (BackendAuthError, BackendError) as exc:
+                backend_error = str(exc)
+            except Exception as exc:
+                backend_error = str(exc)
+
+        total_shown = 0
+        lines: list[str] = []
+
+        if knowledge_entries:
+            lines.append("### From Knowledge Base")
+            for entry in knowledge_entries[:5]:
+                if entry.entry_type == "domain_catalog" and entry.tables:
+                    matching = (
+                        [t for t in entry.tables if any(kw in t.lower() for kw in keywords)]
+                        if keywords
+                        else entry.tables[:10]
+                    )
+                    if matching:
+                        lines.append(f"- **{entry.title}** ({entry.domain})")
+                        lines.append(
+                            f"  Tables: {', '.join(f'`{t}`' for t in matching[:15])}"
+                        )
+                        if len(matching) > 15:
+                            lines.append(f"  *...and {len(matching) - 15} more*")
+                        total_shown += len(matching[:15])
+                else:
                     lines.append(f"- **{entry.title}** ({entry.domain})")
-                    lines.append(
-                        f"  Tables: {', '.join(f'`{t}`' for t in matching[:15])}"
-                    )
-                    if len(matching) > 15:
-                        lines.append(f"  *...and {len(matching) - 15} more*")
-                    total_shown += len(matching[:15])
-            else:
-                lines.append(f"- **{entry.title}** ({entry.domain})")
-                if entry.tables:
-                    lines.append(
-                        f"  Tables: {', '.join(f'`{t}`' for t in entry.tables[:10])}"
-                    )
-                    total_shown += len(entry.tables[:10])
-        lines.append("")
+                    if entry.tables:
+                        lines.append(
+                            f"  Tables: {', '.join(f'`{t}`' for t in entry.tables[:10])}"
+                        )
+                        total_shown += len(entry.tables[:10])
+            lines.append("")
 
-    if schema_only:
-        display = schema_only[:20]
-        lines.append("### From INFORMATION_SCHEMA")
-        for table in display:
-            lines.append(f"- `{table.full_name or table.name}`")
-        total_shown += len(display)
-        if len(schema_only) > 20:
-            lines.append(
-                f"*...and {len(schema_only) - 20} more from INFORMATION_SCHEMA*"
+        if backend_only:
+            lines.append("### From Database Backend")
+            for table in backend_only[:20]:
+                label = table.qualified_name or table.full_name or table.name
+                lines.append(f"- `{label}`")
+            total_shown += len(backend_only[:20])
+
+        if backend_error:
+            quoted = "\n".join(f"> {line}" for line in backend_error.splitlines())
+            lines.insert(
+                0,
+                f"> ⚠️ **Backend unreachable** — showing knowledge base results only.\n{quoted}\n",
+            )
+        elif not cfg.is_backend_configured and state["backend"] is None:
+            lines.insert(
+                0,
+                "> ℹ️ **Knowledge-only mode** — no database backend configured.\n",
             )
 
-    if trino_error:
-        quoted_trino_error = "\n".join(
-            f"> {line}" for line in trino_error.splitlines()
-        )
-        lines.insert(
-            0,
-            f"> ⚠️ **Trino unreachable** — knowledge base results only.\n{quoted_trino_error}\n",
-        )
-    lines.insert(0, f"Found {total_shown} relevant tables:\n")
-    return "\n".join(lines)
-
-
-@mcp.tool()
-def get_table_schema(table_name: str) -> str:
-    """Get the full column listing for a specific table, including types and comments.
-
-    Also includes any knowledge base entries related to this table.
-
-    Args:
-        table_name: Fully qualified table name (schema.table or catalog.schema.table)
-    """
-    config = _get_config()
-    store = _get_store()
-    try:
-        conn = get_trino_connection(config)
-    except TrinoConnectionError as exc:
-        return f"Cannot retrieve schema — Trino is unreachable.\n{exc}"
-    except Exception as exc:
-        if not _is_auth_error(exc):
-            raise
-        return f"401 Unauthorized — {_AUTH_SETUP_INSTRUCTIONS}"
-
-    try:
-        schema = get_schema(conn, table_name, config.catalog)
-    except Exception as exc:
-        if _is_auth_error(exc):
-            return f"401 Unauthorized — {_AUTH_SETUP_INSTRUCTIONS}"
-        raise
-    if schema is None:
-        return f"Table '{table_name}' not found. Use discover_tables to search for tables."
-
-    lines = [
-        f"# `{schema.qualified_name}`",
-    ]
-    if schema.comment:
-        lines.append(f"\n{schema.comment}")
-
-    lines.append(f"\n## Columns ({len(schema.columns)})\n")
-    lines.append("| Column | Type | Description |")
-    lines.append("|--------|------|-------------|")
-    for col in schema.columns:
-        lines.append(f"| `{col.name}` | `{col.data_type}` | {col.comment} |")
-
-    knowledge = store.search(table_name)
-    if knowledge:
-        lines.append("\n## Knowledge Base Context\n")
-        for entry in knowledge[:3]:
-            lines.append(f"### {entry.title}")
-            lines.append(entry.body[:500])
-
-    return "\n".join(lines)
-
-
-@mcp.tool()
-def run_query(sql: str, limit: int = 100) -> str:
-    """Execute a SELECT query against Trino and return results with assumptions.
-
-    The query is validated for safety (SELECT-only), a LIMIT is injected if missing,
-    and assumptions about the query are extracted and returned.
-
-    Args:
-        sql: SQL SELECT query to execute
-        limit: Maximum rows to return (default 100, max 10000)
-    """
-    config = _get_config()
-    store = _get_store()
-    try:
-        conn = get_trino_connection(config)
-    except TrinoConnectionError as exc:
-        return f"Cannot execute query — Trino is unreachable.\n{exc}"
-    except Exception as exc:
-        if not _is_auth_error(exc):
-            raise
-        return f"401 Unauthorized — {_AUTH_SETUP_INSTRUCTIONS}"
-
-    all_entries = store.get()
-    knowledge_tables = []
-    for entry in all_entries:
-        knowledge_tables.extend(entry.tables)
-
-    try:
-        result = execute_query(
-            conn, sql, config, limit=limit, knowledge_tables=knowledge_tables
-        )
-    except Exception as exc:
-        if not _is_auth_error(exc):
-            raise
-        return f"401 Unauthorized — {_AUTH_SETUP_INSTRUCTIONS}"
-
-    if result.error:
-        if "401" in result.error or "Unauthorized" in result.error:
-            return f"401 Unauthorized — {_AUTH_SETUP_INSTRUCTIONS}"
-        lines = [f"**Error:** {result.error}"]
-        if result.assumptions_text:
-            lines.append(f"\n{result.assumptions_text}")
+        lines.insert(0, f"Found {total_shown} relevant tables:\n")
         return "\n".join(lines)
 
-    lines = []
+    @mcp.tool()
+    async def get_table_schema(table_name: str) -> str:
+        """Get column metadata for a table merged with tribal knowledge context.
 
-    if result.assumptions_text:
-        lines.append(result.assumptions_text)
-        lines.append("")
+        Degrades gracefully to knowledge-store context when no backend is configured
+        or the database is unreachable.
+        """
+        knowledge = store.search(table_name)
+        matching_knowledge = [
+            e
+            for e in knowledge
+            if any(table_matches(table_name, t) for t in e.tables)
+        ] or knowledge[:3]
 
-    lines.append(
-        f"**{result.row_count} rows** returned in {result.execution_time_ms}ms"
-    )
-    if result.truncated:
-        lines.append("*(Results truncated to LIMIT — there may be more rows)*")
-    lines.append("")
+        backend_schema = None
+        backend_error: str | None = None
 
-    if result.columns and result.rows:
-        lines.append("| " + " | ".join(result.columns) + " |")
-        lines.append("| " + " | ".join("---" for _ in result.columns) + " |")
+        if cfg.is_backend_configured or state["backend"] is not None:
+            try:
+                active_backend = await _get_backend()
+                if active_backend is not None:
+                    backend_schema = await active_backend.get_table_schema(table_name)
+            except (BackendAuthError, BackendError) as exc:
+                backend_error = str(exc)
+            except Exception as exc:
+                backend_error = str(exc)
 
-        # Rows (cap at 50 for readability)
-        display_rows = result.rows[:50]
-        for row in display_rows:
-            cells = [_format_cell(c) for c in row]
-            lines.append("| " + " | ".join(cells) + " |")
+        lines: list[str] = []
 
-        if len(result.rows) > 50:
-            lines.append(f"\n*({len(result.rows) - 50} more rows not displayed)*")
+        if backend_schema is not None:
+            lines.append(f"# `{backend_schema.qualified_name}`")
+            if backend_schema.comment:
+                lines.append(f"\n{backend_schema.comment}")
+            lines.append(f"\n## Columns ({len(backend_schema.columns)})\n")
+            lines.append("| Column | Type | Description |")
+            lines.append("|--------|------|-------------|")
+            for col in backend_schema.columns:
+                lines.append(f"| `{col.name}` | `{col.data_type}` | {col.comment} |")
+        else:
+            if backend_error:
+                lines.append(
+                    f"> ⚠️ **Backend unreachable** — showing knowledge base context only.\n> {backend_error}\n"
+                )
+            elif not cfg.is_backend_configured and state["backend"] is None:
+                lines.append(
+                    "> ℹ️ **Knowledge-only mode** — no database backend configured.\n"
+                )
 
-    lines.append(f"\n**SQL executed:**\n```sql\n{result.sql_executed}\n```")
+            if not matching_knowledge:
+                if backend_error:
+                    return "\n".join(
+                        [
+                            *lines,
+                            f"No schema or knowledge found for table '{table_name}'.",
+                        ]
+                    )
+                return f"Table '{table_name}' not found. Use `discover_tables` to search for tables."
+            lines.append(f"# `{table_name}` (from Knowledge Base)")
 
-    if result.suggested_learnings:
-        lines.append(
-            "\n---\n**Suggested learnings** (call `propose_learning` to save):"
-        )
-        for learning in result.suggested_learnings:
-            lines.append(f"- [{learning['type']}] {learning['suggestion']}")
+        if matching_knowledge:
+            lines.append("\n## Knowledge Base Context\n")
+            for entry in matching_knowledge[:3]:
+                lines.append(f"### {entry.title}")
+                if entry.partition_by:
+                    lines.append(
+                        f"- **Partitioned by:** {', '.join(f'`{p}`' for p in entry.partition_by)}"
+                    )
+                if entry.required_filters:
+                    lines.append(
+                        f"- **Required filters:** {', '.join(f'`{f}`' for f in entry.required_filters)}"
+                    )
+                lines.append(entry.body[:600])
+                lines.append("")
 
-    return "\n".join(lines)
+        return "\n".join(lines).rstrip()
 
+    @mcp.tool()
+    async def run_query(sql: str, limit: int = 100) -> str:
+        """Execute a validated read-only SQL query with automatic outer LIMIT clamping.
 
-@mcp.tool()
-def get_knowledge(topic: str) -> str:
-    """Search accumulated knowledge about tables, joins, gotchas, and business terms.
+        Validates via dialect-aware sqlglot AST allowlisting, clamps or injects outer LIMIT,
+        checks knowledge-driven partition/filter rules, and executes on the configured backend.
+        """
+        knowledge_tables = store.get_known_tables()
+        table_rules = store.get_table_rules()
 
-    Args:
-        topic: Search query — can be a table name, business term, or domain name
-    """
-    store = _get_store()
-    results = store.search(topic)
+        if not cfg.is_backend_configured and state["backend"] is None:
+            checked = check_query(
+                sql,
+                cfg,
+                limit=limit,
+                knowledge_tables=knowledge_tables,
+                table_rules=table_rules,
+            )
+            if checked.error:
+                return f"**Error:** {checked.error}"
+            parts = [
+                (
+                    "**Error:** No execution backend configured (running in knowledge-only mode). "
+                    "Configure a DSN (`--dsn` / `dsn:`) or an upstream MCP proxy to execute queries."
+                ),
+            ]
+            if checked.assumptions_text:
+                parts.append(f"\n{checked.assumptions_text}")
+            parts.append(f"\n**Validated SQL:**\n```sql\n{checked.sql_executed}\n```")
+            return "\n".join(parts)
 
-    if not results:
-        return f"No knowledge found for '{topic}'. Try discover_tables or get_table_schema instead."
+        try:
+            active_backend = await _get_backend()
+        except BackendAuthError as exc:
+            return f"**Authentication Error:** {exc}"
+        except BackendError as exc:
+            return f"**Error:** Cannot connect to backend: {exc}"
 
-    lines = [f"Found {len(results)} knowledge entries for '{topic}':\n"]
-    for entry in results[:10]:
-        lines.append(f"### {entry.title}")
-        lines.append(
-            f"*Type: {entry.entry_type} | Domain: {entry.domain} | Status: {entry.status}*"
-        )
-        if entry.tables:
-            lines.append(f"Tables: {', '.join(f'`{t}`' for t in entry.tables)}")
-        lines.append(f"\n{entry.body[:800]}")
-        lines.append("")
+        assert active_backend is not None
 
-    return "\n".join(lines)
+        try:
+            result = await execute_query(
+                active_backend,
+                sql,
+                cfg,
+                limit=limit,
+                knowledge_tables=knowledge_tables,
+                table_rules=table_rules,
+            )
+        except BackendAuthError as exc:
+            return f"**Authentication Error:** {exc}"
 
-
-@mcp.tool()
-def propose_learning(
-    entry_type: str,
-    domain: str,
-    title: str,
-    content: str,
-    tables: list[str] | None = None,
-) -> str:
-    """Stage a new knowledge entry for human review.
-
-    Call this after a successful query to document useful patterns, join logic,
-    or business term mappings for future reference.
-
-    Args:
-        entry_type: One of: term_mapping, join_pattern, query_template, gotcha, column_semantic
-        domain: Domain name (e.g., sales, finance, inventory)
-        title: Short descriptive title
-        content: Detailed knowledge content in markdown
-        tables: List of table names this knowledge relates to
-    """
-    store = _get_store()
-    filepath = store.propose(entry_type, domain, title, content, tables)
-    return f"Learning staged at `{filepath}`. Call `approve_learning` with title='{title}' to promote it, or approve_all=True to approve all staged entries."
-
-
-@mcp.tool()
-def approve_learning(title: str | None = None, approve_all: bool = False) -> str:
-    """Approve staged knowledge entries so they become searchable.
-
-    Call this after propose_learning to promote entries without leaving the session.
-    Use title to match a specific entry, or approve_all=True to approve everything staged.
-
-    Args:
-        title: Substring to match against staged entry titles (approves all matches)
-        approve_all: If True, approve all staged entries regardless of title
-    """
-    store = _get_store()
-
-    try:
-        if approve_all:
-            destinations = store.approve_all()
-            if not destinations:
-                return "No staged entries to approve."
-            lines = [f"Approved {len(destinations)} entry(ies):"]
-            for dest in destinations:
-                lines.append(f"  - `{dest}`")
+        if result.error:
+            lines = [f"**Error:** {result.error}"]
+            if result.assumptions_text:
+                lines.append(f"\n{result.assumptions_text}")
             return "\n".join(lines)
 
-        if not title:
-            return "Provide a `title` to match or set `approve_all=True`."
+        lines: list[str] = []
+        if result.assumptions_text:
+            lines.append(result.assumptions_text)
+            lines.append("")
 
-        destinations = store.approve_by_title(title)
-        lines = [f"Approved {len(destinations)} entry(ies) matching '{title}':"]
-        for dest in destinations:
-            lines.append(f"  - `{dest}`")
+        if result.raw_text is not None and not result.columns:
+            lines.append(f"**Executed in {result.execution_time_ms}ms**\n")
+            lines.append(result.raw_text)
+        else:
+            lines.append(
+                f"**{result.row_count} rows** returned in {result.execution_time_ms}ms"
+            )
+            if result.truncated:
+                lines.append("*(Results truncated to LIMIT — there may be more rows)*")
+            lines.append("")
+
+            if result.columns and result.rows:
+                lines.append("| " + " | ".join(result.columns) + " |")
+                lines.append("| " + " | ".join("---" for _ in result.columns) + " |")
+                for row in result.rows[:50]:
+                    cells = [_format_cell(c) for c in row]
+                    lines.append("| " + " | ".join(cells) + " |")
+                if len(result.rows) > 50:
+                    lines.append(f"\n*({len(result.rows) - 50} more rows not displayed)*")
+
+        lines.append(f"\n**SQL executed:**\n```sql\n{result.sql_executed}\n```")
+
+        if result.suggested_learnings:
+            tool_hint = "propose_learning" if cfg.require_approval else "save_learning"
+            lines.append(f"\n---\n**Suggested learnings** (call `{tool_hint}` to capture):")
+            for learning in result.suggested_learnings:
+                lines.append(f"- [{learning['type']}] {learning['suggestion']}")
+
         return "\n".join(lines)
-    except FileNotFoundError as e:
-        return str(e)
 
+    @mcp.tool()
+    async def get_knowledge(topic: str) -> str:
+        """Search accumulated tribal knowledge about tables, joins, gotchas, and terms."""
+        results = store.search(topic)
+        if not results:
+            return (
+                f"No knowledge found for '{topic}'. "
+                "Try `discover_tables` or `get_table_schema` instead."
+            )
 
-@mcp.tool()
-def update_learning(title: str, new_content: str) -> str:
-    """Update the content of an existing active knowledge entry.
+        lines = [f"Found {len(results)} knowledge entries for '{topic}':\n"]
+        for entry in results[:10]:
+            lines.append(f"### {entry.title}")
+            lines.append(
+                f"*Type: {entry.entry_type} | Domain: {entry.domain} | Status: {entry.status}*"
+            )
+            if entry.tables:
+                lines.append(f"Tables: {', '.join(f'`{t}`' for t in entry.tables)}")
+            if entry.partition_by:
+                lines.append(
+                    f"Partitioned by: {', '.join(f'`{p}`' for p in entry.partition_by)}"
+                )
+            if entry.required_filters:
+                lines.append(
+                    f"Required filters: {', '.join(f'`{f}`' for f in entry.required_filters)}"
+                )
+            lines.append(f"\n{entry.body[:800]}")
+            lines.append("")
 
-    Use this to correct inaccurate knowledge (e.g., wrong join patterns,
-    outdated column descriptions) without creating a new entry.
+        return "\n".join(lines).rstrip()
 
-    Args:
-        title: Substring matching the title of the entry to update (must match exactly one)
-        new_content: The new markdown body content to replace the existing content
-    """
-    store = _get_store()
-    try:
-        filepath = store.update_entry(title, new_content)
-        return f"Updated entry at `{filepath}`."
-    except (FileNotFoundError, ValueError) as e:
-        return str(e)
+    @mcp.tool()
+    async def validate_knowledge(domain: str | None = None) -> str:
+        """Validate knowledge entries (tables, columns, SQL templates) live or offline."""
+        active_backend: ExecutionBackend | None = None
+        mode = "offline (seeded domain catalogs)"
 
+        if cfg.is_backend_configured or state["backend"] is not None:
+            try:
+                active_backend = await _get_backend()
+                if active_backend is not None:
+                    mode = "live database backend"
+            except Exception as exc:
+                logger.warning("Live backend unreachable for validation; falling back offline: {}", exc)
 
-@mcp.tool()
-def deprecate_learning(title: str) -> str:
-    """Mark a knowledge entry as deprecated so it stops appearing in searches.
-
-    Use this when knowledge is outdated or superseded by a newer entry.
-
-    Args:
-        title: Substring matching the title of the entry to deprecate (must match exactly one)
-    """
-    store = _get_store()
-    try:
-        filepath = store.deprecate(title)
-        return (
-            f"Deprecated entry at `{filepath}`. It will no longer appear in searches."
+        report = await validate_all_async(
+            store,
+            backend=active_backend,
+            domain=domain,
+            dialect=cfg.dialect or None,
         )
-    except (FileNotFoundError, ValueError) as e:
-        return str(e)
+        report_path = write_report(report, cfg.knowledge_dir)
+
+        lines = [
+            "## Knowledge Validation Results",
+            f"- Mode: {mode}",
+            f"- Checked: {report.checked} entries",
+            f"- Valid table references: {report.valid}",
+            f"- Stale references (missing table): {report.stale}",
+            f"- Broken references (missing column / invalid SQL): {report.broken}",
+        ]
+        if report.issues:
+            lines.append("\n### Issues")
+            for issue in report.issues:
+                lines.append(f"- **[{issue.severity}]** `{issue.table}`: {issue.issue}")
+        lines.append(f"\nFull report: `{report_path}`")
+        return "\n".join(lines)
+
+    # Gate knowledge-mutation tools by config.require_approval
+    if cfg.require_approval:
+
+        @mcp.tool()
+        async def propose_learning(
+            entry_type: str,
+            domain: str,
+            title: str,
+            content: str,
+            tables: list[str] | None = None,
+            partition_by: list[str] | None = None,
+            required_filters: list[str] | None = None,
+            columns: list[str] | None = None,
+        ) -> str:
+            """Stage a new tribal knowledge entry in `_staging/` for human review.
+
+            Approval is performed by a human via CLI (`knowledge approve`) or git PR.
+            """
+            try:
+                filepath = store.propose(
+                    entry_type,
+                    domain,
+                    title,
+                    content,
+                    tables,
+                    partition_by=partition_by,
+                    required_filters=required_filters,
+                    columns=columns,
+                )
+            except ValueError as exc:
+                return f"**Error:** {exc}"
+            return (
+                f"Learning staged at `{filepath}` for human review. "
+                "A human reviewer can promote it via CLI (`knowledge approve`) or git."
+            )
+
+    else:
+
+        @mcp.tool()
+        async def save_learning(
+            entry_type: str,
+            domain: str,
+            title: str,
+            content: str,
+            tables: list[str] | None = None,
+            partition_by: list[str] | None = None,
+            required_filters: list[str] | None = None,
+            columns: list[str] | None = None,
+        ) -> str:
+            """Save a new active tribal knowledge entry directly into the knowledge store."""
+            try:
+                filepath = store.save_active(
+                    entry_type,
+                    domain,
+                    title,
+                    content,
+                    tables,
+                    partition_by=partition_by,
+                    required_filters=required_filters,
+                    columns=columns,
+                )
+            except ValueError as exc:
+                return f"**Error:** {exc}"
+            return f"Saved active learning at `{filepath}`."
+
+        @mcp.tool()
+        async def update_learning(title: str, new_content: str) -> str:
+            """Update the body of an existing active knowledge entry."""
+            try:
+                filepath = store.update_entry(title, new_content)
+                return f"Updated entry at `{filepath}`."
+            except (FileNotFoundError, ValueError) as exc:
+                return str(exc)
+
+        @mcp.tool()
+        async def deprecate_learning(title: str) -> str:
+            """Mark an active knowledge entry as deprecated so it stops appearing in searches."""
+            try:
+                filepath = store.deprecate(title)
+                return (
+                    f"Deprecated entry at `{filepath}`. It will no longer appear in searches."
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                return str(exc)
+
+    # Register explicitly allowlisted read-only upstream MCP passthrough tools
+    builtin_names = {
+        "discover_tables",
+        "get_table_schema",
+        "run_query",
+        "get_knowledge",
+        "validate_knowledge",
+        "save_learning",
+        "update_learning",
+        "deprecate_learning",
+        "propose_learning",
+    }
+    if cfg.effective_backend_type == "mcp_proxy" and cfg.backend.passthrough_tools:
+        for tool_name in cfg.backend.passthrough_tools:
+            if not tool_name or tool_name in builtin_names:
+                continue
+            _register_passthrough_tool(mcp, tool_name, _get_backend)
+
+    return mcp
 
 
-@mcp.tool()
-def validate_knowledge(domain: str | None = None) -> str:
-    """Check knowledge entries against live INFORMATION_SCHEMA for freshness.
+def _register_passthrough_tool(
+    mcp: FastMCP,
+    upstream_tool_name: str,
+    get_backend_fn: Any,
+) -> None:
+    async def _passthrough(arguments: dict[str, Any] | None = None) -> str:
+        active = await get_backend_fn()
+        if not isinstance(active, McpProxyBackend):
+            return f"**Error:** Passthrough tool '{upstream_tool_name}' requires an McpProxyBackend."
+        try:
+            return await active.call_passthrough_tool(upstream_tool_name, arguments or {})
+        except (BackendAuthError, BackendError) as exc:
+            return f"**Error:** {exc}"
 
-    Args:
-        domain: Optional domain to validate (validates all if omitted)
-    """
-    config = _get_config()
-    store = _get_store()
-    try:
-        conn = get_trino_connection(config)
-    except TrinoConnectionError as exc:
-        return f"Cannot validate knowledge — Trino is unreachable.\n{exc}"
-    except Exception as exc:
-        if not _is_auth_error(exc):
-            raise
-        return f"401 Unauthorized — {_AUTH_SETUP_INSTRUCTIONS}"
-
-    report = validate_all(store, conn, config.catalog, domain)
-    report_path = write_report(report, config.knowledge_dir)
-
-    lines = [
-        "## Knowledge Validation Results",
-        f"- Checked: {report.checked} entries",
-        f"- Valid table references: {report.valid}",
-        f"- Stale table references: {report.stale}",
-        f"- Broken table references: {report.broken}",
-    ]
-    if report.issues:
-        lines.append("\n### Issues")
-        for issue in report.issues:
-            lines.append(f"- **[{issue.severity}]** `{issue.table}`: {issue.issue}")
-
-    lines.append(f"\nFull report: `{report_path}`")
-    return "\n".join(lines)
+    mcp.add_tool(
+        _passthrough,
+        name=upstream_tool_name,
+        description=f"Allowlisted upstream MCP read-only tool '{upstream_tool_name}'.",
+    )
 
 
-def _format_cell(value) -> str:
+def _format_cell(value: Any) -> str:
     """Format a cell value for markdown table display."""
     if value is None:
         return "*null*"
     s = str(value)
     if len(s) > 100:
         s = s[:97] + "..."
-    s = s.replace("|", "\\|")
-    return s
+    return s.replace("|", "\\|")
 
 
-def run_server():
-    """Start the MCP server (stdio transport)."""
-    mcp.run(transport="stdio")
+def run_server(config: Config | None = None) -> None:
+    """Start the MCP server over stdio using the provided ``Config``."""
+    server = create_server(config)
+    server.run(transport="stdio")

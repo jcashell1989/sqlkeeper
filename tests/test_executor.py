@@ -1,0 +1,129 @@
+"""Tests for query executor (offline check_query and async execute_query)."""
+
+from __future__ import annotations
+
+import sqlite3
+from unittest.mock import AsyncMock
+
+import pytest
+
+from query_agent.assumptions import TableRule
+from query_agent.backends import BackendExecutionResult, DirectBackend
+from query_agent.config import Config
+from query_agent.executor import check_query, execute_query
+
+
+@pytest.fixture
+def sqlite_dsn(tmp_path):
+    db_path = tmp_path / "exec.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE orders (
+            order_id INTEGER PRIMARY KEY,
+            customer_id INTEGER,
+            amount REAL,
+            order_date TEXT
+        );
+        CREATE TABLE customers (
+            customer_id INTEGER PRIMARY KEY,
+            name TEXT
+        );
+        INSERT INTO customers VALUES (1, 'Alice'), (2, 'Bob');
+        INSERT INTO orders VALUES
+            (1, 1, 100.0, '2026-03-01'),
+            (2, 1, 200.0, '2026-03-02'),
+            (3, 2, 50.0, '2026-03-03'),
+            (4, 2, 75.0, '2026-03-04');
+        """
+    )
+    conn.commit()
+    conn.close()
+    return f"sqlite:///{db_path}"
+
+
+class TestCheckQueryOffline:
+    def test_valid_query_injects_limit_and_flags_partition_warning(self):
+        cfg = Config(dialect="postgres", default_limit=50, max_limit=500)
+        rules = [TableRule(table="sales.orders", partition_by=["order_date"])]
+        res = check_query(
+            "SELECT * FROM sales.orders",
+            cfg,
+            knowledge_tables=["sales.orders"],
+            table_rules=rules,
+        )
+        assert res.error is None
+        assert "LIMIT 50" in res.sql_executed.upper()
+        assert res.assumptions is not None
+        assert any("order_date" in w for w in res.assumptions.warnings)
+        # Known table -> no term_mapping learning suggested
+        assert not any(s["type"] == "term_mapping" for s in res.suggested_learnings)
+
+    def test_clamps_excessive_limit(self):
+        cfg = Config(dialect="postgres", default_limit=50, max_limit=200)
+        res = check_query("SELECT * FROM sales.orders LIMIT 99999", cfg)
+        assert res.error is None
+        assert "LIMIT 200" in res.sql_executed.upper()
+
+    def test_blocks_mutating_sql(self):
+        cfg = Config(dialect="postgres")
+        res = check_query("DELETE FROM sales.orders", cfg)
+        assert res.error is not None
+        assert "Validation failed" in res.error
+
+    def test_cte_not_suggested_as_unknown_table_learning(self):
+        cfg = Config(dialect="postgres")
+        sql = """
+        WITH top_orders AS (SELECT * FROM sales.orders)
+        SELECT * FROM top_orders
+        """
+        res = check_query(sql, cfg, knowledge_tables=["sales.orders"])
+        assert res.error is None
+        assert res.suggested_learnings == []
+
+
+class TestExecuteQuery:
+    @pytest.mark.asyncio
+    async def test_executes_against_sqlite_with_limit_clamping(self, sqlite_dsn):
+        cfg = Config(dsn=sqlite_dsn, default_limit=2, max_limit=3)
+        rules = [TableRule(table="orders", partition_by=["order_date"])]
+
+        async with DirectBackend(sqlite_dsn) as backend:
+            res = await execute_query(
+                backend,
+                "SELECT o.order_id, c.name, o.amount FROM orders o JOIN customers c ON o.customer_id = c.customer_id ORDER BY o.order_id LIMIT 50000",
+                cfg,
+                knowledge_tables=["orders"],
+                table_rules=rules,
+            )
+
+        assert res.error is None
+        assert res.columns == ["order_id", "name", "amount"]
+        assert res.row_count == 3  # clamped to max_limit=3
+        assert "LIMIT 3" in res.sql_executed.upper()
+        assert res.assumptions is not None
+        assert any("order_date" in w for w in res.assumptions.warnings)
+        # customers is unknown -> suggested term_mapping; join -> suggested join_pattern
+        types = {s["type"] for s in res.suggested_learnings}
+        assert {"term_mapping", "join_pattern"} <= types
+
+    @pytest.mark.asyncio
+    async def test_blocked_query_never_calls_backend(self):
+        cfg = Config(dialect="sqlite")
+        mock_backend = AsyncMock()
+        res = await execute_query(mock_backend, "DROP TABLE orders", cfg)
+        assert res.error is not None
+        mock_backend.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_handles_unstructured_raw_text_backend_result(self):
+        cfg = Config(dialect="sqlite")
+        mock_backend = AsyncMock()
+        mock_backend.execute.return_value = BackendExecutionResult(
+            raw_text="Upstream summary: 42 rows",
+            execution_time_ms=12,
+        )
+        res = await execute_query(mock_backend, "SELECT 1", cfg)
+        assert res.error is None
+        assert res.raw_text == "Upstream summary: 42 rows"
+        assert res.execution_time_ms == 12
