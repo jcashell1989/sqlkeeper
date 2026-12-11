@@ -1,0 +1,37 @@
+[project]
+name = "query-agent"
+version = "0.1.0"
+description = "MCP server for querying a Trino warehouse with a SELECT-only validator and a shared knowledge store"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "sqlglot>=23.0.0",
+    "click>=8.1.0",
+    "rich>=13.0.0",
+    "pyyaml>=6.0",
+    "loguru>=0.7.0",
+]
+
+[project.optional-dependencies]
+server = [
+    "mcp>=1.0.0",
+    "trino>=0.328.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=7.2.0",
+    "pytest-asyncio>=0.21.0",
+]
+
+[project.scripts]
+query-agent = "query_agent.cli:cli"
+
+[tool.ruff.lint]
+# Broad `except Exception` is intentional: the server must report errors to the
+# MCP client instead of crashing.
+ignore = ["BLE001", "S110", "S112"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

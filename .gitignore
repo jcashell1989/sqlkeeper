@@ -1,0 +1,24 @@
+# Local development environment
+.venv/
+.pytest_cache/
+.omc/
+
+# Local config files (override in pyproject.toml or env vars)
+query_agent.yaml
+
+# Build artifacts
+*.pyc
+__pycache__/
+*.egg-info/
+dist/
+build/
+
+# IDE
+.claude/
+
+# OS
+.DS_Store
+*.swp
+*.swo
+*~
+.ruff_cache/
