@@ -14,7 +14,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 
-from query_agent.backends.base import (
+from sqlkeeper.backends.base import (
     BackendAuthError,
     BackendError,
     BackendExecutionResult,
@@ -22,7 +22,7 @@ from query_agent.backends.base import (
     ExecutionBackend,
     TableInfo,
 )
-from query_agent.validator import normalize_table_name
+from sqlkeeper.validator import normalize_table_name
 
 _SYSTEM_SCHEMAS: frozenset[str] = frozenset(
     {

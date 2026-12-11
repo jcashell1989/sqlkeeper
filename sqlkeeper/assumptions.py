@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import sqlglot
 from sqlglot import exp
 
-from query_agent.validator import extract_tables, table_matches
+from sqlkeeper.validator import extract_tables, table_matches
 
 if TYPE_CHECKING:
     from collections.abc import Iterable

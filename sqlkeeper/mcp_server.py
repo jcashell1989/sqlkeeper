@@ -9,19 +9,19 @@ from typing import Any
 from loguru import logger
 from mcp.server.fastmcp import FastMCP
 
-from query_agent.backends import (
+from sqlkeeper.backends import (
     BackendAuthError,
     BackendError,
     ExecutionBackend,
     create_backend,
     extract_keywords,
 )
-from query_agent.backends.mcp_proxy import McpProxyBackend
-from query_agent.config import Config, load_config
-from query_agent.executor import check_query, execute_query
-from query_agent.knowledge.store import KnowledgeStore
-from query_agent.knowledge.validator import validate_all_async, write_report
-from query_agent.validator import table_matches
+from sqlkeeper.backends.mcp_proxy import McpProxyBackend
+from sqlkeeper.config import Config, load_config
+from sqlkeeper.executor import check_query, execute_query
+from sqlkeeper.knowledge.store import KnowledgeStore
+from sqlkeeper.knowledge.validator import validate_all_async, write_report
+from sqlkeeper.validator import table_matches
 
 
 def _build_instructions(config: Config) -> str:
@@ -110,7 +110,7 @@ def create_server(
                     logger.debug("Error closing backend on shutdown: {}", exc)
                 state["backend"] = None
 
-    mcp = FastMCP("query-agent", instructions=_build_instructions(cfg), lifespan=lifespan)
+    mcp = FastMCP("sqlkeeper", instructions=_build_instructions(cfg), lifespan=lifespan)
 
     @mcp.tool()
     async def discover_tables(question: str) -> str:

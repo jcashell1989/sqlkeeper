@@ -15,7 +15,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 
-from query_agent.backends.base import (
+from sqlkeeper.backends.base import (
     BackendAuthError,
     BackendError,
     BackendExecutionResult,
@@ -23,12 +23,12 @@ from query_agent.backends.base import (
     ExecutionBackend,
     TableInfo,
 )
-from query_agent.validator import normalize_table_name
+from sqlkeeper.validator import normalize_table_name
 
 if TYPE_CHECKING:
     from mcp.types import Tool
 
-    from query_agent.config import BackendConfig
+    from sqlkeeper.config import BackendConfig
 
 
 @dataclass(frozen=True)

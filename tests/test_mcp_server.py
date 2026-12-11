@@ -9,10 +9,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from query_agent.backends import BackendError, DirectBackend
-from query_agent.config import BackendConfig, Config
-from query_agent.knowledge.store import KnowledgeStore
-from query_agent.mcp_server import create_server
+from sqlkeeper.backends import BackendError, DirectBackend
+from sqlkeeper.config import BackendConfig, Config
+from sqlkeeper.knowledge.store import KnowledgeStore
+from sqlkeeper.mcp_server import create_server
 
 
 def _extract_text(call_tool_result) -> str:

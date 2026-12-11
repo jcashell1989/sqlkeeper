@@ -1,0 +1,23 @@
+when:
+  - event: ["push", "pull_request"]
+    branch: ["main"]
+
+engine: "nixery"
+
+dependencies:
+  nixpkgs:
+    - python3
+    - uv
+
+steps:
+  - name: "Install dependencies"
+    command: |
+      uv sync --frozen
+
+  - name: "Lint with ruff"
+    command: |
+      uv run ruff check .
+
+  - name: "Run test suite"
+    command: |
+      uv run pytest -q

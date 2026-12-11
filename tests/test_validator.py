@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from query_agent.validator import (
+from sqlkeeper.validator import (
     inject_limit,
     normalize_table_name,
     table_matches,

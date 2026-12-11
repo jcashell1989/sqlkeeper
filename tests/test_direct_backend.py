@@ -7,14 +7,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from query_agent.backends import (
+from sqlkeeper.backends import (
     BackendAuthError,
     BackendError,
     DirectBackend,
     create_backend,
 )
-from query_agent.config import Config
-from query_agent.schema import discover_tables, get_schema
+from sqlkeeper.config import Config
+from sqlkeeper.schema import discover_tables, get_schema
 
 
 @pytest.fixture
@@ -290,7 +290,7 @@ class TestDirectBackendSQLAlchemyMocked:
         ]
         mock_insp.get_table_comment.return_value = {"text": "Core orders table"}
 
-        with patch("query_agent.backends.direct.inspect", return_value=mock_insp) as insp_mock:
+        with patch("sqlkeeper.backends.direct.inspect", return_value=mock_insp) as insp_mock:
             backend = DirectBackend(
                 dsn="trino://user@trino.example.com:8080/iceberg",
                 engine=mock_engine,

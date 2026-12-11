@@ -8,8 +8,8 @@ import tempfile
 import pytest
 import yaml
 
-from query_agent import config as config_mod
-from query_agent.config import (
+from sqlkeeper import config as config_mod
+from sqlkeeper.config import (
     BackendConfig,
     Config,
     _find_repo_root,
@@ -31,7 +31,7 @@ class TestConfigDefaults:
 
     def test_knowledge_dir_default(self):
         config = Config(repo_root="/tmp/test-repo")
-        assert config.knowledge_dir == "/tmp/test-repo/.query_knowledge"
+        assert config.knowledge_dir == "/tmp/test-repo/.sqlkeeper"
 
 
 class TestRepoRootResolution:
@@ -48,7 +48,7 @@ class TestRepoRootResolution:
         project = tmp_path / "project"
         sub = project / "src"
         sub.mkdir(parents=True)
-        (project / "query_agent.yaml").write_text("dialect: sqlite\n")
+        (project / "sqlkeeper.yaml").write_text("dialect: sqlite\n")
         monkeypatch.chdir(sub)
 
         assert _find_repo_root() == project.resolve()
@@ -58,9 +58,9 @@ class TestRepoRootResolution:
         work.mkdir()
         monkeypatch.chdir(work)
 
-        fake_site_pkg = tmp_path / "lib" / "python3.13" / "site-packages" / "query_agent" / "config.py"
+        fake_site_pkg = tmp_path / "lib" / "python3.13" / "site-packages" / "sqlkeeper" / "config.py"
         fake_site_pkg.parent.mkdir(parents=True)
-        (fake_site_pkg.parent.parent / "query_agent.yaml").write_text("dialect: trino\n")
+        (fake_site_pkg.parent.parent / "sqlkeeper.yaml").write_text("dialect: trino\n")
         monkeypatch.setattr(config_mod, "__file__", str(fake_site_pkg))
 
         assert _find_repo_root() == work.resolve()
@@ -133,7 +133,7 @@ class TestYamlAndEnvLoading:
 
     def test_from_yaml_mcp_proxy_stdio(self, tmp_path, monkeypatch):
         monkeypatch.setenv("SF_SECRET", "top-secret")
-        cfg_file = tmp_path / "query_agent.yaml"
+        cfg_file = tmp_path / "sqlkeeper.yaml"
         cfg_file.write_text(
             yaml.safe_dump(
                 {
@@ -167,7 +167,7 @@ class TestYamlAndEnvLoading:
 
     def test_from_yaml_mcp_proxy_http(self, tmp_path, monkeypatch):
         monkeypatch.setenv("API_TOKEN", "tok123")
-        cfg_file = tmp_path / "query_agent.yaml"
+        cfg_file = tmp_path / "sqlkeeper.yaml"
         cfg_file.write_text(
             yaml.safe_dump(
                 {
@@ -187,11 +187,11 @@ class TestYamlAndEnvLoading:
         assert cfg.dialect == "trino"
 
     def test_env_overrides(self, monkeypatch):
-        monkeypatch.setenv("QUERY_AGENT_CATALOG", "delta")
-        monkeypatch.setenv("QUERY_AGENT_DEFAULT_LIMIT", "200")
-        monkeypatch.setenv("QUERY_AGENT_MAX_LIMIT", "5000")
-        monkeypatch.setenv("QUERY_AGENT_REQUIRE_APPROVAL", "true")
-        monkeypatch.setenv("QUERY_AGENT_DSN", "sqlite:///test.db")
+        monkeypatch.setenv("SQLKEEPER_CATALOG", "delta")
+        monkeypatch.setenv("SQLKEEPER_DEFAULT_LIMIT", "200")
+        monkeypatch.setenv("SQLKEEPER_MAX_LIMIT", "5000")
+        monkeypatch.setenv("SQLKEEPER_REQUIRE_APPROVAL", "true")
+        monkeypatch.setenv("SQLKEEPER_DSN", "sqlite:///test.db")
         config = load_config("/nonexistent.yaml")
         assert config.catalog == "delta"
         assert config.default_limit == 200
@@ -201,10 +201,10 @@ class TestYamlAndEnvLoading:
         assert config.effective_dsn == "sqlite:///test.db"
 
     def test_env_overrides_mcp_proxy(self, monkeypatch):
-        monkeypatch.setenv("QUERY_AGENT_MCP_COMMAND", "npx")
-        monkeypatch.setenv("QUERY_AGENT_MCP_ARGS", '["-y", "@modelcontextprotocol/server-postgres"]')
-        monkeypatch.setenv("QUERY_AGENT_MCP_PRESET", "postgres-mcp")
-        monkeypatch.setenv("QUERY_AGENT_MCP_PASSTHROUGH_TOOLS", "list_schemas,get_stats")
+        monkeypatch.setenv("SQLKEEPER_MCP_COMMAND", "npx")
+        monkeypatch.setenv("SQLKEEPER_MCP_ARGS", '["-y", "@modelcontextprotocol/server-postgres"]')
+        monkeypatch.setenv("SQLKEEPER_MCP_PRESET", "postgres-mcp")
+        monkeypatch.setenv("SQLKEEPER_MCP_PASSTHROUGH_TOOLS", "list_schemas,get_stats")
         config = load_config("/nonexistent.yaml")
         assert config.effective_backend_type == "mcp_proxy"
         assert config.backend.command == "npx"
@@ -219,7 +219,7 @@ class TestLegacyTrinoFallback:
         monkeypatch.setenv("TRINO_USERNAME", "user@example.com")
         monkeypatch.setenv("TRINO_PASSWORD", "p@ss/word")
         monkeypatch.setenv("TRINO_HTTP_SCHEME", "https")
-        monkeypatch.setenv("QUERY_AGENT_CATALOG", "iceberg")
+        monkeypatch.setenv("SQLKEEPER_CATALOG", "iceberg")
         config = load_config("/nonexistent.yaml")
         assert config.trino_username == "user@example.com"
         assert config.trino_password == "p@ss/word"
@@ -248,5 +248,5 @@ class TestLegacyTrinoFallback:
 
     def test_direct_trino_dsn_no_auth(self):
         config = Config(trino_host="trino.local", catalog="iceberg")
-        assert config.effective_dsn == "trino://query-agent@trino.local:8080/iceberg?http_scheme=http"
+        assert config.effective_dsn == "trino://sqlkeeper@trino.local:8080/iceberg?http_scheme=http"
         assert config.dialect == "trino"

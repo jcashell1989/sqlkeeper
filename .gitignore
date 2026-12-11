@@ -3,8 +3,8 @@
 .pytest_cache/
 .omc/
 
-# Local config files (override in pyproject.toml or env vars)
-query_agent.yaml
+# Local config files (override via env vars or --config)
+sqlkeeper.yaml
 
 # Build artifacts
 *.pyc

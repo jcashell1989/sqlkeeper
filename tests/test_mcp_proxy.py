@@ -9,11 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from query_agent.assumptions import TableRule, extract_assumptions
-from query_agent.backends import BackendError, create_backend
-from query_agent.backends.mcp_proxy import McpProxyBackend
-from query_agent.config import BackendConfig, Config
-from query_agent.validator import inject_limit, validate
+from sqlkeeper.assumptions import TableRule, extract_assumptions
+from sqlkeeper.backends import BackendError, create_backend
+from sqlkeeper.backends.mcp_proxy import McpProxyBackend
+from sqlkeeper.config import BackendConfig, Config
+from sqlkeeper.validator import inject_limit, validate
 
 _DUMMY_UPSTREAM_SERVER = textwrap.dedent(
     """
@@ -263,8 +263,8 @@ class TestMcpProxyHttpAndFallback:
             yield fake_session
 
         with (
-            patch("query_agent.backends.mcp_proxy.streamablehttp_client", _fake_http_client),
-            patch("query_agent.backends.mcp_proxy.ClientSession", _fake_session_ctx),
+            patch("sqlkeeper.backends.mcp_proxy.streamablehttp_client", _fake_http_client),
+            patch("sqlkeeper.backends.mcp_proxy.ClientSession", _fake_session_ctx),
         ):
             backend = McpProxyBackend(
                 BackendConfig(

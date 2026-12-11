@@ -8,14 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from query_agent.assumptions import (
+from sqlkeeper.assumptions import (
     Assumptions,
     TableRule,
     extract_assumptions,
     format_assumptions_block,
 )
-from query_agent.backends.base import BackendAuthError, BackendError, ExecutionBackend
-from query_agent.validator import (
+from sqlkeeper.backends.base import BackendAuthError, BackendError, ExecutionBackend
+from sqlkeeper.validator import (
     ValidationResult,
     inject_limit,
     table_matches,
@@ -23,7 +23,7 @@ from query_agent.validator import (
 )
 
 if TYPE_CHECKING:
-    from query_agent.config import Config
+    from sqlkeeper.config import Config
 
 _SYSTEM_SCHEMAS: frozenset[str] = frozenset(
     {

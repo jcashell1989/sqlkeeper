@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from query_agent.backends import DirectBackend
-from query_agent.knowledge.seeder import seed_from_schema
-from query_agent.knowledge.store import KnowledgeStore
-from query_agent.knowledge.validator import (
+from sqlkeeper.backends import DirectBackend
+from sqlkeeper.knowledge.seeder import seed_from_schema
+from sqlkeeper.knowledge.store import KnowledgeStore
+from sqlkeeper.knowledge.validator import (
     validate_all_async,
     validate_offline,
     write_report,

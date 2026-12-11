@@ -1,4 +1,4 @@
-"""CLI interface for query-agent."""
+"""CLI interface for sqlkeeper."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ import click
 from rich.console import Console
 from rich.table import Table
 
-from query_agent.config import Config, infer_dialect_from_dsn, load_config
-from query_agent.knowledge.store import KnowledgeStore
+from sqlkeeper.config import Config, infer_dialect_from_dsn, load_config
+from sqlkeeper.knowledge.store import KnowledgeStore
 
 console = Console()
 
@@ -35,7 +35,7 @@ def _apply_cli_overrides(
 
 
 @click.group()
-@click.option("--config", "config_path", default=None, help="Path to query_agent.yaml")
+@click.option("--config", "config_path", default=None, help="Path to sqlkeeper.yaml")
 @click.option(
     "--dialect",
     default=None,
@@ -57,7 +57,7 @@ def _apply_cli_overrides(
 )
 @click.pass_context
 def cli(ctx, config_path, dialect, dsn, prompt_password):
-    """Query Agent — Git-backed tribal knowledge + SQL guardrail MCP server."""
+    """sqlkeeper — Git-backed tribal knowledge + SQL guardrail MCP server."""
     ctx.ensure_object(dict)
     config = load_config(config_path)
     config = _apply_cli_overrides(config, dialect=dialect, dsn=dsn)
@@ -96,7 +96,7 @@ def cli(ctx, config_path, dialect, dsn, prompt_password):
 @click.pass_context
 def check(ctx, sql, limit, strict, as_json):
     """Check SQL offline against sqlglot safety gates and knowledge guardrails."""
-    from query_agent.executor import check_query
+    from sqlkeeper.executor import check_query
 
     config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
@@ -142,13 +142,13 @@ def check(ctx, sql, limit, strict, as_json):
 @click.pass_context
 def schema(ctx, table_name):
     """Get the full schema for a table via the configured backend."""
-    from query_agent.backends import create_backend
+    from sqlkeeper.backends import create_backend
 
     config: Config = ctx.obj["config"]
     backend = create_backend(config)
     if backend is None:
         console.print(
-            "[red]No backend configured.[/red] Pass --dsn or configure a backend in query_agent.yaml."
+            "[red]No backend configured.[/red] Pass --dsn or configure a backend in sqlkeeper.yaml."
         )
         raise SystemExit(1)
 
@@ -275,8 +275,8 @@ def knowledge_reject(ctx, file):
 @click.pass_context
 def knowledge_validate(ctx, domain, offline, fail_on_issues):
     """Validate knowledge entries against a live backend or offline seeded catalogs."""
-    from query_agent.backends import create_backend
-    from query_agent.knowledge.validator import validate_all_async, write_report
+    from sqlkeeper.backends import create_backend
+    from sqlkeeper.knowledge.validator import validate_all_async, write_report
 
     config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
@@ -340,7 +340,7 @@ def knowledge_validate(ctx, domain, offline, fail_on_issues):
 @click.pass_context
 def knowledge_seed(ctx, schema_dir, dbt_dir, sqlmesh_dir):
     """Bootstrap knowledge idempotently from DDL schemas, dbt, and SQLMesh."""
-    from query_agent.knowledge.seeder import (
+    from sqlkeeper.knowledge.seeder import (
         seed_from_dbt,
         seed_from_schema,
         seed_from_sqlmesh,
@@ -382,7 +382,7 @@ def knowledge_seed(ctx, schema_dir, dbt_dir, sqlmesh_dir):
 @click.pass_context
 def serve(ctx):
     """Start the MCP server (stdio transport) using the resolved CLI configuration."""
-    from query_agent.mcp_server import run_server
+    from sqlkeeper.mcp_server import run_server
 
     config: Config = ctx.obj["config"]
     run_server(config)
@@ -393,8 +393,8 @@ def serve(ctx):
 @click.pass_context
 def discover(ctx, question):
     """Discover tables relevant to a natural language question."""
-    from query_agent.backends import TableInfo, create_backend
-    from query_agent.schema import discover_tables
+    from sqlkeeper.backends import TableInfo, create_backend
+    from sqlkeeper.schema import discover_tables
 
     config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
@@ -438,14 +438,14 @@ def discover(ctx, question):
 @click.pass_context
 def query(ctx, sql, limit):
     """Execute a SQL query with validation, LIMIT clamping, and knowledge guardrails."""
-    from query_agent.backends import create_backend
-    from query_agent.executor import execute_query
+    from sqlkeeper.backends import create_backend
+    from sqlkeeper.executor import execute_query
 
     config: Config = ctx.obj["config"]
     backend = create_backend(config)
     if backend is None:
         console.print(
-            "[red]No backend configured.[/red] Pass --dsn or configure a backend in query_agent.yaml."
+            "[red]No backend configured.[/red] Pass --dsn or configure a backend in sqlkeeper.yaml."
         )
         raise SystemExit(1)
 

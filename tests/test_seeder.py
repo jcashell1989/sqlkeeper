@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from query_agent.assumptions import extract_assumptions
-from query_agent.knowledge.seeder import (
+from sqlkeeper.assumptions import extract_assumptions
+from sqlkeeper.knowledge.seeder import (
     _parse_create_table,
     _parse_sqlmesh_model,
     seed_from_dbt,
     seed_from_schema,
     seed_from_sqlmesh,
 )
-from query_agent.knowledge.store import KnowledgeStore
+from sqlkeeper.knowledge.store import KnowledgeStore
 
 
 class TestParseCreateTableMultiDialect:

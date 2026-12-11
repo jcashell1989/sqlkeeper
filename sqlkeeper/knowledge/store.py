@@ -10,8 +10,8 @@ from typing import Any
 
 import yaml
 
-from query_agent.assumptions import TableRule, rules_from_entries
-from query_agent.validator import normalize_table_name, table_matches
+from sqlkeeper.assumptions import TableRule, rules_from_entries
+from sqlkeeper.validator import normalize_table_name, table_matches
 
 VALID_ENTRY_TYPES: frozenset[str] = frozenset(
     {
@@ -320,7 +320,7 @@ class KnowledgeStore:
         elif raw.parent == Path("."):
             candidate = self.staging_dir / raw.name
         else:
-            # Could be a relative path like ".query_knowledge/_staging/foo.md" or "../evil"
+            # Could be a relative path like ".sqlkeeper/_staging/foo.md" or "../evil"
             candidate = (self.staging_dir / raw) if not raw.exists() else raw
         return _ensure_within(candidate, self.staging_dir)
 

@@ -9,8 +9,8 @@ from unittest.mock import patch
 import yaml
 from click.testing import CliRunner
 
-from query_agent.cli import cli
-from query_agent.knowledge.store import KnowledgeStore
+from sqlkeeper.cli import cli
+from sqlkeeper.knowledge.store import KnowledgeStore
 
 
 def _make_sqlite_db(tmp_path):
@@ -41,7 +41,7 @@ class TestCliServeConfigWiring:
             )
         )
         runner = CliRunner()
-        with patch("query_agent.mcp_server.run_server") as mock_run:
+        with patch("sqlkeeper.mcp_server.run_server") as mock_run:
             res = runner.invoke(
                 cli,
                 [

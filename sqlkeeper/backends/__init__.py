@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from query_agent.backends.base import (
+from sqlkeeper.backends.base import (
     BackendAuthError,
     BackendError,
     BackendExecutionResult,
@@ -13,10 +13,10 @@ from query_agent.backends.base import (
     TableInfo,
     extract_keywords,
 )
-from query_agent.backends.direct import DirectBackend
+from sqlkeeper.backends.direct import DirectBackend
 
 if TYPE_CHECKING:
-    from query_agent.config import Config
+    from sqlkeeper.config import Config
 
 
 def create_backend(config: Config) -> ExecutionBackend | None:
@@ -32,7 +32,7 @@ def create_backend(config: Config) -> ExecutionBackend | None:
             connect_args=config.backend.connect_args,
         )
     if backend_type == "mcp_proxy":
-        from query_agent.backends.mcp_proxy import McpProxyBackend
+        from sqlkeeper.backends.mcp_proxy import McpProxyBackend
 
         return McpProxyBackend(config.backend)
     return None

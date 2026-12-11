@@ -1,4 +1,4 @@
-"""Configuration for Query Agent."""
+"""Configuration for sqlkeeper."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from urllib.parse import quote
 
 import yaml
 
-CONFIG_FILENAME = "query_agent.yaml"
-DEFAULT_KNOWLEDGE_DIRNAME = ".query_knowledge"
+CONFIG_FILENAME = "sqlkeeper.yaml"
+DEFAULT_KNOWLEDGE_DIRNAME = ".sqlkeeper"
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -259,7 +259,7 @@ class Config:
         else:
             http_scheme = self.trino_http_scheme or "http"
             port = self.trino_port or 8080
-            user = self.trino_user or "query-agent"
+            user = self.trino_user or "sqlkeeper"
             user_part = quote(user, safe="")
 
         catalog_path = f"/{quote(self.catalog, safe='')}" if self.catalog else ""
@@ -328,13 +328,13 @@ def load_config(config_path: str | None = None) -> Config:
 
     # Env var overrides for top-level Config fields
     env_map = {
-        "QUERY_AGENT_DIALECT": "dialect",
-        "QUERY_AGENT_DSN": "dsn",
-        "QUERY_AGENT_CATALOG": "catalog",
-        "QUERY_AGENT_KNOWLEDGE_DIR": "knowledge_dir",
-        "QUERY_AGENT_DEFAULT_LIMIT": "default_limit",
-        "QUERY_AGENT_MAX_LIMIT": "max_limit",
-        "QUERY_AGENT_REQUIRE_APPROVAL": "require_approval",
+        "SQLKEEPER_DIALECT": "dialect",
+        "SQLKEEPER_DSN": "dsn",
+        "SQLKEEPER_CATALOG": "catalog",
+        "SQLKEEPER_KNOWLEDGE_DIR": "knowledge_dir",
+        "SQLKEEPER_DEFAULT_LIMIT": "default_limit",
+        "SQLKEEPER_MAX_LIMIT": "max_limit",
+        "SQLKEEPER_REQUIRE_APPROVAL": "require_approval",
         "TRINO_HOST": "trino_host",
         "TRINO_PORT": "trino_port",
         "TRINO_USER": "trino_user",
@@ -354,17 +354,17 @@ def load_config(config_path: str | None = None) -> Config:
 
     # Env var overrides for BackendConfig fields
     backend_env_map = {
-        "QUERY_AGENT_BACKEND": "type",
-        "QUERY_AGENT_DSN": "dsn",
-        "QUERY_AGENT_MCP_COMMAND": "command",
-        "QUERY_AGENT_MCP_ARGS": "args",
-        "QUERY_AGENT_MCP_URL": "url",
-        "QUERY_AGENT_MCP_PRESET": "preset",
-        "QUERY_AGENT_MCP_QUERY_TOOL": "query_tool",
-        "QUERY_AGENT_MCP_SQL_ARG": "sql_arg",
-        "QUERY_AGENT_MCP_SCHEMA_TOOL": "schema_tool",
-        "QUERY_AGENT_MCP_LIST_TABLES_TOOL": "list_tables_tool",
-        "QUERY_AGENT_MCP_PASSTHROUGH_TOOLS": "passthrough_tools",
+        "SQLKEEPER_BACKEND": "type",
+        "SQLKEEPER_DSN": "dsn",
+        "SQLKEEPER_MCP_COMMAND": "command",
+        "SQLKEEPER_MCP_ARGS": "args",
+        "SQLKEEPER_MCP_URL": "url",
+        "SQLKEEPER_MCP_PRESET": "preset",
+        "SQLKEEPER_MCP_QUERY_TOOL": "query_tool",
+        "SQLKEEPER_MCP_SQL_ARG": "sql_arg",
+        "SQLKEEPER_MCP_SCHEMA_TOOL": "schema_tool",
+        "SQLKEEPER_MCP_LIST_TABLES_TOOL": "list_tables_tool",
+        "SQLKEEPER_MCP_PASSTHROUGH_TOOLS": "passthrough_tools",
     }
     for env_key, bkey in backend_env_map.items():
         val = os.environ.get(env_key)

@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from query_agent.assumptions import extract_assumptions
-from query_agent.knowledge.store import KnowledgeStore
+from sqlkeeper.assumptions import extract_assumptions
+from sqlkeeper.knowledge.store import KnowledgeStore
 
 
 @pytest.fixture

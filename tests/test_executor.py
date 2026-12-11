@@ -7,10 +7,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from query_agent.assumptions import TableRule
-from query_agent.backends import BackendExecutionResult, DirectBackend
-from query_agent.config import Config
-from query_agent.executor import check_query, execute_query
+from sqlkeeper.assumptions import TableRule
+from sqlkeeper.backends import BackendExecutionResult, DirectBackend
+from sqlkeeper.config import Config
+from sqlkeeper.executor import check_query, execute_query
 
 
 @pytest.fixture

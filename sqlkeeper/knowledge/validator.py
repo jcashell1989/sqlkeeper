@@ -13,8 +13,8 @@ import sqlglot
 from loguru import logger
 from sqlglot import exp
 
-from query_agent.knowledge.store import KnowledgeEntry, KnowledgeStore
-from query_agent.validator import (
+from sqlkeeper.knowledge.store import KnowledgeEntry, KnowledgeStore
+from sqlkeeper.validator import (
     extract_cte_names,
     extract_tables,
     format_table_expr,
@@ -23,7 +23,7 @@ from query_agent.validator import (
 )
 
 if TYPE_CHECKING:
-    from query_agent.backends.base import ExecutionBackend
+    from sqlkeeper.backends.base import ExecutionBackend
 
 _SQL_BLOCK_RE = re.compile(r"```sql\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _MD_TABLE_HEADING_RE = re.compile(r"^###\s+`([^`]+)`\s*$")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from query_agent.assumptions import (
+from sqlkeeper.assumptions import (
     TableRule,
     extract_assumptions,
     format_assumptions_block,

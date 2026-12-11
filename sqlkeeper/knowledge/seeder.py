@@ -13,8 +13,8 @@ import yaml
 from loguru import logger
 from sqlglot import exp
 
-from query_agent.knowledge.store import _sanitize_domain
-from query_agent.validator import extract_tables, format_table_expr
+from sqlkeeper.knowledge.store import _sanitize_domain
+from sqlkeeper.validator import extract_tables, format_table_expr
 
 _SECTION_START_TMPL = "<!-- sqlkeeper:section:{name}:start -->"
 _SECTION_END_TMPL = "<!-- sqlkeeper:section:{name}:end -->"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from query_agent.backends.base import (
+from sqlkeeper.backends.base import (
     ColumnInfo,
     ExecutionBackend,
     TableInfo,
