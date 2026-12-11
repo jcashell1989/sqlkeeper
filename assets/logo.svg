@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" role="img" aria-label="sqlkeeper logo">
+  <style>
+    .ink { stroke: #1E293B; }
+    .ink-fill { fill: #1E293B; }
+    .accent { fill: #0D9488; }
+    .pole { stroke: #1E293B; }
+    .flag-stroke { stroke: #1E293B; }
+    .parapet { fill: #E6FAF7; }
+    @media (prefers-color-scheme: dark) {
+      .accent { fill: #14B8A6; }
+      .pole { stroke: #E2E8F0; }
+      .flag-stroke { stroke: #E2E8F0; }
+      .parapet { fill: #0F766E; }
+    }
+  </style>
+
+  <defs>
+    <!-- Clip for cylinder body shading and doorway halo -->
+    <clipPath id="tower-body-clip">
+      <path d="M 58 106 L 198 106 L 198 220 A 70 17 0 0 1 58 220 Z" />
+    </clipPath>
+    <!-- Clip for front battlement wall shading -->
+    <clipPath id="crown-front-clip">
+      <path d="
+        M 48 80
+        L 62 84 L 62 94 A 78 16 0 0 0 80 98 L 80 88
+        A 78 16 0 0 0 100 91 L 100 101 A 78 16 0 0 0 118 102 L 118 92
+        A 78 16 0 0 0 138 92 L 138 102 A 78 16 0 0 0 156 101 L 156 91
+        A 78 16 0 0 0 176 88 L 176 98 A 78 16 0 0 0 194 94 L 194 84
+        L 208 80
+        L 208 108
+        A 80 18 0 0 1 48 108
+        Z" />
+    </clipPath>
+  </defs>
+
+  <!-- ==================== CYLINDER TOWER BODY ==================== -->
+  <path d="M 58 106 L 198 106 L 198 220 A 70 17 0 0 1 58 220 Z" fill="#FFFFFF" />
+
+  <!-- Subtle flat cel-shading -->
+  <g clip-path="url(#tower-body-clip)">
+    <rect x="160" y="100" width="42" height="145" fill="#CCFBF1" />
+    <rect x="58" y="100" width="12" height="145" fill="#E6FAF7" />
+  </g>
+
+  <!-- Groove 1 (upper emerald-teal database band) -->
+  <path class="accent ink" d="
+    M 58 136
+    A 70 17 0 0 0 198 136
+    L 198 148
+    A 70 17 0 0 1 58 148
+    Z" stroke-width="6" stroke-linejoin="round" />
+
+  <!-- Groove 2 (lower emerald-teal database band) -->
+  <path class="accent ink" d="
+    M 58 178
+    A 70 17 0 0 0 198 178
+    L 198 190
+    A 70 17 0 0 1 58 190
+    Z" stroke-width="6" stroke-linejoin="round" />
+
+  <!-- Outer cylinder silhouette stroke -->
+  <path class="ink" d="
+    M 58 106
+    L 58 220
+    A 70 17 0 0 0 198 220
+    L 198 106" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- ==================== ARCHED KEYHOLE DOORWAY ==================== -->
+  <!-- Halo clipped strictly inside cylinder so it never pokes below bottom arc -->
+  <g clip-path="url(#tower-body-clip)">
+    <path d="M 102 242 L 102 200 A 26 26 0 0 1 154 200 L 154 242 Z" fill="#FFFFFF" />
+  </g>
+  <!-- Solid dark slate arched doorway -->
+  <path class="ink-fill" d="M 108 236 L 108 200 A 20 20 0 0 1 148 200 L 148 236 A 70 17 0 0 1 108 236 Z" />
+  <!-- Crisp keyhole cutout -->
+  <circle cx="128" cy="204" r="6.5" fill="#FFFFFF" />
+  <polygon points="124.5,208 131.5,208 134,227 122,227" fill="#FFFFFF" />
+
+  <!-- Re-stroke bottom arc cleanly across base -->
+  <path class="ink" d="M 58 220 A 70 17 0 0 0 198 220" stroke-width="6.5" stroke-linecap="round" />
+
+  <!-- ==================== BATTLEMENT CROWN ==================== -->
+  <!-- Back crenellated inner wall (teal interior visible behind parapet) -->
+  <path class="accent ink" d="
+    M 48 80
+    A 80 18 0 0 1 68 69 L 68 62 A 80 18 0 0 1 88 58 L 88 65
+    A 80 18 0 0 1 108 63 L 108 56 A 80 18 0 0 1 148 56 L 148 63
+    A 80 18 0 0 1 168 65 L 168 58 A 80 18 0 0 1 188 62 L 188 69
+    A 80 18 0 0 1 208 80
+    L 208 98
+    A 80 18 0 0 1 48 98
+    Z" stroke-width="6" stroke-linejoin="round" />
+
+  <!-- Inner parapet floor -->
+  <ellipse class="ink parapet" cx="128" cy="87" rx="58" ry="12" stroke-width="5.5" />
+
+  <!-- Flagpole and pennant flag (clean clearance above back merlons) -->
+  <line class="pole" x1="128" y1="88" x2="128" y2="18" stroke-width="6" stroke-linecap="round" />
+  <polygon class="accent flag-stroke" points="128,20 172,34 128,48" stroke-width="5.5" stroke-linejoin="round" />
+
+  <!-- Front crenellated battlement wall -->
+  <path d="
+    M 48 80
+    L 62 84 L 62 94 A 78 16 0 0 0 80 98 L 80 88
+    A 78 16 0 0 0 100 91 L 100 101 A 78 16 0 0 0 118 102 L 118 92
+    A 78 16 0 0 0 138 92 L 138 102 A 78 16 0 0 0 156 101 L 156 91
+    A 78 16 0 0 0 176 88 L 176 98 A 78 16 0 0 0 194 94 L 194 84
+    L 208 80
+    L 208 108
+    A 80 18 0 0 1 48 108
+    Z" fill="#FFFFFF" />
+
+  <!-- Subtle flat cel-shading on crown -->
+  <g clip-path="url(#crown-front-clip)">
+    <rect x="166" y="75" width="46" height="55" fill="#CCFBF1" />
+    <rect x="48" y="75" width="14" height="55" fill="#E6FAF7" />
+  </g>
+
+  <!-- Crisp outline of front battlement wall -->
+  <path class="ink" d="
+    M 48 80
+    L 62 84 L 62 94 A 78 16 0 0 0 80 98 L 80 88
+    A 78 16 0 0 0 100 91 L 100 101 A 78 16 0 0 0 118 102 L 118 92
+    A 78 16 0 0 0 138 92 L 138 102 A 78 16 0 0 0 156 101 L 156 91
+    A 78 16 0 0 0 176 88 L 176 98 A 78 16 0 0 0 194 94 L 194 84
+    L 208 80
+    L 208 108
+    A 80 18 0 0 1 48 108
+    Z" stroke-width="6.5" stroke-linejoin="round" />
+</svg>

@@ -1,6 +1,10 @@
-# sqlkeeper
+<p align="center">
+  <img src="assets/logo-lockup.svg" alt="sqlkeeper" height="96" />
+</p>
 
-**Git-Backed Tribal Knowledge + SQL Guardrail MCP Server.**
+<p align="center">
+  <strong>Git-Backed Tribal Knowledge + SQL Guardrail MCP Server.</strong>
+</p>
 
 AI coding agents can write SQL, but they do not remember your warehouse's quirks—which tables need a partition filter, which legacy columns are deprecated, or how revenue is actually joined. `sqlkeeper` gives your agent a version-controlled markdown knowledge store in `.sqlkeeper/` paired with a dialect-agnostic [sqlglot](https://github.com/tobymao/sqlglot) read-only safety layer, sitting either directly in front of your database or transparently in front of any existing database MCP server.
 
