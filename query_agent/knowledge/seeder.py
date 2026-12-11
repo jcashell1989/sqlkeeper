@@ -1,18 +1,35 @@
-"""Bootstrap knowledge from schema/ and sqlmesh/models/ directories."""
+"""Idempotent knowledge seeding from sqlglot DDL, dbt projects, and SQLMesh models."""
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import date
 from pathlib import Path
+from typing import Any
 
+import sqlglot
 import yaml
 from loguru import logger
+from sqlglot import exp
+
+from query_agent.knowledge.store import _sanitize_domain
+from query_agent.validator import extract_tables, format_table_expr
+
+_SECTION_START_TMPL = "<!-- sqlkeeper:section:{name}:start -->"
+_SECTION_END_TMPL = "<!-- sqlkeeper:section:{name}:end -->"
+_TRANSFORM_COL_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:,.*)?\)$")
 
 
-def seed_from_schema(schema_dir: str, knowledge_dir: str) -> int:
-    """Parse CREATE TABLE SQL files from schema/ and generate domain knowledge files.
+def seed_from_schema(
+    schema_dir: str,
+    knowledge_dir: str,
+    *,
+    dialect: str | None = None,
+) -> int:
+    """Parse CREATE TABLE SQL files via sqlglot and idempotently seed domain catalogs.
 
+    Supports both ``<schema_dir>/<domain>/*.sql`` and flat ``<schema_dir>/*.sql``.
     Returns the number of domains seeded.
     """
     schema_path = Path(schema_dir)
@@ -23,28 +40,122 @@ def seed_from_schema(schema_dir: str, knowledge_dir: str) -> int:
         logger.warning("Schema directory not found: {}", schema_dir)
         return 0
 
-    domains: dict[str, list[dict]] = {}
+    domains: dict[str, list[dict[str, Any]]] = {}
 
+    # 1. Subdirectory layout: schema/<domain>/*.sql
     for domain_dir in sorted(schema_path.iterdir()):
         if not domain_dir.is_dir():
             continue
-        domain = domain_dir.name
-
+        domain = _safe_domain_name(domain_dir.name)
         for sql_file in sorted(domain_dir.glob("*.sql")):
-            table_info = _parse_create_table(sql_file.read_text(), domain)
-            if table_info:
+            parsed_tables = _parse_create_tables(
+                sql_file.read_text(), domain, dialect=dialect
+            )
+            for table_info in parsed_tables:
                 domains.setdefault(domain, []).append(table_info)
 
-    # Write one markdown file per domain
+    # 2. Flat layout: schema/*.sql (domain inferred from table schema or file stem)
+    for sql_file in sorted(schema_path.glob("*.sql")):
+        parsed_tables = _parse_create_tables(
+            sql_file.read_text(), sql_file.stem, dialect=dialect
+        )
+        for table_info in parsed_tables:
+            inferred_domain = _infer_domain_from_table(table_info["table"], sql_file.stem)
+            domains.setdefault(inferred_domain, []).append(table_info)
+
     for domain, tables in domains.items():
-        _write_domain_file(knowledge_path, domain, tables, source="schema/")
+        deduped = _dedupe_by_key(tables, "table")
+        _upsert_domain_catalog(
+            knowledge_path,
+            domain,
+            section_name="schema",
+            section_markdown=_render_schema_section(deduped, source="schema/"),
+            tables=[t["table"] for t in deduped],
+            columns_by_table={
+                t["table"]: [c["name"] for c in t.get("columns", [])]
+                for t in deduped
+                if t.get("columns")
+            },
+            table_rules=_build_table_rules(deduped),
+            confidence="high",
+        )
 
     logger.info("Seeded {} domains from schema/", len(domains))
     return len(domains)
 
 
-def seed_from_sqlmesh(models_dir: str, knowledge_dir: str) -> int:
-    """Parse SQLMesh MODEL blocks for metadata and enrich domain knowledge.
+def seed_from_dbt(dbt_dir: str, knowledge_dir: str) -> int:
+    """Seed domain catalogs idempotently from a dbt project (manifest.json and/or models YAML).
+
+    Returns the number of dbt models/sources processed.
+    """
+    dbt_path = Path(dbt_dir)
+    knowledge_path = Path(knowledge_dir) / "domains"
+    knowledge_path.mkdir(parents=True, exist_ok=True)
+
+    if not dbt_path.exists():
+        logger.warning("dbt directory not found: {}", dbt_dir)
+        return 0
+
+    domain_models: dict[str, dict[str, dict[str, Any]]] = {}
+
+    # 1. Parse target/manifest.json (or direct manifest.json file)
+    manifest_path = (
+        dbt_path
+        if dbt_path.is_file() and dbt_path.name == "manifest.json"
+        else dbt_path / "target" / "manifest.json"
+    )
+    if manifest_path.exists() and manifest_path.is_file():
+        for domain, model in _parse_dbt_manifest(manifest_path):
+            domain_models.setdefault(domain, {})[model["table"].lower()] = model
+
+    # 2. Parse models/**/*.yml and models/**/*.yaml (or dbt_path/**/*.yml if dbt_path is models/)
+    yaml_root = dbt_path / "models" if (dbt_path / "models").is_dir() else dbt_path
+    if yaml_root.is_dir():
+        yaml_files = sorted(
+            list(yaml_root.rglob("*.yml")) + list(yaml_root.rglob("*.yaml"))
+        )
+        for yml_file in yaml_files:
+            if yml_file.name in ("dbt_project.yml", "packages.yml", "profiles.yml"):
+                continue
+            for domain, model in _parse_dbt_yaml(yml_file, yaml_root):
+                key = model["table"].lower()
+                existing = domain_models.setdefault(domain, {}).get(key)
+                if existing:
+                    _merge_model_info(existing, model)
+                else:
+                    domain_models[domain][key] = model
+
+    total = 0
+    for domain, models_map in domain_models.items():
+        models = list(models_map.values())
+        total += len(models)
+        _upsert_domain_catalog(
+            knowledge_path,
+            domain,
+            section_name="dbt",
+            section_markdown=_render_dbt_section(models),
+            tables=[m["table"] for m in models],
+            columns_by_table={
+                m["table"]: [c["name"] for c in m.get("columns", [])]
+                for m in models
+                if m.get("columns")
+            },
+            table_rules=_build_table_rules(models),
+            confidence="high",
+        )
+
+    logger.info("Processed {} dbt models across {} domains", total, len(domain_models))
+    return total
+
+
+def seed_from_sqlmesh(
+    models_dir: str,
+    knowledge_dir: str,
+    *,
+    dialect: str | None = None,
+) -> int:
+    """Parse SQLMesh MODEL blocks and idempotently enrich domain catalogs.
 
     Returns the number of models processed.
     """
@@ -57,216 +168,780 @@ def seed_from_sqlmesh(models_dir: str, knowledge_dir: str) -> int:
         return 0
 
     count = 0
-    domain_models: dict[str, list[dict]] = {}
+    domain_models: dict[str, list[dict[str, Any]]] = {}
 
+    # Subdirectory layout: sqlmesh/models/<domain>/*.sql
     for domain_dir in sorted(models_path.iterdir()):
         if not domain_dir.is_dir():
             continue
-        domain = domain_dir.name
-
+        domain = _safe_domain_name(domain_dir.name)
         for sql_file in sorted(domain_dir.glob("*.sql")):
-            model_info = _parse_sqlmesh_model(sql_file.read_text())
+            model_info = _parse_sqlmesh_model(sql_file.read_text(), dialect=dialect)
             if model_info:
-                model_info["source_file"] = str(sql_file.relative_to(models_path.parent.parent))
+                model_info["source_file"] = _rel_source(sql_file, models_path)
                 domain_models.setdefault(domain, []).append(model_info)
                 count += 1
 
-    # Enrich existing domain files or create new ones
+    # Flat layout: sqlmesh/models/*.sql
+    for sql_file in sorted(models_path.glob("*.sql")):
+        model_info = _parse_sqlmesh_model(sql_file.read_text(), dialect=dialect)
+        if model_info:
+            model_info["source_file"] = _rel_source(sql_file, models_path)
+            domain = _infer_domain_from_table(model_info["name"], sql_file.stem)
+            domain_models.setdefault(domain, []).append(model_info)
+            count += 1
+
     for domain, models in domain_models.items():
-        _enrich_domain_file(knowledge_path, domain, models)
+        deduped = _dedupe_by_key(models, "name")
+        _upsert_domain_catalog(
+            knowledge_path,
+            domain,
+            section_name="sqlmesh",
+            section_markdown=_render_sqlmesh_section(deduped),
+            tables=[m["name"] for m in deduped if m.get("name")],
+            columns_by_table={
+                m["name"]: [c["name"] for c in m.get("columns", [])]
+                for m in deduped
+                if m.get("name") and m.get("columns")
+            },
+            table_rules=_build_table_rules(
+                [
+                    {
+                        "table": m["name"],
+                        "partition_by": m.get("partition_by", []),
+                        "required_filters": m.get("required_filters", []),
+                    }
+                    for m in deduped
+                    if m.get("name")
+                ]
+            ),
+            confidence="medium",
+        )
 
     logger.info("Processed {} SQLMesh models across {} domains", count, len(domain_models))
     return count
 
 
-def _parse_create_table(sql: str, domain: str) -> dict | None:
-    """Parse a CREATE TABLE statement for table name, columns, and comments."""
-    # Match CREATE TABLE ... ( ... )
-    table_match = re.search(
-        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\S+)\s*\(",
-        sql,
-        re.IGNORECASE,
-    )
-    if not table_match:
-        return None
+def _parse_create_table(
+    sql: str,
+    domain: str,
+    *,
+    dialect: str | None = None,
+) -> dict[str, Any] | None:
+    """Parse the first CREATE TABLE statement in ``sql`` via sqlglot AST."""
+    tables = _parse_create_tables(sql, domain, dialect=dialect)
+    return tables[0] if tables else None
 
-    table_name = table_match.group(1)
 
-    # Extract columns with comments
-    columns = []
-    # Find the column definitions block
-    paren_start = sql.index("(", table_match.end() - 1)
-    depth = 0
-    paren_end = paren_start
-    for i in range(paren_start, len(sql)):
-        if sql[i] == "(":
-            depth += 1
-        elif sql[i] == ")":
-            depth -= 1
-            if depth == 0:
-                paren_end = i
+def _parse_create_tables(
+    sql: str,
+    domain: str,
+    *,
+    dialect: str | None = None,
+) -> list[dict[str, Any]]:
+    """Parse one or more CREATE TABLE statements using dialect-aware sqlglot ASTs."""
+    norm_dialect = dialect.strip().lower() if dialect and dialect.strip() else None
+    statements: list[exp.Expression] = []
+
+    dialects_to_try = [norm_dialect] if norm_dialect else [None, "spark", "trino", "postgres"]
+    for cand_dialect in dialects_to_try:
+        try:
+            parsed = [s for s in sqlglot.parse(sql, dialect=cand_dialect) if s is not None]
+            if any(isinstance(s, exp.Create) for s in parsed):
+                statements = parsed
+                norm_dialect = cand_dialect
                 break
-
-    col_block = sql[paren_start + 1:paren_end]
-
-    # Parse individual column lines
-    for line in col_block.split("\n"):
-        line = line.strip().rstrip(",")
-        if not line or line.startswith("--"):
+        except sqlglot.errors.ParseError:
             continue
 
-        col_match = re.match(
-            r"(\w+)\s+(\S+(?:\s*<[^>]+>)?)\s*(?:COMMENT\s+'([^']*)')?",
-            line,
-            re.IGNORECASE,
-        )
-        if col_match:
-            columns.append({
-                "name": col_match.group(1),
-                "type": col_match.group(2),
-                "comment": col_match.group(3) or "",
-            })
+    results: list[dict[str, Any]] = []
+    for stmt in statements:
+        if not isinstance(stmt, exp.Create):
+            continue
+        if str(stmt.args.get("kind") or "").upper() not in ("TABLE", ""):
+            continue
+        info = _extract_create_table_info(stmt, dialect=norm_dialect)
+        if info:
+            results.append(info)
+    return results
 
-    # Extract table comment
+
+def _extract_create_table_info(
+    stmt: exp.Create,
+    *,
+    dialect: str | None = None,
+) -> dict[str, Any] | None:
+    target = stmt.this
+    columns: list[dict[str, str]] = []
+    col_names_seen: set[str] = set()
+
+    if isinstance(target, exp.Schema):
+        table_expr = target.this
+        for col_def in target.expressions:
+            if isinstance(col_def, exp.ColumnDef):
+                col_dict = _extract_column_def(col_def, dialect=dialect)
+                if col_dict["name"].lower() not in col_names_seen:
+                    col_names_seen.add(col_dict["name"].lower())
+                    columns.append(col_dict)
+    elif isinstance(target, exp.Table):
+        table_expr = target
+    else:
+        return None
+
+    if not isinstance(table_expr, exp.Table):
+        return None
+
+    table_name = format_table_expr(table_expr)
+    if not table_name:
+        return None
+
     table_comment = ""
-    comment_match = re.search(r"COMMENT\s+'([^']*)';\s*$", sql, re.IGNORECASE)
-    if comment_match:
-        table_comment = comment_match.group(1)
+    partition_by: list[str] = []
 
-    # Detect partition column
-    partition_match = re.search(r"PARTITIONED\s+BY\s*\((\w+)\)", sql, re.IGNORECASE)
-    partition_col = partition_match.group(1) if partition_match else None
+    props = stmt.args.get("properties")
+    if isinstance(props, exp.Properties):
+        for prop in props.expressions:
+            # Table comment (Spark/Trino/Snowflake/MySQL)
+            if isinstance(prop, exp.SchemaCommentProperty) and prop.this is not None:
+                table_comment = str(prop.this.name)
 
+            # PARTITIONED BY (...) / PARTITION BY ... (must precede exp.Property check!)
+            elif isinstance(prop, exp.PartitionedByProperty):
+                part_cols, extra_col_defs = _extract_partition_property(
+                    prop, dialect=dialect
+                )
+                partition_by.extend(part_cols)
+                for col_dict in extra_col_defs:
+                    if col_dict["name"].lower() not in col_names_seen:
+                        col_names_seen.add(col_dict["name"].lower())
+                        columns.append(col_dict)
+
+            # Snowflake CLUSTER BY (...)
+            elif isinstance(prop, exp.Cluster):
+                for col in prop.find_all(exp.Column):
+                    if col.name:
+                        partition_by.append(col.name)
+
+            # BigQuery OPTIONS(description=...) or Trino WITH (partitioning = ARRAY[...])
+            elif isinstance(prop, exp.Property):
+                prop_key = str(prop.name or "").strip().lower()
+                prop_val = prop.args.get("value")
+                if prop_key in ("description", "comment") and prop_val is not None:
+                    table_comment = str(prop_val.name)
+                elif prop_key in ("partitioning", "partitioned_by") and prop_val is not None:
+                    partition_by.extend(_extract_partition_values(prop_val))
+
+    dedup_partitions = list(dict.fromkeys(p for p in partition_by if p))
     return {
         "table": table_name,
         "comment": table_comment,
         "columns": columns,
-        "partition_column": partition_col,
+        "partition_by": dedup_partitions,
+        "partition_column": dedup_partitions[0] if dedup_partitions else None,
     }
 
 
-def _parse_sqlmesh_model(sql: str) -> dict | None:
-    """Parse a SQLMesh MODEL block for metadata."""
+def _extract_column_def(
+    col_def: exp.ColumnDef, *, dialect: str | None = None
+) -> dict[str, str]:
+    col_type = col_def.kind.sql(dialect=dialect) if col_def.kind is not None else ""
+    comment = ""
+    for constraint in col_def.constraints:
+        kind = constraint.kind
+        if isinstance(kind, exp.CommentColumnConstraint) and kind.this is not None:
+            comment = str(kind.this.name)
+            break
+        if isinstance(kind, exp.Properties):
+            for p in kind.expressions:
+                if isinstance(p, exp.Property) and str(p.name or "").lower() in (
+                    "description",
+                    "comment",
+                ):
+                    val = p.args.get("value")
+                    if val is not None:
+                        comment = str(val.name)
+                        break
+    return {
+        "name": col_def.name,
+        "type": col_type,
+        "comment": comment,
+    }
+
+
+def _extract_partition_property(
+    prop: exp.PartitionedByProperty, *, dialect: str | None = None
+) -> tuple[list[str], list[dict[str, str]]]:
+    cols: list[str] = []
+    extra_defs: list[dict[str, str]] = []
+    inner = prop.this
+
+    if isinstance(inner, exp.Schema):
+        for expr in inner.expressions:
+            if isinstance(expr, exp.ColumnDef):
+                cols.append(expr.name)
+                extra_defs.append(_extract_column_def(expr, dialect=dialect))
+            elif isinstance(expr, (exp.Identifier, exp.Column)):
+                cols.append(expr.name)
+            else:
+                for ident in expr.find_all(exp.Column):
+                    if ident.name:
+                        cols.append(ident.name)
+    elif isinstance(inner, (exp.Identifier, exp.Column)):
+        cols.append(inner.name)
+    elif inner is not None:
+        # e.g. Postgres PARTITION BY RANGE (invoice_date) or BigQuery PARTITION BY DATE(ts)
+        found_cols = [c.name for c in inner.find_all(exp.Column) if c.name]
+        if found_cols:
+            cols.extend(found_cols)
+        else:
+            for ident in inner.find_all(exp.Identifier):
+                if ident.name:
+                    cols.append(ident.name)
+
+    return cols, extra_defs
+
+
+def _extract_partition_values(val: exp.Expression) -> list[str]:
+    """Extract column names from Trino/Iceberg partitioning arrays like ARRAY['day(ts)', 'dt']."""
+    raw_items: list[str] = []
+    if isinstance(val, exp.Array):
+        for elem in val.expressions:
+            if isinstance(elem, exp.Literal):
+                raw_items.append(str(elem.this))
+            elif isinstance(elem, (exp.Column, exp.Identifier)):
+                raw_items.append(elem.name)
+    elif isinstance(val, exp.Literal):
+        raw_items.append(str(val.this))
+
+    cols: list[str] = []
+    for item in raw_items:
+        stripped = item.strip()
+        m = _TRANSFORM_COL_RE.match(stripped)
+        if m:
+            cols.append(m.group(1))
+        elif stripped:
+            cols.append(stripped)
+    return cols
+
+
+def _parse_dbt_manifest(manifest_path: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Parse dbt target/manifest.json into (domain, model_dict) pairs."""
+    try:
+        data = json.loads(manifest_path.read_text())
+    except (json.JSONDecodeError, OSError) as exc:
+        logger.warning("Failed to parse dbt manifest {}: {}", manifest_path, exc)
+        return []
+
+    results: list[tuple[str, dict[str, Any]]] = []
+    all_nodes: dict[str, Any] = {}
+    if isinstance(data.get("nodes"), dict):
+        all_nodes.update(data["nodes"])
+    if isinstance(data.get("sources"), dict):
+        all_nodes.update(data["sources"])
+
+    for node in all_nodes.values():
+        if not isinstance(node, dict):
+            continue
+        res_type = node.get("resource_type")
+        if res_type not in ("model", "seed", "snapshot", "source"):
+            continue
+
+        schema = str(node.get("schema") or "")
+        name = str(node.get("alias") or node.get("identifier") or node.get("name") or "")
+        if not name:
+            continue
+
+        table_name = f"{schema}.{name}" if schema else name
+        fqn = node.get("fqn") or []
+        domain_raw = fqn[1] if len(fqn) >= 3 else (schema or "dbt")
+        domain = _safe_domain_name(str(domain_raw))
+
+        columns: list[dict[str, str]] = []
+        raw_cols = node.get("columns") or {}
+        if isinstance(raw_cols, dict):
+            for col_name, col_meta in raw_cols.items():
+                if not isinstance(col_meta, dict):
+                    continue
+                columns.append(
+                    {
+                        "name": str(col_meta.get("name") or col_name),
+                        "type": str(col_meta.get("data_type") or ""),
+                        "comment": str(col_meta.get("description") or ""),
+                    }
+                )
+
+        config = node.get("config") or {}
+        meta = {**(node.get("meta") or {}), **(config.get("meta") or {})}
+        partition_by = _parse_dbt_partition_by(
+            config.get("partition_by") or meta.get("partition_by")
+        )
+        required_filters = _as_list(meta.get("required_filters"))
+        tags = _as_list(node.get("tags")) + _as_list(config.get("tags"))
+
+        results.append(
+            (
+                domain,
+                {
+                    "table": table_name,
+                    "comment": str(node.get("description") or ""),
+                    "columns": columns,
+                    "tags": list(dict.fromkeys(tags)),
+                    "partition_by": partition_by,
+                    "required_filters": required_filters,
+                    "materialized": str(config.get("materialized") or res_type),
+                },
+            )
+        )
+
+    return results
+
+
+def _parse_dbt_yaml(
+    yml_file: Path, yaml_root: Path
+) -> list[tuple[str, dict[str, Any]]]:
+    """Parse a dbt schema YAML file (models: / sources:) into (domain, model_dict) pairs."""
+    try:
+        data = yaml.safe_load(yml_file.read_text())
+    except (yaml.YAMLError, OSError) as exc:
+        logger.warning("Failed to parse dbt YAML {}: {}", yml_file, exc)
+        return []
+
+    if not isinstance(data, dict):
+        return []
+
+    rel = yml_file.relative_to(yaml_root)
+    default_domain = _safe_domain_name(rel.parts[0] if len(rel.parts) > 1 else yml_file.stem)
+    results: list[tuple[str, dict[str, Any]]] = []
+
+    # Models
+    for model in data.get("models") or []:
+        if not isinstance(model, dict) or not model.get("name"):
+            continue
+        config = model.get("config") or {}
+        meta = {**(model.get("meta") or {}), **(config.get("meta") or {})}
+        schema = str(config.get("schema") or meta.get("schema") or "")
+        name = str(config.get("alias") or model["name"])
+        table_name = f"{schema}.{name}" if schema else name
+        domain = _safe_domain_name(str(meta.get("domain") or default_domain))
+
+        columns = [
+            {
+                "name": str(c["name"]),
+                "type": str(c.get("data_type") or ""),
+                "comment": str(c.get("description") or ""),
+            }
+            for c in (model.get("columns") or [])
+            if isinstance(c, dict) and c.get("name")
+        ]
+        partition_by = _parse_dbt_partition_by(
+            config.get("partition_by") or meta.get("partition_by")
+        )
+        required_filters = _as_list(meta.get("required_filters"))
+        tags = _as_list(model.get("tags")) + _as_list(config.get("tags"))
+
+        results.append(
+            (
+                domain,
+                {
+                    "table": table_name,
+                    "comment": str(model.get("description") or ""),
+                    "columns": columns,
+                    "tags": list(dict.fromkeys(tags)),
+                    "partition_by": partition_by,
+                    "required_filters": required_filters,
+                    "materialized": str(config.get("materialized") or "model"),
+                },
+            )
+        )
+
+    # Sources
+    for source in data.get("sources") or []:
+        if not isinstance(source, dict):
+            continue
+        src_schema = str(source.get("schema") or source.get("name") or "")
+        domain = _safe_domain_name(str(source.get("name") or default_domain))
+        for tbl in source.get("tables") or []:
+            if not isinstance(tbl, dict) or not tbl.get("name"):
+                continue
+            tbl_name = str(tbl.get("identifier") or tbl["name"])
+            full = f"{src_schema}.{tbl_name}" if src_schema else tbl_name
+            meta = tbl.get("meta") or {}
+            columns = [
+                {
+                    "name": str(c["name"]),
+                    "type": str(c.get("data_type") or ""),
+                    "comment": str(c.get("description") or ""),
+                }
+                for c in (tbl.get("columns") or [])
+                if isinstance(c, dict) and c.get("name")
+            ]
+            results.append(
+                (
+                    domain,
+                    {
+                        "table": full,
+                        "comment": str(tbl.get("description") or ""),
+                        "columns": columns,
+                        "tags": _as_list(tbl.get("tags")),
+                        "partition_by": _parse_dbt_partition_by(meta.get("partition_by")),
+                        "required_filters": _as_list(meta.get("required_filters")),
+                        "materialized": "source",
+                    },
+                )
+            )
+
+    return results
+
+
+def _parse_dbt_partition_by(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [raw.strip()] if raw.strip() else []
+    if isinstance(raw, dict):
+        field_name = raw.get("field") or raw.get("column")
+        return [str(field_name)] if field_name else []
+    if isinstance(raw, list):
+        out: list[str] = []
+        for item in raw:
+            out.extend(_parse_dbt_partition_by(item))
+        return list(dict.fromkeys(out))
+    return []
+
+
+def _parse_sqlmesh_model(
+    sql: str, *, dialect: str | None = None
+) -> dict[str, Any] | None:
+    """Parse a SQLMesh MODEL block for metadata, partition columns, and lineage."""
     model_match = re.search(r"MODEL\s*\((.*?)\);", sql, re.DOTALL | re.IGNORECASE)
     if not model_match:
         return None
 
     block = model_match.group(1)
+    info: dict[str, Any] = {}
 
-    info: dict = {}
-
-    # Extract name
-    name_match = re.search(r"name\s+(\S+)", block)
+    name_match = re.search(r"\bname\s+([^\s,]+)", block)
     if name_match:
-        info["name"] = name_match.group(1).rstrip(",")
+        info["name"] = name_match.group(1).strip().strip('"`')
 
-    # Extract kind
-    kind_match = re.search(r"kind\s+(\w+)", block)
+    kind_match = re.search(r"\bkind\s+(\w+)", block)
     if kind_match:
         info["kind"] = kind_match.group(1)
 
-    # Extract grain
-    grain_match = re.search(r"grain\s*\(([^)]+)\)", block)
+    grain_match = re.search(r"\bgrain\s*\(([^)]+)\)", block)
     if grain_match:
-        info["grain"] = [g.strip() for g in grain_match.group(1).split(",")]
+        info["grain"] = [g.strip().strip('"`') for g in grain_match.group(1).split(",") if g.strip()]
 
-    # Extract cron
-    cron_match = re.search(r"cron\s+'([^']+)'", block)
+    cron_match = re.search(r"\bcron\s+'([^']+)'", block)
     if cron_match:
         info["cron"] = cron_match.group(1)
 
-    # Extract columns
-    cols_match = re.search(r"columns\s*\((.*?)\)\s*(?:,|\))", block, re.DOTALL)
+    desc_match = re.search(r"\bdescription\s+'([^']+)'", block)
+    if desc_match:
+        info["description"] = desc_match.group(1)
+
+    # Extract partition columns from time_column or partitioned_by
+    partition_by: list[str] = []
+    time_col_match = re.search(r"\btime_column\s+(?:\(\s*)?([A-Za-z_][A-Za-z0-9_]*)", block)
+    if time_col_match:
+        partition_by.append(time_col_match.group(1))
+    part_by_match = re.search(r"\bpartitioned_by\s*\(([^)]+)\)", block)
+    if part_by_match:
+        for item in part_by_match.group(1).split(","):
+            col = item.strip().strip('"`\'')
+            m = _TRANSFORM_COL_RE.match(col)
+            partition_by.append(m.group(1) if m else col)
+    if partition_by:
+        info["partition_by"] = list(dict.fromkeys(p for p in partition_by if p))
+
+    # Extract declared columns
+    cols_match = re.search(r"\bcolumns\s*\((.*?)\)\s*(?:,|\)|$)", block, re.DOTALL)
     if cols_match:
-        col_lines = cols_match.group(1).strip().split("\n")
         columns = []
-        for line in col_lines:
+        for line in cols_match.group(1).strip().split("\n"):
             line = line.strip().rstrip(",")
+            if not line or line.startswith("--"):
+                continue
             parts = line.split(None, 1)
             if len(parts) == 2:
-                columns.append({"name": parts[0], "type": parts[1]})
-        info["columns"] = columns
+                columns.append({"name": parts[0].strip('"`'), "type": parts[1].strip()})
+        if columns:
+            info["columns"] = columns
 
-    # Extract source tables from the SQL body (after the MODEL block)
-    body = sql[model_match.end():]
-    table_refs = re.findall(r"(?:FROM|JOIN)\s+(\w+\.\w+)", body, re.IGNORECASE)
-    info["source_tables"] = list(set(table_refs))
+    # Extract source tables via sqlglot (falling back to regex if SQLMesh macros fail parse)
+    body = sql[model_match.end() :].strip()
+    source_tables: list[str] = []
+    if body:
+        try:
+            # Replace SQLMesh @macro tokens with dummy literals so sqlglot parses cleanly
+            sanitized_body = re.sub(r"@[A-Za-z_][A-Za-z0-9_]*", "'macro'", body)
+            parsed = sqlglot.parse_one(sanitized_body, dialect=dialect)
+            source_tables = extract_tables(parsed)
+        except Exception:
+            source_tables = list(
+                dict.fromkeys(
+                    re.findall(r"(?:FROM|JOIN)\s+([A-Za-z0-9_]+\.[A-Za-z0-9_]+)", body, re.IGNORECASE)
+                )
+            )
+    info["source_tables"] = source_tables
 
     return info if info.get("name") else None
 
 
-def _write_domain_file(knowledge_path: Path, domain: str, tables: list[dict], source: str):
-    """Write a domain knowledge markdown file."""
+def _upsert_domain_catalog(
+    knowledge_path: Path,
+    domain: str,
+    *,
+    section_name: str,
+    section_markdown: str,
+    tables: list[str],
+    columns_by_table: dict[str, list[str]],
+    table_rules: dict[str, dict[str, list[str]]],
+    confidence: str = "high",
+) -> Path:
+    """Create or idempotently update ``domains/<domain>.md`` without duplicate sections."""
     filepath = knowledge_path / f"{domain}.md"
+    start_marker = _SECTION_START_TMPL.format(name=section_name)
+    end_marker = _SECTION_END_TMPL.format(name=section_name)
+    wrapped_section = f"{start_marker}\n{section_markdown.strip()}\n{end_marker}"
 
-    frontmatter = {
+    if filepath.exists():
+        existing_text = filepath.read_text()
+        existing_fm, existing_body = _split_frontmatter(existing_text)
+    else:
+        existing_fm = {}
+        existing_body = f"# {domain.replace('_', ' ').title()} Domain\n"
+
+    # Merge frontmatter idempotently
+    merged_tables = list(
+        dict.fromkeys([*_as_list(existing_fm.get("tables")), *tables])
+    )
+    existing_cols = existing_fm.get("columns")
+    merged_cols: dict[str, list[str]] = (
+        dict(existing_cols) if isinstance(existing_cols, dict) else {}
+    )
+    for tbl, cols in columns_by_table.items():
+        if cols:
+            merged_cols[tbl] = list(dict.fromkeys(cols))
+
+    existing_rules = existing_fm.get("table_rules")
+    merged_rules: dict[str, dict[str, list[str]]] = (
+        dict(existing_rules) if isinstance(existing_rules, dict) else {}
+    )
+    for tbl, rule_cfg in table_rules.items():
+        merged_rules[tbl] = rule_cfg
+
+    frontmatter: dict[str, Any] = {
         "type": "domain_catalog",
         "domain": domain,
-        "created": date.today().isoformat(),
-        "validated": None,
-        "status": "active",
-        "confidence": "high",
-        "tables": [t["table"] for t in tables],
+        "created": existing_fm.get("created") or date.today().isoformat(),
+        "validated": existing_fm.get("validated"),
+        "status": existing_fm.get("status") or "active",
+        "confidence": existing_fm.get("confidence") or confidence,
+        "tables": merged_tables,
     }
+    if merged_cols:
+        frontmatter["columns"] = merged_cols
+    if merged_rules:
+        frontmatter["table_rules"] = merged_rules
 
+    # Replace existing managed section or append cleanly
+    pattern = re.compile(
+        rf"{re.escape(start_marker)}.*?{re.escape(end_marker)}",
+        re.DOTALL,
+    )
+    if pattern.search(existing_body):
+        new_body = pattern.sub(lambda _: wrapped_section, existing_body, count=1)
+    else:
+        new_body = existing_body.rstrip() + "\n\n" + wrapped_section + "\n"
+
+    rendered = (
+        f"---\n{yaml.safe_dump(frontmatter, default_flow_style=False, sort_keys=False)}---\n"
+        f"{new_body.lstrip()}"
+    )
+    if not rendered.endswith("\n"):
+        rendered += "\n"
+    filepath.write_text(rendered)
+    return filepath
+
+
+def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) >= 3:
+            try:
+                fm = yaml.safe_load(parts[1]) or {}
+                if isinstance(fm, dict):
+                    return fm, parts[2].lstrip("\n")
+            except yaml.YAMLError:
+                pass
+    return {}, text
+
+
+def _render_schema_section(tables: list[dict[str, Any]], source: str) -> str:
     lines = [
-        f"---\n{yaml.dump(frontmatter, default_flow_style=False)}---",
-        f"# {domain.replace('_', ' ').title()} Domain",
-        f"\nSeeded from `{source}` on {date.today().isoformat()}.",
-        f"\n## Tables ({len(tables)})\n",
+        f"## Tables ({len(tables)})",
+        f"\n*Seeded from `{source}`.*",
+        "",
     ]
-
     for table in tables:
         lines.append(f"### `{table['table']}`")
         if table.get("comment"):
-            lines.append(f"{table['comment']}")
-        if table.get("partition_column"):
-            lines.append(f"\n**Partition column:** `{table['partition_column']}`")
+            lines.append(table["comment"])
+        parts = table.get("partition_by") or []
+        if parts:
+            lines.append(
+                "\n**Partition columns:** " + ", ".join(f"`{p}`" for p in parts)
+            )
         if table.get("columns"):
             lines.append("\n| Column | Type | Description |")
             lines.append("|--------|------|-------------|")
             for col in table["columns"]:
-                lines.append(f"| `{col['name']}` | `{col['type']}` | {col.get('comment', '')} |")
+                lines.append(
+                    f"| `{col['name']}` | `{col['type']}` | {col.get('comment', '')} |"
+                )
         lines.append("")
+    return "\n".join(lines).strip()
 
-    filepath.write_text("\n".join(lines) + "\n")
+
+def _render_dbt_section(models: list[dict[str, Any]]) -> str:
+    lines = [f"## dbt Models ({len(models)})\n"]
+    for model in models:
+        lines.append(f"### `{model['table']}`")
+        if model.get("comment"):
+            lines.append(model["comment"])
+        if model.get("materialized"):
+            lines.append(f"- **Materialized:** {model['materialized']}")
+        if model.get("tags"):
+            lines.append(f"- **Tags:** {', '.join(f'`{t}`' for t in model['tags'])}")
+        if model.get("partition_by"):
+            lines.append(
+                f"- **Partitioned by:** {', '.join(f'`{p}`' for p in model['partition_by'])}"
+            )
+        if model.get("required_filters"):
+            lines.append(
+                f"- **Required filters:** {', '.join(f'`{f}`' for f in model['required_filters'])}"
+            )
+        if model.get("columns"):
+            lines.append("\n| Column | Type | Description |")
+            lines.append("|--------|------|-------------|")
+            for col in model["columns"]:
+                lines.append(
+                    f"| `{col['name']}` | `{col.get('type', '')}` | {col.get('comment', '')} |"
+                )
+        lines.append("")
+    return "\n".join(lines).strip()
 
 
-def _enrich_domain_file(knowledge_path: Path, domain: str, models: list[dict]):
-    """Append SQLMesh model info to existing domain file or create new one."""
-    filepath = knowledge_path / f"{domain}.md"
-
-    lines = [
-        f"\n## SQLMesh Models ({len(models)})\n",
-    ]
-
+def _render_sqlmesh_section(models: list[dict[str, Any]]) -> str:
+    lines = [f"## SQLMesh Models ({len(models)})\n"]
     for model in models:
         lines.append(f"### `{model.get('name', 'unknown')}`")
+        if model.get("description"):
+            lines.append(model["description"])
         if model.get("kind"):
             lines.append(f"- **Kind:** {model['kind']}")
         if model.get("cron"):
             lines.append(f"- **Schedule:** `{model['cron']}`")
         if model.get("grain"):
-            lines.append(f"- **Grain:** {', '.join(f'`{g}`' for g in model['grain'])}")
+            lines.append(
+                f"- **Grain:** {', '.join(f'`{g}`' for g in model['grain'])}"
+            )
+        if model.get("partition_by"):
+            lines.append(
+                f"- **Partitioned by:** {', '.join(f'`{p}`' for p in model['partition_by'])}"
+            )
         if model.get("source_tables"):
-            lines.append(f"- **Sources:** {', '.join(f'`{t}`' for t in model['source_tables'])}")
+            lines.append(
+                f"- **Sources:** {', '.join(f'`{t}`' for t in model['source_tables'])}"
+            )
         if model.get("source_file"):
             lines.append(f"- **File:** `{model['source_file']}`")
         lines.append("")
+    return "\n".join(lines).strip()
 
-    content = "\n".join(lines) + "\n"
 
-    if filepath.exists():
-        existing = filepath.read_text()
-        filepath.write_text(existing + content)
-    else:
-        frontmatter = {
-            "type": "domain_catalog",
-            "domain": domain,
-            "created": date.today().isoformat(),
-            "status": "active",
-            "confidence": "medium",
-            "tables": [m.get("name", "") for m in models],
-        }
-        md = f"---\n{yaml.dump(frontmatter, default_flow_style=False)}---\n# {domain.replace('_', ' ').title()} Domain (SQLMesh)\n\n{content}"
-        filepath.write_text(md)
+def _build_table_rules(items: list[dict[str, Any]]) -> dict[str, dict[str, list[str]]]:
+    rules: dict[str, dict[str, list[str]]] = {}
+    for item in items:
+        tbl = item.get("table")
+        if not tbl:
+            continue
+        part = _as_list(item.get("partition_by"))
+        req = _as_list(item.get("required_filters"))
+        if part or req:
+            entry: dict[str, list[str]] = {}
+            if part:
+                entry["partition_by"] = part
+            if req:
+                entry["required_filters"] = req
+            rules[str(tbl)] = entry
+    return rules
+
+
+def _merge_model_info(base: dict[str, Any], overlay: dict[str, Any]) -> None:
+    if overlay.get("comment") and not base.get("comment"):
+        base["comment"] = overlay["comment"]
+    if overlay.get("tags"):
+        base["tags"] = list(dict.fromkeys([*base.get("tags", []), *overlay["tags"]]))
+    if overlay.get("partition_by"):
+        base["partition_by"] = list(
+            dict.fromkeys([*base.get("partition_by", []), *overlay["partition_by"]])
+        )
+    if overlay.get("required_filters"):
+        base["required_filters"] = list(
+            dict.fromkeys([*base.get("required_filters", []), *overlay["required_filters"]])
+        )
+    if overlay.get("columns"):
+        by_name = {c["name"].lower(): dict(c) for c in base.get("columns", [])}
+        for col in overlay["columns"]:
+            k = col["name"].lower()
+            if k in by_name:
+                if col.get("comment") and not by_name[k].get("comment"):
+                    by_name[k]["comment"] = col["comment"]
+                if col.get("type") and not by_name[k].get("type"):
+                    by_name[k]["type"] = col["type"]
+            else:
+                by_name[k] = dict(col)
+        base["columns"] = list(by_name.values())
+
+
+def _safe_domain_name(name: str) -> str:
+    try:
+        return _sanitize_domain(name)
+    except ValueError:
+        cleaned = re.sub(r"[^a-z0-9_-]+", "_", name.lower()).strip("_-")
+        return cleaned or "default"
+
+
+def _infer_domain_from_table(table_name: str, fallback: str) -> str:
+    parts = [p for p in table_name.split(".") if p]
+    if len(parts) >= 2:
+        return _safe_domain_name(parts[-2])
+    return _safe_domain_name(fallback)
+
+
+def _dedupe_by_key(items: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    seen: dict[str, dict[str, Any]] = {}
+    for item in items:
+        k = str(item.get(key, "")).lower()
+        if k:
+            seen[k] = item
+    return list(seen.values())
+
+
+def _rel_source(sql_file: Path, models_path: Path) -> str:
+    try:
+        return str(sql_file.relative_to(models_path.parent.parent))
+    except ValueError:
+        return str(sql_file.relative_to(models_path))
+
+
+def _as_list(val: Any) -> list[str]:
+    if not val:
+        return []
+    if isinstance(val, str):
+        return [val] if val.strip() else []
+    if isinstance(val, (list, tuple, set)):
+        return [str(v) for v in val if str(v).strip()]
+    return []
