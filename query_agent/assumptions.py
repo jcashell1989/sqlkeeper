@@ -1,11 +1,26 @@
-"""Structured assumption extraction from SQL queries."""
+"""Structured assumption extraction and knowledge-driven SQL guardrails."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import sqlglot
 from sqlglot import exp
+
+from query_agent.validator import extract_tables, table_matches
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+
+@dataclass
+class TableRule:
+    """Knowledge-driven guardrail rule for a table (partition keys / required filters)."""
+
+    table: str
+    partition_by: list[str] = field(default_factory=list)
+    required_filters: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -19,70 +34,150 @@ class Assumptions:
     warnings: list[str] = field(default_factory=list)
 
 
-def extract_assumptions(sql: str, knowledge_tables: list[str] | None = None) -> Assumptions:
-    """Parse SQL with sqlglot and extract assumptions about what the query does."""
+def rules_from_entries(entries: Iterable[object]) -> list[TableRule]:
+    """Build TableRule objects from KnowledgeEntry-like objects with metadata."""
+    rules: list[TableRule] = []
+    for entry in entries:
+        meta = getattr(entry, "metadata", None) or {}
+        tables = getattr(entry, "tables", None) or meta.get("tables") or []
+        partition_by = _as_str_list(meta.get("partition_by"))
+        required_filters = _as_str_list(meta.get("required_filters"))
+        if not partition_by and not required_filters:
+            continue
+        for tbl in tables:
+            if tbl:
+                rules.append(
+                    TableRule(
+                        table=str(tbl),
+                        partition_by=list(partition_by),
+                        required_filters=list(required_filters),
+                    )
+                )
+    return rules
+
+
+def _as_str_list(val: object) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return [val] if val.strip() else []
+    if isinstance(val, (list, tuple, set)):
+        return [str(v) for v in val if str(v).strip()]
+    return []
+
+
+def extract_assumptions(
+    sql: str,
+    knowledge_tables: list[str] | None = None,
+    *,
+    dialect: str | None = None,
+    table_rules: list[TableRule] | None = None,
+) -> Assumptions:
+    """Parse SQL with sqlglot and extract assumptions and knowledge-driven warnings."""
     assumptions = Assumptions()
     knowledge_tables = knowledge_tables or []
+    table_rules = table_rules or []
+    norm_dialect = dialect.strip().lower() if dialect and dialect.strip() else None
 
     try:
-        parsed = sqlglot.parse(sql, dialect="trino")
+        parsed = sqlglot.parse(sql, dialect=norm_dialect)
     except Exception:
         assumptions.warnings.append("Could not parse SQL for assumption extraction")
         return assumptions
 
-    if not parsed or parsed[0] is None:
+    statements = [s for s in parsed if s is not None]
+    if not statements:
         return assumptions
 
-    stmt = parsed[0]
+    stmt = statements[0]
 
-    # Extract tables
-    for table in stmt.find_all(exp.Table):
-        parts = []
-        if table.db:
-            parts.append(table.db)
-        if table.name:
-            parts.append(table.name)
-        full_name = ".".join(parts) if parts else ""
-        if full_name and full_name not in assumptions.tables_used:
-            assumptions.tables_used.append(full_name)
+    # Extract real table references (excluding CTE aliases, unified 1/2/3-part names)
+    assumptions.tables_used = extract_tables(stmt)
 
-    # Extract join conditions
+    # Extract full JOIN ON / USING expressions
     for join in stmt.find_all(exp.Join):
-        on_clause = join.find(exp.EQ)
-        if on_clause:
-            assumptions.join_logic.append(on_clause.sql(dialect="trino"))
+        on_clause = join.args.get("on")
+        if on_clause is not None:
+            assumptions.join_logic.append(on_clause.sql(dialect=norm_dialect))
+        using_cols = join.args.get("using")
+        if using_cols:
+            cols_sql = ", ".join(c.sql(dialect=norm_dialect) for c in using_cols)
+            assumptions.join_logic.append(f"USING ({cols_sql})")
 
-    # Extract WHERE filters
+    # Extract WHERE filters and collect filtered column names
+    where_columns: set[str] = set()
     for where in stmt.find_all(exp.Where):
-        assumptions.filters_applied.append(where.this.sql(dialect="trino"))
+        assumptions.filters_applied.append(where.this.sql(dialect=norm_dialect))
+        for col in where.find_all(exp.Column):
+            if col.name:
+                where_columns.add(col.name.lower())
 
-    # Detect date-related filters
-    for col in stmt.find_all(exp.Column):
-        if col.name in ("dt", "date", "created_at", "updated_at", "event_time"):
-            # Look for comparisons involving this column
-            parent = col.parent
-            if parent and isinstance(parent, (exp.EQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Between)):
-                assumptions.date_interpretation = (
-                    f"Date filter on '{col.name}': {parent.sql(dialect='trino')}"
-                )
-                break
-
-    # Check for tables not in knowledge
+    # Collect partition columns from matching rules to aid date filter detection
+    rule_partition_cols: set[str] = set()
     for table in assumptions.tables_used:
-        table_base = table.split(".")[-1]
-        if not any(table_base in kt for kt in knowledge_tables):
+        for rule in table_rules:
+            if table_matches(table, rule.table):
+                rule_partition_cols.update(c.lower() for c in rule.partition_by)
+
+    # Detect date-related filters inside WHERE clauses
+    temporal_cols = {
+        "dt",
+        "date",
+        "ds",
+        "event_date",
+        "order_date",
+        "created_at",
+        "updated_at",
+        "event_time",
+        "timestamp",
+    } | rule_partition_cols
+
+    for where in stmt.find_all(exp.Where):
+        for col in where.find_all(exp.Column):
+            if col.name and col.name.lower() in temporal_cols:
+                parent = col.parent
+                if parent and isinstance(
+                    parent,
+                    (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Between, exp.In),
+                ):
+                    assumptions.date_interpretation = (
+                        f"Date filter on '{col.name}': {parent.sql(dialect=norm_dialect)}"
+                    )
+                    break
+        if assumptions.date_interpretation:
+            break
+
+    # Check for tables not in knowledge (trailing path-segment match, no raw substring match)
+    for table in assumptions.tables_used:
+        if not any(table_matches(table, kt) for kt in knowledge_tables):
             assumptions.unknowns.append(
                 f"Table '{table}' not found in knowledge base — verify it exists"
             )
 
-    # Add warnings for common pitfalls
-    if not any("dt" in f or "date" in f for f in assumptions.filters_applied) and any(
-        "fact_" in t for t in assumptions.tables_used
-    ):
-        assumptions.warnings.append(
-            "No date filter detected on fact table — this may scan a large amount of data. "
-            "Consider filtering on 'dt' partition column."
-        )
+    # Knowledge-driven partition & required-filter guardrail warnings
+    warned: set[tuple[str, str]] = set()
+    for table in assumptions.tables_used:
+        for rule in table_rules:
+            if not table_matches(table, rule.table):
+                continue
+
+            for part_col in rule.partition_by:
+                key = (table.lower(), part_col.lower())
+                if part_col.lower() not in where_columns and key not in warned:
+                    warned.add(key)
+                    assumptions.warnings.append(
+                        f"Table '{table}' is partitioned by '{part_col}' — no filter on "
+                        f"'{part_col}' detected in WHERE clause."
+                    )
+
+            for req_col in rule.required_filters:
+                key = (table.lower(), req_col.lower())
+                if req_col.lower() not in where_columns and key not in warned:
+                    warned.add(key)
+                    assumptions.warnings.append(
+                        f"Table '{table}' requires a filter on '{req_col}' — no filter on "
+                        f"'{req_col}' detected in WHERE clause."
+                    )
 
     return assumptions
 
