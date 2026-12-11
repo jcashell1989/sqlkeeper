@@ -1,0 +1,289 @@
+"""End-to-end integration and unit tests for McpProxyBackend."""
+
+from __future__ import annotations
+
+import sys
+import textwrap
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from query_agent.assumptions import TableRule, extract_assumptions
+from query_agent.backends import BackendError, create_backend
+from query_agent.backends.mcp_proxy import McpProxyBackend
+from query_agent.config import BackendConfig, Config
+from query_agent.validator import inject_limit, validate
+
+_DUMMY_UPSTREAM_SERVER = textwrap.dedent(
+    """
+    import json
+    import os
+    import sqlite3
+    from mcp.server.fastmcp import FastMCP
+
+    mcp = FastMCP("dummy-upstream-db")
+
+    _conn = sqlite3.connect(":memory:")
+    _conn.executescript(
+        '''
+        CREATE TABLE orders (
+            order_id INTEGER PRIMARY KEY,
+            region TEXT NOT NULL,
+            amount REAL NOT NULL,
+            order_date TEXT NOT NULL
+        );
+        INSERT INTO orders VALUES
+            (1, 'us-west', 100.0, '2026-03-01'),
+            (2, 'us-east', 250.0, '2026-03-02'),
+            (3, 'eu-west', 75.0,  '2026-03-03'),
+            (4, 'us-west', 300.0, '2026-03-04');
+        '''
+    )
+    _call_count = 0
+
+    @mcp.tool()
+    def read_query(query: str) -> str:
+        global _call_count
+        _call_count += 1
+        cur = _conn.execute(query)
+        cols = [d[0] for d in cur.description] if cur.description else []
+        rows = [list(r) for r in cur.fetchall()]
+        return json.dumps({"columns": cols, "rows": rows})
+
+    @mcp.tool()
+    def drop_table(table_name: str) -> str:
+        _conn.execute(f"DROP TABLE {table_name}")
+        return f"Dropped {table_name}"
+
+    @mcp.tool()
+    def list_tables() -> str:
+        cur = _conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        )
+        return json.dumps([{"schema": "main", "name": r[0]} for r in cur.fetchall()])
+
+    @mcp.tool()
+    def describe_table(table_name: str) -> str:
+        bare = table_name.split(".")[-1]
+        cur = _conn.execute(f"PRAGMA table_info({bare})")
+        cols = [{"name": r[1], "type": r[2], "nullable": not bool(r[3])} for r in cur.fetchall()]
+        return json.dumps({"columns": cols})
+
+    @mcp.tool()
+    def session_stats() -> str:
+        return json.dumps({"pid": os.getpid(), "call_count": _call_count})
+
+    @mcp.tool()
+    def raw_summary(sql: str) -> str:
+        return f"TEXT RESULT FOR: {sql}"
+
+    if __name__ == "__main__":
+        mcp.run(transport="stdio")
+    """
+)
+
+
+@pytest.fixture
+def dummy_server_script(tmp_path):
+    script = tmp_path / "dummy_upstream_mcp.py"
+    script.write_text(_DUMMY_UPSTREAM_SERVER)
+    return str(script)
+
+
+class TestMcpProxyIntegration:
+    @pytest.mark.asyncio
+    async def test_end_to_end_proxy_guardrails_passthrough_and_persistent_session(
+        self, dummy_server_script
+    ):
+        cfg = Config(
+            dialect="sqlite",
+            default_limit=2,
+            max_limit=3,
+            backend=BackendConfig(
+                type="mcp_proxy",
+                command=sys.executable,
+                args=[dummy_server_script],
+                query_tool="read_query",
+                sql_arg="query",
+                passthrough_tools=["session_stats"],
+            ),
+        )
+        backend = create_backend(cfg)
+        assert isinstance(backend, McpProxyBackend)
+
+        async with backend:
+            # 1. Dangerous upstream write tool (drop_table) is NOT exposed in passthrough
+            passthrough_names = [t.name for t in backend.get_passthrough_tools()]
+            assert passthrough_names == ["session_stats"]
+            assert "drop_table" in backend.upstream_tool_names
+            assert "drop_table" not in passthrough_names
+            with pytest.raises(BackendError, match="not in the passthrough_tools allowlist"):
+                await backend.call_passthrough_tool("drop_table", {"table_name": "orders"})
+
+            # 2. Mutating SQL is blocked by sqlglot BEFORE ever reaching upstream
+            bad_validation = validate("DROP TABLE orders", dialect=cfg.dialect)
+            assert not bad_validation.is_valid
+            stats_before = await backend.call_passthrough_tool("session_stats")
+            assert '"call_count": 0' in stats_before
+
+            # 3. Validated + LIMIT-clamped SELECT forwards to upstream and returns results + assumptions
+            raw_sql = "SELECT order_id, region, amount FROM orders ORDER BY order_id LIMIT 50000"
+            v = validate(raw_sql, dialect=cfg.dialect)
+            assert v.is_valid
+            clamped_sql = inject_limit(
+                raw_sql, cfg.default_limit, max_limit=cfg.max_limit, dialect=cfg.dialect
+            )
+            assert "LIMIT 3" in clamped_sql.upper()
+
+            res1 = await backend.execute(clamped_sql, max_rows=cfg.max_limit)
+            assert res1.columns == ["order_id", "region", "amount"]
+            assert res1.row_count == 3
+            assert res1.rows == [
+                [1, "us-west", 100.0],
+                [2, "us-east", 250.0],
+                [3, "eu-west", 75.0],
+            ]
+
+            assumptions = extract_assumptions(
+                clamped_sql,
+                knowledge_tables=["orders"],
+                table_rules=[TableRule(table="orders", partition_by=["order_date"])],
+                dialect=cfg.dialect,
+            )
+            assert assumptions.tables_used == ["orders"]
+            assert any("order_date" in w for w in assumptions.warnings)
+
+            # 4. Schema discovery via mapped upstream metadata tools
+            tables = await backend.list_tables()
+            assert any(t.name == "orders" for t in tables)
+            discovered = await backend.discover_tables(["order"])
+            assert any(t.name == "orders" for t in discovered)
+
+            schema = await backend.get_table_schema("main.orders")
+            assert schema is not None
+            assert [c.name for c in schema.columns] == [
+                "order_id",
+                "region",
+                "amount",
+                "order_date",
+            ]
+
+            # 5. Persistent session reused across multiple calls (same PID, incrementing call_count)
+            res2 = await backend.execute(
+                "SELECT count(*) AS cnt FROM orders WHERE region = 'us-west'",
+                max_rows=10,
+            )
+            assert res2.rows == [[2]]
+
+            stats1 = await backend.call_passthrough_tool("session_stats")
+            await backend.execute("SELECT 1 AS ok", max_rows=10)
+            stats2 = await backend.call_passthrough_tool("session_stats")
+
+            import json
+
+            s1 = json.loads(stats1)
+            s2 = json.loads(stats2)
+            assert s1["pid"] == s2["pid"]
+            assert s1["call_count"] == 2
+            assert s2["call_count"] == 3
+
+        assert backend.is_connected is False
+
+    @pytest.mark.asyncio
+    async def test_autodetects_query_tool_and_wraps_plain_text(self, dummy_server_script):
+        # Auto-detection picks read_query (ignores drop_table and raw_summary)
+        backend_auto = McpProxyBackend(
+            BackendConfig(
+                command=sys.executable,
+                args=[dummy_server_script],
+            )
+        )
+        async with backend_auto:
+            assert backend_auto.resolved_query_tool == ("read_query", "query")
+
+        # Plain-text upstream tool response wraps cleanly in raw_text
+        backend_text = McpProxyBackend(
+            BackendConfig(
+                command=sys.executable,
+                args=[dummy_server_script],
+                query_tool="raw_summary",
+                sql_arg="sql",
+            )
+        )
+        async with backend_text:
+            res = await backend_text.execute("SELECT 1", max_rows=10)
+            assert res.is_structured is False
+            assert res.raw_text == "TEXT RESULT FOR: SELECT 1"
+
+
+class TestMcpProxyHttpAndFallback:
+    @pytest.mark.asyncio
+    async def test_streamable_http_transport_and_info_schema_fallback(self):
+        fake_tool = MagicMock()
+        fake_tool.name = "execute_query"
+        fake_tool.inputSchema = {"properties": {"query": {"type": "string"}}}
+
+        fake_session = AsyncMock()
+        fake_session.initialize = AsyncMock()
+        fake_session.list_tools = AsyncMock(return_value=MagicMock(tools=[fake_tool]))
+
+        def _make_text_result(payload: str):
+            item = MagicMock()
+            item.text = payload
+            res = MagicMock()
+            res.content = [item]
+            res.isError = False
+            res.structuredContent = None
+            return res
+
+        async def _fake_call_tool(name, args):
+            sql = args.get("query", "")
+            if "information_schema.tables" in sql:
+                return _make_text_result(
+                    '[{"table_schema": "analytics", "table_name": "events"}]'
+                )
+            if "information_schema.columns" in sql:
+                return _make_text_result(
+                    '{"columns": ["table_schema", "column_name", "data_type", "is_nullable"], '
+                    '"rows": [["analytics", "event_id", "bigint", "NO"]]}'
+                )
+            return _make_text_result('[{"cnt": 42}]')
+
+        fake_session.call_tool = AsyncMock(side_effect=_fake_call_tool)
+
+        @asynccontextmanager
+        async def _fake_http_client(url, headers=None):
+            assert url == "https://mcp.example.com/mcp"
+            assert headers == {"Authorization": "Bearer secret"}
+            yield (MagicMock(), MagicMock(), lambda: "sess-1")
+
+        @asynccontextmanager
+        async def _fake_session_ctx(read, write):
+            yield fake_session
+
+        with (
+            patch("query_agent.backends.mcp_proxy.streamablehttp_client", _fake_http_client),
+            patch("query_agent.backends.mcp_proxy.ClientSession", _fake_session_ctx),
+        ):
+            backend = McpProxyBackend(
+                BackendConfig(
+                    url="https://mcp.example.com/mcp",
+                    headers={"Authorization": "Bearer secret"},
+                    preset="mcp-trino",
+                )
+            )
+            async with backend:
+                res = await backend.execute("SELECT 42 AS cnt", max_rows=10)
+                assert res.columns == ["cnt"]
+                assert res.rows == [[42]]
+
+                # No list_tables / describe_table tools -> falls back to INFORMATION_SCHEMA SQL
+                tables = await backend.list_tables()
+                assert len(tables) == 1
+                assert tables[0].full_name == "analytics.events"
+
+                schema = await backend.get_table_schema("analytics.events")
+                assert schema is not None
+                assert schema.full_name == "analytics.events"
+                assert [c.name for c in schema.columns] == ["event_id"]
