@@ -1,7 +1,7 @@
 [project]
 name = "sqlkeeper"
 version = "0.1.0"
-description = "Git-backed tribal knowledge and SQL guardrail MCP server for any SQL warehouse"
+description = "A lorekeeper and gatekeeper for your agentic SQL queries"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
