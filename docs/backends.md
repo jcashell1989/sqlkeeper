@@ -1,0 +1,105 @@
+# Execution Backends
+
+`sqlkeeper` routes SQL execution and schema discovery behind a single async `ExecutionBackend` interface. If no backend is configured—or if the backend is temporarily unreachable—`discover_tables`, `get_table_schema`, `get_knowledge`, and `validate_knowledge` degrade gracefully to knowledge-only mode.
+
+## DirectBackend
+
+Connects directly to your database with bounded row fetching (`fetchmany(max_rows + 1)`) and an in-memory TTL metadata cache so multi-keyword discovery does not trigger repeated full catalog scans.
+
+`dialect` is automatically inferred from the DSN scheme when omitted.
+
+### SQLite (Zero Extras)
+
+```yaml
+# sqlkeeper.yaml
+dsn: sqlite:///analytics.db
+```
+
+### DuckDB (Native Driver)
+
+Uses the native `duckdb` Python driver directly (`uv sync --extra duckdb`):
+
+```yaml
+# sqlkeeper.yaml
+dsn: duckdb:///warehouse.duckdb?read_only=true
+```
+
+### PostgreSQL, Trino, Snowflake, BigQuery & Others (SQLAlchemy 2.0)
+
+Uses SQLAlchemy 2.0 with `pool_pre_ping=True` and `sqlalchemy.inspect()` (with 3-part `catalog.schema.table` support where applicable).
+
+**PostgreSQL (`uv sync --extra postgres`):**
+
+```yaml
+dsn: postgresql+psycopg://analyst:${PG_PASSWORD}@db.internal:5432/analytics
+```
+
+**Trino (`uv sync --extra trino`):**
+
+```yaml
+dialect: trino
+catalog: iceberg
+backend:
+  type: direct
+  dsn: trino://analyst@trino.internal:8080/iceberg
+```
+
+Legacy `TRINO_HOST`, `TRINO_PORT`, `TRINO_USER`, `TRINO_USERNAME`, `TRINO_PASSWORD`, and `TRINO_HTTP_SCHEME` environment variables are also supported as a direct Trino fallback (HTTPS is enforced when password auth is enabled).
+
+**Snowflake (with `snowflake-sqlalchemy`):**
+
+```yaml
+backend:
+  type: direct
+  dsn: snowflake://${SNOWFLAKE_USER}:${SNOWFLAKE_PASSWORD}@acme.us-east-1/ANALYTICS/PUBLIC
+```
+
+---
+
+## McpProxyBackend
+
+Place `sqlkeeper` directly between your AI agent and an existing database MCP server. `sqlkeeper` maintains a persistent `ClientSession` across the server's lifespan (keeping upstream SSO/auth and DB pools warm), validates and clamps SQL before forwarding, and **never** blindly exposes upstream write/DDL tools.
+
+### Local `stdio` Upstream MCP (e.g., `snowflake-mcp`)
+
+```yaml
+# sqlkeeper.yaml
+dialect: snowflake
+require_approval: true
+backend:
+  type: mcp_proxy
+  preset: snowflake-mcp
+  command: uvx
+  args: ["mcp-snowflake-server"]
+  env:
+    SNOWFLAKE_ACCOUNT: "${SNOWFLAKE_ACCOUNT}"
+    SNOWFLAKE_USER: "${SNOWFLAKE_USER}"
+  query_tool: read_query
+  sql_arg: query
+  list_tables_tool: list_tables
+  schema_tool: describe_table
+  # Only vetted read-only tools listed here are exposed to the agent
+  passthrough_tools:
+    - list_databases
+```
+
+### Remote Streamable HTTP Upstream MCP (e.g., `mcp-trino`)
+
+```yaml
+# sqlkeeper.yaml
+dialect: trino
+backend:
+  type: mcp_proxy
+  preset: mcp-trino
+  url: https://mcp-trino.internal.example.com/mcp
+  headers:
+    Authorization: "Bearer ${MCP_TRINO_TOKEN}"
+```
+
+### Tool Mapping, Presets & Fallbacks
+
+- **Built-in presets:** `mcp-trino`, `postgres-mcp`, `snowflake-mcp`, `bigquery-mcp`, `duckdb-mcp`, and `sqlite-mcp`.
+- **Smart auto-detection:** When `query_tool`/`sql_arg` are omitted and no preset matches, `McpProxyBackend` auto-detects unambiguous read-only query tools (explicitly ignoring names containing `write`, `drop`, `delete`, `insert`, `update`, `create`, `alter`, `mutate`, `ddl`, or `truncate`).
+- **Result parsing:** Parses JSON tool responses (`{"columns": [...], "rows": [...]}` or lists of row dicts) into structured markdown tables; falls back cleanly to wrapping upstream text output.
+- **Schema fallback:** Uses mapped `list_tables_tool` / `schema_tool` when available, and falls back to ANSI `INFORMATION_SCHEMA` queries via `query_tool` otherwise.
+- **Passthrough allowlist:** Only tools explicitly named in `passthrough_tools` are registered on the `sqlkeeper` MCP server. Any other upstream tool remains hidden and blocked.

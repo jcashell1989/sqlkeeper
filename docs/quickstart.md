@@ -1,0 +1,109 @@
+# Quickstart & Configuration
+
+## Installation
+
+### Run with `uvx`
+
+SQLite and offline/knowledge-only modes require zero extra drivers:
+
+```bash
+uvx sqlkeeper --dsn sqlite:///demo.db serve
+uvx sqlkeeper --dialect postgres check "SELECT * FROM sales.orders"
+```
+
+Include optional driver extras on the fly:
+
+```bash
+uvx --with duckdb sqlkeeper --dsn duckdb:///analytics.duckdb serve
+uvx --with "psycopg[binary]" sqlkeeper --dsn postgresql+psycopg://user:pass@localhost/db serve
+uvx --with trino sqlkeeper --dsn trino://user@trino.internal:8080/iceberg serve
+```
+
+### Install from Source
+
+```bash
+git clone https://tangled.org/julian.levhicks.com/sqlkeeper.git
+cd sqlkeeper
+uv sync                  # core (SQLite + SQLAlchemy + MCP)
+uv sync --extra postgres # or --extra duckdb / --extra trino
+```
+
+## Configuration
+
+`sqlkeeper` resolves the project root from your current working directory (`.git`, `sqlkeeper.yaml`, or `.sqlkeeper/`) and never writes into `site-packages`.
+
+Precedence (highest to lowest): **CLI flags** (`--dsn`, `--dialect`, `--config`) → **Environment variables** (`SQLKEEPER_*`) → **`sqlkeeper.yaml`** → **Defaults**.
+
+```yaml
+# sqlkeeper.yaml
+dsn: postgresql+psycopg://analyst:${PG_PASSWORD}@db.internal:5432/analytics
+default_limit: 100
+max_limit: 5000
+require_approval: false
+```
+
+`${VAR}` placeholders inside `dsn`, `url`, `env`, and `headers` expand automatically from your environment.
+
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `SQLKEEPER_DSN` | none | Direct database DSN (`sqlite:///…`, `duckdb:///…`, `postgresql://…`, `trino://…`). |
+| `SQLKEEPER_DIALECT` | inferred from DSN/preset | `sqlglot` dialect (`sqlite`, `duckdb`, `postgres`, `trino`, `snowflake`, `bigquery`, `tsql`, `mysql`). |
+| `SQLKEEPER_KNOWLEDGE_DIR` | `<repo root>/.sqlkeeper` | Directory storing git-backed markdown knowledge files. |
+| `SQLKEEPER_DEFAULT_LIMIT` | `100` | Outer `LIMIT` injected when a query omits one. |
+| `SQLKEEPER_MAX_LIMIT` | `10000` | Hard ceiling for outer `LIMIT` clamping. |
+| `SQLKEEPER_REQUIRE_APPROVAL` | `false` | Stage agent learnings in `_staging/` for human CLI/git review. |
+| `SQLKEEPER_CATALOG` | none | Default catalog name for multi-catalog engines (e.g., Trino). |
+| `SQLKEEPER_BACKEND` | auto-detected | `direct` or `mcp_proxy`. |
+| `SQLKEEPER_MCP_COMMAND` | none | Upstream stdio MCP executable. |
+| `SQLKEEPER_MCP_ARGS` | none | Upstream stdio MCP arguments (JSON array or shell-split string). |
+| `SQLKEEPER_MCP_URL` | none | Upstream Streamable HTTP MCP endpoint URL. |
+| `SQLKEEPER_MCP_PRESET` | none | Built-in proxy preset (`mcp-trino`, `postgres-mcp`, `snowflake-mcp`, `bigquery-mcp`, `duckdb-mcp`, `sqlite-mcp`). |
+| `SQLKEEPER_MCP_QUERY_TOOL` | auto-detected | Explicit upstream query tool name. |
+| `SQLKEEPER_MCP_SQL_ARG` | auto-detected | Explicit SQL parameter name on the upstream query tool. |
+| `SQLKEEPER_MCP_SCHEMA_TOOL` | auto-detected | Optional upstream table-describe tool name. |
+| `SQLKEEPER_MCP_LIST_TABLES_TOOL` | auto-detected | Optional upstream table-listing tool name. |
+| `SQLKEEPER_MCP_PASSTHROUGH_TOOLS` | none | Comma-separated or JSON list of allowlisted read-only upstream tools. |
+
+## MCP Client Setup
+
+Add `sqlkeeper` to your MCP client config (e.g., Claude Code `~/.claude.json` or project `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "sqlkeeper": {
+      "command": "uvx",
+      "args": ["sqlkeeper", "serve"],
+      "env": {
+        "SQLKEEPER_DSN": "sqlite:///analytics.db"
+      }
+    }
+  }
+}
+```
+
+## CLI Reference
+
+```bash
+sqlkeeper serve                                       # start MCP server over stdio
+sqlkeeper check "SELECT * FROM sales.orders"          # validate SQL offline (CI / hooks)
+sqlkeeper query "SELECT count(*) FROM sales.orders"   # run validated query via backend
+sqlkeeper discover "orders by region"                 # search knowledge + backend tables
+sqlkeeper schema sales.orders                         # inspect columns via backend
+sqlkeeper get-knowledge "revenue"                     # search active tribal knowledge
+sqlkeeper knowledge list [--staged]                   # list active or staged entries
+sqlkeeper knowledge approve <file> | --all            # promote staged entries
+sqlkeeper knowledge reject <file>                     # delete a staged entry
+sqlkeeper knowledge seed [--schema-dir] [--dbt-dir] [--sqlmesh-dir]
+sqlkeeper knowledge validate [--domain NAME] [--offline] [--fail-on-issues]
+```
+
+## Development
+
+```bash
+uv sync
+uv run pytest -q
+uv run ruff check .
+```
