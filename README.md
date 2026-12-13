@@ -3,61 +3,62 @@
 </p>
 
 <p align="center">
-  A lorekeeper and gatekeeper for your agentic SQL queries.
+  A shared SQL knowledge base your agents build and correct as they work.
+  <br />
+  <em>In active development</em>
 </p>
 
-## Why
+A customer places an order on March 31 and pays on April 1. **Which month gets the revenue?**
 
-AI coding agents can write SQL, but they forget your warehouse's tribal knowledge—which tables require a partition filter, which columns are deprecated, or how core business metrics are actually joined.
+Your schema tells an agent that `orders.created_at` and `orders.paid_at` exist. Your team knows which date counts.
 
-`sqlkeeper` pairs a git-backed markdown knowledge store (`.sqlkeeper/`) with a dialect-agnostic [sqlglot](https://github.com/tobymao/sqlglot) read-only guardrail. It runs as an MCP server either directly in front of your database or transparently in front of any existing query MCP server.
+With SQLKeeper, your agent can save that decision in your project. The next agent to look up `orders` can see the rule alongside the columns, even in a fresh chat.
 
-```text
-AI Agent (Claude Code · Cursor · Codex · etc.)
-        │  MCP (stdio) / CLI (`check`, `query`, `knowledge`)
-        ▼
-    sqlkeeper  ◀──▶  .sqlkeeper/ (Git-backed Markdown + YAML rules)
-        │  sqlglot AST allowlist · outer LIMIT clamp · filter warnings
-        ├── DirectBackend     ──▶  SQLite · DuckDB · SQLAlchemy 2.0 (Postgres, Trino, Snowflake…)
-        └── McpProxyBackend   ──▶  Upstream DB MCP (stdio or Streamable HTTP)
+## How the knowledge base grows
+
+- **Start with your schema.** SQLKeeper [builds a searchable catalog](docs/knowledge.md) from SQL table definitions, dbt projects, or SQLMesh models.
+- **Learn from queries.** After a successful query, SQLKeeper suggests joins and undocumented tables worth saving. Your agent can record how a join works, what a metric means, or why a filter matters.
+- **Correct stale entries.** If `paid_at` becomes `settled_at`, validate the knowledge base against the updated schema. SQLKeeper flags saved SQL templates that still use the old column. Your agent can fix them or retire them from search.
+
+SQLKeeper stores the catalog and your team's notes as Markdown in `.sqlkeeper/`. Commit those files to Git to share corrections. By default, agents can edit entries directly. Set `require_approval: true` to have them submit drafts for review.
+
+## Try it in two chats
+
+You can try SQLKeeper without a database. You'll need [uv](https://docs.astral.sh/uv/), Git, Python 3.10+, and a client that supports the Model Context Protocol (MCP).
+
+Configure your client to run SQLKeeper from your project directory. Keep `mcp<2` in the example until SQLKeeper [supports version 2 of the MCP Python SDK](https://tangled.org/julian.levhicks.com/sqlkeeper/issues/18).
+
+```json
+{
+  "mcpServers": {
+    "sqlkeeper": {
+      "command": "uvx",
+      "args": [
+        "--with", "mcp<2",
+        "--from", "git+https://tangled.org/julian.levhicks.com/sqlkeeper.git",
+        "sqlkeeper", "serve"
+      ]
+    }
+  }
+}
 ```
 
-## Highlights
+In the first chat, give your agent a correction.
 
-- **Dialect-agnostic SQL guardrails** — strict `sqlglot` AST allowlisting (`SELECT`, set operations, `SHOW`, `DESCRIBE`, non-`ANALYZE` `EXPLAIN`) with fail-closed outer `LIMIT` clamping across Trino, Postgres, DuckDB, Snowflake, BigQuery, SQLite, and T-SQL.
-- **Git-backed tribal knowledge** — plain markdown entries in `.sqlkeeper/` with YAML frontmatter for joins, gotchas, business terms, and `partition_by` / `required_filters` rules that warn automatically on unfiltered queries.
-- **Direct DB or MCP proxy** — connect directly via zero-extra SQLite, native DuckDB, or SQLAlchemy 2.0, or wrap an existing upstream query MCP while hiding non-allowlisted write/DDL tools.
-- **Idempotent seeding & validation** — bootstrap domain catalogs from multi-dialect DDL, dbt (`manifest.json` / schema YAML), and SQLMesh, and validate tables, columns, and `query_template` SQL blocks live or offline in CI.
-- **Optional human approval** — direct active writes by default (`require_approval: false`), or opt-in `_staging/` drafts (`require_approval: true`) promoted via CLI or git PR.
+> We count revenue when the customer pays. Use SQLKeeper to save that rule for the `orders` table, with `paid_at` as the revenue date.
 
-## Quickstart
+Start a new chat in the same project.
 
-Requires **Python 3.10+**. Works out of the box with `uvx` for SQLite or offline/knowledge-only mode:
+> Look up our revenue rule in SQLKeeper. Which month gets an order placed on March 31 and paid on April 1?
 
-```bash
-# Serve over MCP against a local SQLite database
-uvx sqlkeeper --dsn sqlite:///demo.db serve
+The agent should answer **April** and explain why. You can read the entry it used in `.sqlkeeper/domains/`.
 
-# Check SQL offline in your terminal, CI, or PreToolUse hook
-uvx sqlkeeper --dialect postgres check "SELECT * FROM sales.orders LIMIT 50000"
-```
+## Query your data
 
-Or install from source:
+[Connect a database or an existing SQL MCP server](docs/backends.md). SQLKeeper checks that queries are read-only, limits the number of rows returned, and warns when a query omits a filter specified in the knowledge base.
 
-```bash
-git clone https://tangled.org/julian.levhicks.com/sqlkeeper.git
-cd sqlkeeper
-uv sync
-uv run sqlkeeper --help
-```
-
-## Documentation
-
-- [Quickstart & Configuration](docs/quickstart.md) — installation, `sqlkeeper.yaml`, environment variables, MCP client setup, and CLI reference
-- [Execution Backends](docs/backends.md) — Direct DB drivers (SQLite, DuckDB, SQLAlchemy 2.0) and upstream MCP Proxy (`stdio` & Streamable HTTP)
-- [Knowledge Store & Seeding](docs/knowledge.md) — `.sqlkeeper/` layout, entry format, DDL/dbt/SQLMesh seeding, validation, and approval workflow
-- [Guardrails & MCP Reference](docs/guardrails.md) — SQL AST allowlist, outer `LIMIT` clamping, filter rules, `sqlkeeper check` hooks, and MCP tools
+See the [configuration and CLI guide](docs/quickstart.md) and [SQL checks and MCP tools](docs/guardrails.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE)
