@@ -8,6 +8,7 @@ dependencies:
   nixpkgs:
     - python3
     - uv
+    - ruff
 
 steps:
   - name: "Install dependencies"
@@ -16,7 +17,7 @@ steps:
 
   - name: "Lint with ruff"
     command: |
-      uv run ruff check .
+      ruff check .
 
   - name: "Run test suite"
     command: |
