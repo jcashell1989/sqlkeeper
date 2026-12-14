@@ -346,3 +346,55 @@ class TestDirectBackendSQLAlchemyMocked:
         assert create_backend(Config()) is None
         b = create_backend(Config(dsn="sqlite:///:memory:"))
         assert isinstance(b, DirectBackend)
+
+    @pytest.mark.asyncio
+    async def test_filters_timescaledb_and_pg_temp_system_schemas(self):
+        mock_engine = MagicMock()
+        mock_insp = MagicMock()
+        mock_insp.get_schema_names.return_value = [
+            "information_schema",
+            "pg_catalog",
+            "pg_toast",
+            "pg_temp_3",
+            "pg_toast_temp_3",
+            "_timescaledb_cache",
+            "_timescaledb_catalog",
+            "_timescaledb_config",
+            "_timescaledb_internal",
+            "timescaledb_information",
+            "timescaledb_experimental",
+            "raw_beszel",
+            "staging",
+        ]
+        mock_insp.get_table_names.side_effect = lambda schema=None: {
+            "_timescaledb_internal": ["_hyper_2_1_chunk"],
+            "_timescaledb_catalog": ["chunk_column_stats"],
+            "timescaledb_information": ["hypertables"],
+            "raw_beszel": ["system_stats"],
+        }.get(schema, [])
+        mock_insp.get_view_names.side_effect = lambda schema=None: {
+            "staging": ["stg_beszel_systems"],
+        }.get(schema, [])
+        mock_insp.get_columns.return_value = [
+            {"name": "hypertable_name", "type": "TEXT", "comment": "", "nullable": False}
+        ]
+        mock_insp.get_table_comment.return_value = {"text": ""}
+
+        with patch("sqlkeeper.backends.direct.inspect", return_value=mock_insp):
+            backend = DirectBackend(
+                dsn="postgresql+psycopg://u:p@localhost/data",
+                engine=mock_engine,
+            )
+            tables = await backend.list_tables()
+            assert [t.full_name for t in tables] == [
+                "raw_beszel.system_stats",
+                "staging.stg_beszel_systems",
+            ]
+
+            discovered = await backend.discover_tables(["stats"])
+            assert [t.full_name for t in discovered] == ["raw_beszel.system_stats"]
+
+            # Explicit schema inspection of an extension metadata view still works
+            explicit = await backend.get_table_schema("timescaledb_information.hypertables")
+            assert explicit is not None
+            assert explicit.full_name == "timescaledb_information.hypertables"

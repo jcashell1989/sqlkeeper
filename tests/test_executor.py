@@ -127,3 +127,54 @@ class TestExecuteQuery:
         assert res.error is None
         assert res.raw_text == "Upstream summary: 42 rows"
         assert res.execution_time_ms == 12
+
+    @pytest.mark.asyncio
+    async def test_limit_all_uses_max_limit_for_backend_fetch(self):
+        cfg = Config(dialect="postgres", default_limit=100, max_limit=500)
+        mock_backend = AsyncMock()
+        mock_backend.execute.return_value = BackendExecutionResult(
+            columns=["id"],
+            rows=[[i] for i in range(115)],
+            row_count=115,
+            truncated=False,
+            execution_time_ms=5,
+        )
+
+        res = await execute_query(
+            mock_backend,
+            "SELECT id FROM staging.monitors LIMIT ALL",
+            cfg,
+        )
+        assert res.error is None
+        assert "LIMIT 500" in res.sql_executed.upper()
+        mock_backend.execute.assert_awaited_once_with(res.sql_executed, max_rows=500)
+        assert res.row_count == 115
+        assert res.truncated is False
+
+    @pytest.mark.asyncio
+    async def test_postgres_error_formatting(self):
+        from sqlkeeper.backends import BackendError
+
+        cfg = Config(dialect="postgres")
+        mock_backend = AsyncMock()
+
+        mock_backend.execute.side_effect = BackendError(
+            'Query execution failed: (psycopg.errors.UndefinedColumn) column "bogus" does not exist'
+        )
+        res_col = await execute_query(mock_backend, "SELECT bogus FROM staging.monitors", cfg)
+        assert res_col.error is not None
+        assert res_col.error.startswith("Column not found.")
+
+        mock_backend.execute.side_effect = BackendError(
+            'Query execution failed: column "bogus" of relation "monitors" does not exist'
+        )
+        res_col_rel = await execute_query(mock_backend, "SELECT bogus FROM staging.monitors", cfg)
+        assert res_col_rel.error is not None
+        assert res_col_rel.error.startswith("Column not found.")
+
+        mock_backend.execute.side_effect = BackendError(
+            'Query execution failed: relation "staging.missing" does not exist'
+        )
+        res_tbl = await execute_query(mock_backend, "SELECT * FROM staging.missing", cfg)
+        assert res_tbl.error is not None
+        assert res_tbl.error.startswith("Table not found.")

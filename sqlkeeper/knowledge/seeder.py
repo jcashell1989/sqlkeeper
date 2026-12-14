@@ -120,11 +120,11 @@ def seed_from_dbt(dbt_dir: str, knowledge_dir: str) -> int:
                 continue
             for domain, model in _parse_dbt_yaml(yml_file, yaml_root):
                 key = model["table"].lower()
-                existing = domain_models.setdefault(domain, {}).get(key)
-                if existing:
+                existing = _find_existing_dbt_model(domain_models, domain, key)
+                if existing is not None:
                     _merge_model_info(existing, model)
                 else:
-                    domain_models[domain][key] = model
+                    domain_models.setdefault(domain, {})[key] = model
 
     total = 0
     for domain, models_map in domain_models.items():
@@ -453,7 +453,10 @@ def _parse_dbt_manifest(manifest_path: Path) -> list[tuple[str, dict[str, Any]]]
 
         table_name = f"{schema}.{name}" if schema else name
         fqn = node.get("fqn") or []
-        domain_raw = fqn[1] if len(fqn) >= 3 else (schema or "dbt")
+        if res_type == "source":
+            domain_raw = node.get("source_name") or schema or "dbt"
+        else:
+            domain_raw = fqn[1] if len(fqn) >= 3 else (schema or "dbt")
         domain = _safe_domain_name(str(domain_raw))
 
         columns: list[dict[str, str]] = []
@@ -877,6 +880,44 @@ def _build_table_rules(items: list[dict[str, Any]]) -> dict[str, dict[str, list[
                 entry["required_filters"] = req
             rules[str(tbl)] = entry
     return rules
+
+
+def _find_existing_dbt_model(
+    domain_models: dict[str, dict[str, dict[str, Any]]],
+    domain: str,
+    table_key: str,
+) -> dict[str, Any] | None:
+    """Find a matching manifest/YAML dbt entry to merge into instead of duplicating."""
+    same_domain = domain_models.get(domain, {})
+    if table_key in same_domain:
+        return same_domain[table_key]
+
+    # Exact qualified table match across domains (e.g. manifest vs YAML domain mismatch)
+    if "." in table_key:
+        for models_map in domain_models.values():
+            if table_key in models_map:
+                return models_map[table_key]
+        return None
+
+    # Unqualified YAML model name (schema set in dbt_project.yml) matching a qualified entry
+    same_domain_matches = [
+        entry
+        for existing_key, entry in same_domain.items()
+        if "." in existing_key and existing_key.rsplit(".", 1)[-1] == table_key
+    ]
+    if len(same_domain_matches) == 1:
+        return same_domain_matches[0]
+
+    cross_domain_matches = [
+        entry
+        for models_map in domain_models.values()
+        for existing_key, entry in models_map.items()
+        if "." in existing_key and existing_key.rsplit(".", 1)[-1] == table_key
+    ]
+    if len(cross_domain_matches) == 1:
+        return cross_domain_matches[0]
+
+    return None
 
 
 def _merge_model_info(base: dict[str, Any], overlay: dict[str, Any]) -> None:
