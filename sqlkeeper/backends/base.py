@@ -21,6 +21,10 @@ class BackendAuthError(BackendError):
     """Raised when the backend rejects credentials (e.g. 401/403)."""
 
 
+class PassthroughConflictError(BackendError):
+    """Raised when passthrough_tools exposes the upstream SQL execution tool."""
+
+
 @dataclass
 class ColumnInfo:
     name: str

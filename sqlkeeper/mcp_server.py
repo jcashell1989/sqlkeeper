@@ -15,11 +15,12 @@ from sqlkeeper.backends import (
     BackendAuthError,
     BackendError,
     ExecutionBackend,
+    PassthroughConflictError,
     create_backend,
     extract_keywords,
     is_broad_query,
 )
-from sqlkeeper.backends.mcp_proxy import McpProxyBackend
+from sqlkeeper.backends.mcp_proxy import McpProxyBackend, validate_passthrough_conflict
 from sqlkeeper.config import Config, load_config
 from sqlkeeper.executor import check_query, execute_query
 from sqlkeeper.knowledge.store import EntryType, KnowledgeStore
@@ -68,13 +69,44 @@ def create_server(
 ) -> MCPServer:
     """Create and wire an MCPServer instance for the given ``Config``."""
     cfg = config or load_config()
+    if cfg.effective_backend_type == "mcp_proxy" and cfg.backend.query_tool:
+        validate_passthrough_conflict(
+            cfg.backend.query_tool,
+            cfg.backend.passthrough_tools,
+            resolution_source="configured via backend.query_tool",
+        )
     store = KnowledgeStore(cfg.knowledge_dir)
 
     state: dict[str, Any] = {
         "backend": backend,
         "owns_backend": backend is None,
         "connect_error": None,
+        "registered_passthrough": set(),
     }
+
+    builtin_names = {
+        "discover_tables",
+        "get_table_schema",
+        "run_query",
+        "get_knowledge",
+        "validate_knowledge",
+        "save_learning",
+        "update_learning",
+        "deprecate_learning",
+        "propose_learning",
+    }
+
+    def _sync_passthrough_tools(active: ExecutionBackend | None) -> None:
+        if not isinstance(active, McpProxyBackend) or not active.is_connected:
+            return
+        for upstream_tool in active.get_passthrough_tools():
+            tool_name = upstream_tool.name
+            if not tool_name or tool_name in builtin_names:
+                continue
+            if tool_name in state["registered_passthrough"]:
+                continue
+            _register_passthrough_tool(mcp, tool_name, _get_backend)
+            state["registered_passthrough"].add(tool_name)
 
     async def _get_backend() -> ExecutionBackend | None:
         if state["backend"] is not None:
@@ -88,7 +120,10 @@ def create_server(
                 state["backend"] = created
                 state["owns_backend"] = True
                 state["connect_error"] = None
+                _sync_passthrough_tools(created)
             return created
+        except PassthroughConflictError:
+            raise
         except (BackendAuthError, BackendError) as exc:
             state["connect_error"] = str(exc)
             raise
@@ -103,12 +138,18 @@ def create_server(
                     await active_backend.connect()
                     state["backend"] = active_backend
                     state["owns_backend"] = True
+                    _sync_passthrough_tools(active_backend)
+            except PassthroughConflictError:
+                raise
             except Exception as exc:
                 state["connect_error"] = str(exc)
                 logger.warning("Backend unavailable on startup (knowledge-only mode): {}", exc)
         elif active_backend is not None:
             try:
                 await active_backend.connect()
+                _sync_passthrough_tools(active_backend)
+            except PassthroughConflictError:
+                raise
             except Exception as exc:
                 state["connect_error"] = str(exc)
                 logger.warning("Provided backend failed to connect: {}", exc)
@@ -785,22 +826,8 @@ def create_server(
                 return str(exc)
 
     # Register explicitly allowlisted read-only upstream MCP passthrough tools
-    builtin_names = {
-        "discover_tables",
-        "get_table_schema",
-        "run_query",
-        "get_knowledge",
-        "validate_knowledge",
-        "save_learning",
-        "update_learning",
-        "deprecate_learning",
-        "propose_learning",
-    }
-    if cfg.effective_backend_type == "mcp_proxy" and cfg.backend.passthrough_tools:
-        for tool_name in cfg.backend.passthrough_tools:
-            if not tool_name or tool_name in builtin_names:
-                continue
-            _register_passthrough_tool(mcp, tool_name, _get_backend)
+    if isinstance(backend, McpProxyBackend) and backend.is_connected:
+        _sync_passthrough_tools(backend)
 
     return mcp
 

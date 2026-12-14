@@ -471,16 +471,209 @@ class TestMcpProxyPassthroughOnServer:
             ),
         )
         server = create_server(cfg)
-        tool_names = {t.name for t in await server.list_tools()}
-        assert "list_databases" in tool_names
-        assert "drop_table" not in tool_names
 
-        # Run inside lifespan so backend connects and closes cleanly
+        # Run inside lifespan so backend connects, validates passthrough, and closes cleanly
         async with server.settings.lifespan(server):
+            tool_names = {t.name for t in await server.list_tools()}
+            assert "list_databases" in tool_names
+            assert "drop_table" not in tool_names
+            assert "read_query" not in tool_names
             out = _extract_text(await server.call_tool("list_databases", {}))
             assert "analytics" in out
             q_out = _extract_text(await server.call_tool("run_query", {"sql": "SELECT 1"}))
             assert "**1 rows**" in q_out
+
+    @pytest.mark.asyncio
+    async def test_rejects_passthrough_conflict_explicit_preset_and_autodetected(self, tmp_path):
+        from sqlkeeper.backends import PassthroughConflictError
+
+        upstream = tmp_path / "upstream_conflict.py"
+        upstream.write_text(
+            textwrap.dedent(
+                """
+                import json
+                from mcp.server.mcpserver import MCPServer
+
+                mcp = MCPServer("upstream")
+
+                @mcp.tool()
+                def read_query(query: str) -> str:
+                    return json.dumps({"columns": ["val"], "rows": [[1]]})
+
+                @mcp.tool()
+                def list_databases() -> str:
+                    return json.dumps(["analytics"])
+
+                if __name__ == "__main__":
+                    mcp.run(transport="stdio")
+                """
+            )
+        )
+
+        # 1. Explicit query_tool in passthrough_tools -> rejected before server creation completes
+        cfg_explicit = Config(
+            dialect="sqlite",
+            knowledge_dir=str(tmp_path / "k1"),
+            backend=BackendConfig(
+                type="mcp_proxy",
+                command=sys.executable,
+                args=[str(upstream)],
+                query_tool="read_query",
+                sql_arg="query",
+                passthrough_tools=["read_query", "list_databases"],
+            ),
+        )
+        with pytest.raises(PassthroughConflictError, match="remove 'read_query'"):
+            create_server(cfg_explicit)
+
+        # 2. Preset-selected SQL tool in passthrough_tools -> rejected in lifespan before exposing
+        cfg_preset = Config(
+            dialect="sqlite",
+            knowledge_dir=str(tmp_path / "k2"),
+            backend=BackendConfig(
+                type="mcp_proxy",
+                command=sys.executable,
+                args=[str(upstream)],
+                preset="sqlite-mcp",
+                passthrough_tools=["read_query", "list_databases"],
+            ),
+        )
+        server_preset = create_server(cfg_preset)
+        assert "read_query" not in {t.name for t in await server_preset.list_tools()}
+        with pytest.raises(PassthroughConflictError, match="preset 'sqlite-mcp'"):
+            async with server_preset.settings.lifespan(server_preset):
+                pass
+        assert "read_query" not in {t.name for t in await server_preset.list_tools()}
+
+        # 3. Auto-detected SQL tool in passthrough_tools -> rejected in lifespan before exposing
+        cfg_auto = Config(
+            dialect="sqlite",
+            knowledge_dir=str(tmp_path / "k3"),
+            backend=BackendConfig(
+                type="mcp_proxy",
+                command=sys.executable,
+                args=[str(upstream)],
+                passthrough_tools=["read_query"],
+            ),
+        )
+        server_auto = create_server(cfg_auto)
+        with pytest.raises(PassthroughConflictError, match="auto-detected"):
+            async with server_auto.settings.lifespan(server_auto):
+                pass
+        assert "read_query" not in {t.name for t in await server_auto.list_tools()}
+
+    @pytest.mark.asyncio
+    async def test_real_mcp_client_sees_vetted_passthrough_and_never_upstream_sql_tool(
+        self, tmp_path
+    ):
+        import yaml
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        upstream = tmp_path / "upstream_real.py"
+        upstream.write_text(
+            textwrap.dedent(
+                """
+                import json
+                from mcp.server.mcpserver import MCPServer
+
+                mcp = MCPServer("upstream-real")
+
+                @mcp.tool()
+                def read_query(query: str) -> str:
+                    return json.dumps({"columns": ["n"], "rows": [[42]]})
+
+                @mcp.tool()
+                def list_databases() -> str:
+                    return json.dumps(["analytics", "warehouse"])
+
+                @mcp.tool()
+                def drop_table(table_name: str) -> str:
+                    return f"dropped {table_name}"
+
+                if __name__ == "__main__":
+                    mcp.run(transport="stdio")
+                """
+            )
+        )
+
+        # Vetted config: real MCP client sees list_databases + builtins, never read_query/drop_table
+        cfg_ok = tmp_path / "ok.yaml"
+        cfg_ok.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "sqlite",
+                    "knowledge_dir": str(tmp_path / "k_ok"),
+                    "backend": {
+                        "type": "mcp_proxy",
+                        "command": sys.executable,
+                        "args": [str(upstream)],
+                        "preset": "sqlite-mcp",
+                        "passthrough_tools": ["list_databases"],
+                    },
+                }
+            )
+        )
+        params_ok = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "sqlkeeper.cli", "--config", str(cfg_ok), "serve"],
+            cwd=str(tmp_path),
+        )
+        async with (
+            stdio_client(params_ok) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            tools = await session.list_tools()
+            names = {t.name for t in tools.tools}
+            assert "list_databases" in names
+            assert "run_query" in names
+            assert "read_query" not in names
+            assert "drop_table" not in names
+
+            meta_res = await session.call_tool("list_databases", {})
+            assert "warehouse" in meta_res.content[0].text
+
+            q_res = await session.call_tool("run_query", {"sql": "SELECT 42 AS n"})
+            assert "42" in q_res.content[0].text
+
+        # Conflicting config: server rejects startup before exposing read_query
+        cfg_bad = tmp_path / "bad.yaml"
+        cfg_bad.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "sqlite",
+                    "knowledge_dir": str(tmp_path / "k_bad"),
+                    "backend": {
+                        "type": "mcp_proxy",
+                        "command": sys.executable,
+                        "args": [str(upstream)],
+                        "passthrough_tools": ["read_query", "list_databases"],
+                    },
+                }
+            )
+        )
+        params_bad = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "sqlkeeper.cli", "--config", str(cfg_bad), "serve"],
+            cwd=str(tmp_path),
+        )
+        stderr_file = tmp_path / "bad_stderr.log"
+        failed = False
+        try:
+            with stderr_file.open("w") as errlog:
+                async with (
+                    stdio_client(params_bad, errlog=errlog) as (read, write),
+                    ClientSession(read, write) as session,
+                ):
+                    await session.initialize()
+                    await session.list_tools()
+        except BaseException:
+            failed = True
+        assert failed is True
+        err_text = stderr_file.read_text()
+        assert "Passthrough configuration conflict" in err_text
+        assert "read_query" in err_text
 
 
 class TestCleanTruncationAndCatalogSubsections:
