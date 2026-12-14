@@ -1,0 +1,28 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sqlkeeper
+      POSTGRES_PASSWORD: sqlkeeper
+      POSTGRES_DB: sqlkeeper_test
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - ./fixtures/postgres-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sqlkeeper -d sqlkeeper_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  trino:
+    image: trinodb/trino:451
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - ./fixtures/trino/catalog:/etc/trino/catalog:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/info | grep -q '\"starting\":false'"]
+      interval: 3s
+      timeout: 5s
+      retries: 30

@@ -106,7 +106,9 @@ sqlkeeper knowledge validate [--domain NAME] [--offline] [--fail-on-issues]
 ## Development
 
 ```bash
-uv sync
-uv run pytest -q
+uv sync --extra duckdb
+uv run pytest -rs
 uv run ruff check .
 ```
+
+See [docs/testing.md](testing.md) for running live PostgreSQL and Trino integration tests locally via Docker.
