@@ -1,0 +1,60 @@
+when:
+  - event: ["push"]
+    branch: ["main"]
+    tag: ["*"]
+  - event: ["manual"]
+
+engine: "nixery"
+
+clone:
+  skip: true
+
+dependencies:
+  nixpkgs:
+    - git
+    - openssh
+    - cacert
+    - coreutils
+
+environment:
+  GITHUB_MIRROR_REPO: "git@github.com:jcashell1989/sqlkeeper.git"
+
+steps:
+  - name: "Mirror main and tags to GitHub"
+    command: |
+      set +x
+      set -euo pipefail
+
+      if [ -z "${GITHUB_DEPLOY_KEY:-}" ]; then
+        echo "Error: GITHUB_DEPLOY_KEY secret is not configured in Tangled Spindle." >&2
+        exit 1
+      fi
+
+      TMPDIR="$(mktemp -d)"
+      trap 'rm -rf "$TMPDIR"' EXIT
+
+      KEYFILE="$TMPDIR/deploy_key"
+      KNOWN_HOSTS="$TMPDIR/known_hosts"
+
+      case "$GITHUB_DEPLOY_KEY" in
+        *"-----BEGIN "*)
+          printf '%s\n' "$GITHUB_DEPLOY_KEY" > "$KEYFILE"
+          ;;
+        *)
+          printf '%s' "$GITHUB_DEPLOY_KEY" | tr -d '[:space:]' | base64 -d > "$KEYFILE"
+          ;;
+      esac
+      chmod 600 "$KEYFILE"
+
+      cat <<'EOF' > "$KNOWN_HOSTS"
+      github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+      EOF
+
+      git clone --bare "$TANGLED_REPO_URL" "$TMPDIR/repo.git"
+      cd "$TMPDIR/repo.git"
+
+      export GIT_SSH_COMMAND="ssh -i $KEYFILE -o UserKnownHostsFile=$KNOWN_HOSTS -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes"
+      git push --force "$GITHUB_MIRROR_REPO" "refs/heads/main:refs/heads/main"
+      if [ -n "$(git for-each-ref refs/tags)" ]; then
+        git push --force --prune "$GITHUB_MIRROR_REPO" "refs/tags/*:refs/tags/*"
+      fi
