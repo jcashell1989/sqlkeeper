@@ -955,3 +955,32 @@ class TestColdStartAndBroadExploration:
         assert "No knowledge found" in miss
         assert "`billing`" in miss
         assert "`staging`" in miss
+
+    @pytest.mark.asyncio
+    async def test_run_query_blocks_missing_required_filter_when_enforcement_is_block(
+        self, tmp_path, sqlite_dsn
+    ):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        store.save_active(
+            "gotcha",
+            "sales",
+            "Orders Partition Rule",
+            "Filter orders by order_date.",
+            tables=["orders"],
+            partition_by=["order_date"],
+        )
+
+        mock_backend = AsyncMock()
+        cfg = Config(
+            dsn=sqlite_dsn,
+            knowledge_dir=kdir,
+            filter_enforcement="block",
+        )
+        server = create_server(cfg, backend=mock_backend)
+
+        out = _extract_text(await server.call_tool("run_query", {"sql": "SELECT * FROM orders"}))
+        assert "**Error:**" in out
+        assert "orders" in out
+        assert "order_date" in out
+        mock_backend.execute.assert_not_called()

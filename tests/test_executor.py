@@ -226,3 +226,108 @@ class TestExecuteQuery:
         res_tbl = await execute_query(mock_backend, "SELECT * FROM staging.missing", cfg)
         assert res_tbl.error is not None
         assert res_tbl.error.startswith("Table not found.")
+
+    @pytest.mark.asyncio
+    async def test_blocking_filter_enforcement_stops_before_direct_and_mcp_backends(self, tmp_path):
+        import sqlite3
+        from unittest.mock import patch
+
+        from sqlkeeper.backends.mcp_proxy import McpProxyBackend
+        from sqlkeeper.config import BackendConfig
+
+        db_path = tmp_path / "enforced.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE orders (order_id INTEGER, tenant_id INTEGER, order_date TEXT)")
+        conn.execute("INSERT INTO orders VALUES (1, 7, '2026-03-01')")
+        conn.commit()
+        conn.close()
+
+        rules = [
+            TableRule(
+                table="orders",
+                partition_by=["order_date"],
+                required_filters=["tenant_id"],
+            )
+        ]
+
+        # 1. Default warn mode executes query and returns warnings
+        warn_cfg = Config(dialect="sqlite", dsn=f"sqlite:///{db_path}")
+        async with DirectBackend(dsn=warn_cfg.effective_dsn) as direct_backend:
+            res_warn = await execute_query(
+                direct_backend,
+                "SELECT * FROM orders",
+                warn_cfg,
+                knowledge_tables=["orders"],
+                table_rules=rules,
+            )
+            assert res_warn.error is None
+            assert res_warn.row_count == 1
+            assert len(res_warn.assumptions.warnings) == 2
+
+            # 2. Block mode prevents DirectBackend.execute from ever being called
+            block_cfg = Config(
+                dialect="sqlite",
+                dsn=f"sqlite:///{db_path}",
+                filter_enforcement="block",
+            )
+            with patch.object(direct_backend, "execute", wraps=direct_backend.execute) as spy_direct:
+                res_blocked = await execute_query(
+                    direct_backend,
+                    "SELECT * FROM orders",
+                    block_cfg,
+                    knowledge_tables=["orders"],
+                    table_rules=rules,
+                )
+                assert res_blocked.error is not None
+                assert "orders" in res_blocked.error
+                assert "order_date" in res_blocked.error
+                assert "tenant_id" in res_blocked.error
+                spy_direct.assert_not_called()
+
+                # Filtered query passes and reaches DirectBackend
+                res_ok = await execute_query(
+                    direct_backend,
+                    "SELECT * FROM orders WHERE tenant_id = 7 AND order_date = '2026-03-01'",
+                    block_cfg,
+                    knowledge_tables=["orders"],
+                    table_rules=rules,
+                )
+                assert res_ok.error is None
+                assert res_ok.row_count == 1
+                spy_direct.assert_awaited_once()
+
+        # 3. Selective enforcement: block required_filters only, warn on partition_by
+        selective_cfg = Config(
+            dialect="sqlite",
+            filter_enforcement="warn",
+            required_filter_enforcement="block",
+        )
+        chk_missing_req = check_query(
+            "SELECT * FROM orders WHERE order_date = '2026-03-01'",
+            selective_cfg,
+            table_rules=rules,
+        )
+        assert chk_missing_req.error is not None
+        assert "tenant_id" in chk_missing_req.error
+
+        chk_missing_part = check_query(
+            "SELECT * FROM orders WHERE tenant_id = 7",
+            selective_cfg,
+            table_rules=rules,
+        )
+        assert chk_missing_part.error is None
+        assert any("order_date" in w for w in chk_missing_part.assumptions.warnings)
+
+        # 4. Block mode prevents McpProxyBackend.execute from ever being called
+        proxy_backend = McpProxyBackend(BackendConfig(command="echo", args=["unused"]))
+        with patch.object(proxy_backend, "execute", new_callable=AsyncMock) as spy_proxy:
+            res_proxy = await execute_query(
+                proxy_backend,
+                "SELECT * FROM orders",
+                block_cfg,
+                knowledge_tables=["orders"],
+                table_rules=rules,
+            )
+            assert res_proxy.error is not None
+            assert "orders" in res_proxy.error
+            spy_proxy.assert_not_called()

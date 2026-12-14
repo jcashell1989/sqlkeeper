@@ -96,7 +96,7 @@ def cli(ctx, config_path, dialect, dsn, prompt_password):
 @click.pass_context
 def check(ctx, sql, limit, strict, as_json):
     """Check SQL offline against sqlglot safety gates and knowledge guardrails."""
-    from sqlkeeper.executor import check_query
+    from sqlkeeper.executor import check_query, is_blocking_violation
 
     config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
@@ -110,6 +110,7 @@ def check(ctx, sql, limit, strict, as_json):
 
     warnings = result.assumptions.warnings if result.assumptions else []
     unknowns = result.assumptions.unknowns if result.assumptions else []
+    violations = result.assumptions.filter_violations if result.assumptions else []
     ok = result.error is None and (not strict or not warnings)
 
     if as_json:
@@ -118,8 +119,20 @@ def check(ctx, sql, limit, strict, as_json):
             "error": result.error,
             "sql_rewritten": result.sql_executed,
             "dialect": config.dialect,
+            "filter_enforcement": config.filter_enforcement,
             "tables": result.validation.tables_referenced if result.validation else [],
             "warnings": warnings,
+            "filter_violations": [
+                {
+                    "table": v.table,
+                    "alias": v.alias,
+                    "column": v.column,
+                    "rule_type": v.rule_type,
+                    "action": "block" if is_blocking_violation(v, config) else "warn",
+                    "message": v.message,
+                }
+                for v in violations
+            ],
             "unknowns": unknowns,
         }
         click.echo(json.dumps(payload, indent=2))

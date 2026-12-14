@@ -196,6 +196,19 @@ class BackendConfig:
         return cls(**filtered)
 
 
+_VALID_FILTER_ENFORCEMENT = frozenset({"warn", "block"})
+
+
+def _normalize_filter_enforcement(value: str, *, allow_empty: bool = False, field_name: str) -> str:
+    cleaned = str(value).strip().lower()
+    if not cleaned and allow_empty:
+        return ""
+    if cleaned not in _VALID_FILTER_ENFORCEMENT:
+        allowed = ", ".join(sorted(_VALID_FILTER_ENFORCEMENT))
+        raise ValueError(f"Invalid {field_name}: {value!r} (must be one of: {allowed})")
+    return cleaned
+
+
 @dataclass
 class Config:
     dialect: str = ""
@@ -205,6 +218,9 @@ class Config:
     default_limit: int = 100
     max_limit: int = 10000
     require_approval: bool = False
+    filter_enforcement: str = "warn"  # "warn" (default) or "block"
+    partition_filter_enforcement: str = ""  # optional override: "warn" or "block"
+    required_filter_enforcement: str = ""  # optional override: "warn" or "block"
     repo_root: str = ""
     backend: BackendConfig = field(default_factory=BackendConfig)
     # Legacy Trino connection fields (kept for backward-compatible TRINO_* fallback)
@@ -245,6 +261,16 @@ class Config:
     def is_backend_configured(self) -> bool:
         return bool(self.effective_backend_type)
 
+    @property
+    def effective_partition_filter_enforcement(self) -> str:
+        """Effective policy ('warn' or 'block') for missing partition_by filters."""
+        return self.partition_filter_enforcement or self.filter_enforcement
+
+    @property
+    def effective_required_filter_enforcement(self) -> str:
+        """Effective policy ('warn' or 'block') for missing required_filters."""
+        return self.required_filter_enforcement or self.filter_enforcement
+
     def _build_legacy_trino_dsn(self) -> str:
         """Build a SQLAlchemy-compatible trino:// DSN from legacy TRINO_* fields."""
         if self.has_ldap_auth:
@@ -268,6 +294,21 @@ class Config:
     def __post_init__(self) -> None:
         if isinstance(self.backend, dict):
             self.backend = BackendConfig.from_dict(self.backend)
+
+        self.filter_enforcement = _normalize_filter_enforcement(
+            self.filter_enforcement or "warn",
+            field_name="filter_enforcement",
+        )
+        self.partition_filter_enforcement = _normalize_filter_enforcement(
+            self.partition_filter_enforcement,
+            allow_empty=True,
+            field_name="partition_filter_enforcement",
+        )
+        self.required_filter_enforcement = _normalize_filter_enforcement(
+            self.required_filter_enforcement,
+            allow_empty=True,
+            field_name="required_filter_enforcement",
+        )
 
         if self.dsn:
             self.dsn = _expand_env_vars(self.dsn)
@@ -335,6 +376,9 @@ def load_config(config_path: str | None = None) -> Config:
         "SQLKEEPER_DEFAULT_LIMIT": "default_limit",
         "SQLKEEPER_MAX_LIMIT": "max_limit",
         "SQLKEEPER_REQUIRE_APPROVAL": "require_approval",
+        "SQLKEEPER_FILTER_ENFORCEMENT": "filter_enforcement",
+        "SQLKEEPER_PARTITION_FILTER_ENFORCEMENT": "partition_filter_enforcement",
+        "SQLKEEPER_REQUIRED_FILTER_ENFORCEMENT": "required_filter_enforcement",
         "TRINO_HOST": "trino_host",
         "TRINO_PORT": "trino_port",
         "TRINO_USER": "trino_user",
