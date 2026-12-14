@@ -8,6 +8,17 @@ Connects directly to your database with bounded row fetching (`fetchmany(max_row
 
 `dialect` is automatically inferred from the DSN scheme when omitted.
 
+### Read-Only Database Sessions
+
+In addition to `sqlglot` AST validation, `DirectBackend` enables database-level read-only session protections by default (`backend.read_only: true`, override with `SQLKEEPER_READ_ONLY=false`):
+
+- **File-backed SQLite (`sqlite:///path/to.db`):** Executes and verifies `PRAGMA query_only = ON` on every new connection and every pooled connection checkout. Ordinary reads and schema inspection continue to work; any write attempt fails at SQLite with a read-only error.
+- **File-backed DuckDB (`duckdb:///path/to.duckdb`):** Opens the database file with `read_only=True` by default (unless `?read_only=false` is explicitly set in the DSN or `backend.read_only: false`).
+- **PostgreSQL (`postgresql://...`):** Runs `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` on every new connection and every pooled connection checkout so fresh and reused sessions reject writes while preserving reads and catalog inspection.
+- **In-memory databases (`sqlite:///:memory:`, `duckdb:///:memory:`):** Read-only session mode is not enabled automatically because in-memory databases start empty and cannot be opened read-only.
+- **Unsupported drivers (Trino, Snowflake, BigQuery, MySQL, etc.):** Do not have automatic driver-level session enforcement in `DirectBackend`; they rely on `sqlglot` AST validation plus least-privilege database roles.
+- **Database permissions & fail-closed behavior:** Always grant `sqlkeeper` a read-only database user/role as defense-in-depth (mandatory for engines without session read-only enforcement). On supported engines, if a requested read-only protection cannot be enabled or verified, `DirectBackend` fails closed with a `BackendError` instead of silently falling back to a writable session.
+
 ### SQLite (Zero Extras)
 
 ```yaml

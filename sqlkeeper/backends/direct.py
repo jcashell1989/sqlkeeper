@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import anyio
 from loguru import logger
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 
@@ -66,11 +66,30 @@ def _parse_table_parts(table_name: str) -> tuple[str, str, str]:
     return "", "", ""
 
 
-def _parse_duckdb_dsn(dsn: str) -> tuple[str, bool]:
-    """Parse duckdb:// DSN into (database_path, read_only)."""
+def _is_in_memory_sqlite_dsn(dsn: str) -> bool:
+    """Return True if a SQLite DSN targets an in-memory database."""
+    if not dsn:
+        return False
+    lower = dsn.lower()
+    if ":memory:" in lower or "mode=memory" in lower:
+        return True
+    stripped = lower.split("?", 1)[0].rstrip("/")
+    return stripped in ("sqlite:", "sqlite://")
+
+
+def _parse_duckdb_dsn(dsn: str, *, default_read_only: bool = True) -> tuple[str, bool]:
+    """Parse duckdb:// DSN into (database_path, read_only).
+
+    File-backed DuckDB databases default to ``default_read_only`` (``True``) unless
+    explicitly overridden via ``?read_only=false``. In-memory DuckDB databases
+    cannot be opened read-only and always return ``read_only=False``.
+    """
     parsed = urlparse(dsn)
     qs = parse_qs(parsed.query)
-    read_only = str(qs.get("read_only", ["false"])[0]).lower() in ("1", "true", "yes")
+    if "read_only" in qs:
+        read_only = str(qs["read_only"][0]).lower() in ("1", "true", "yes")
+    else:
+        read_only = default_read_only
 
     # Handle duckdb:///:memory:, duckdb://:memory:, duckdb:///abs/path, duckdb://rel/path
     raw_after_scheme = dsn.split("://", 1)[1].split("?", 1)[0]
@@ -85,6 +104,53 @@ def _parse_duckdb_dsn(dsn: str) -> tuple[str, bool]:
         return unquote(path), read_only
 
     return unquote(raw_after_scheme), read_only
+
+
+def _apply_sqlite_readonly(dbapi_conn: Any) -> None:
+    """Enable and verify SQLite PRAGMA query_only = ON on a DBAPI connection."""
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute("PRAGMA query_only = ON")
+        cursor.execute("PRAGMA query_only")
+        row = cursor.fetchone()
+        if not row or int(row[0]) != 1:
+            raise BackendError(
+                "Failed to verify SQLite read-only session: PRAGMA query_only did not report ON."
+            )
+    except BackendError:
+        raise
+    except Exception as exc:
+        raise BackendError(
+            f"Failed to enable SQLite read-only session (PRAGMA query_only = ON): {exc}"
+        ) from exc
+    finally:
+        try:
+            cursor.close()
+        except Exception:
+            pass
+
+
+def _apply_postgres_readonly(dbapi_conn: Any) -> None:
+    """Enable PostgreSQL session-level read-only transactions on a DBAPI connection."""
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        if not getattr(dbapi_conn, "autocommit", False):
+            dbapi_conn.commit()
+    except Exception as exc:
+        try:
+            if not getattr(dbapi_conn, "autocommit", False):
+                dbapi_conn.rollback()
+        except Exception:
+            pass
+        raise BackendError(
+            f"Failed to enable PostgreSQL read-only session: {exc}"
+        ) from exc
+    finally:
+        try:
+            cursor.close()
+        except Exception:
+            pass
 
 
 def _infer_catalog_from_dsn(dsn: str) -> str:
@@ -127,6 +193,7 @@ class DirectBackend(ExecutionBackend):
         connect_args: dict[str, Any] | None = None,
         cache_ttl_seconds: float = 300.0,
         engine: Engine | None = None,
+        read_only: bool = True,
     ):
         if not dsn and engine is None:
             raise BackendError(
@@ -137,6 +204,7 @@ class DirectBackend(ExecutionBackend):
         self.catalog = catalog or _infer_catalog_from_dsn(dsn)
         self.connect_args = dict(connect_args or {})
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.read_only = bool(read_only)
 
         self._lock = threading.Lock()
         self._engine: Engine | None = engine
@@ -170,7 +238,9 @@ class DirectBackend(ExecutionBackend):
                     "pip install duckdb (or uv sync --extra duckdb)"
                 ) from exc
 
-            db_path, read_only = _parse_duckdb_dsn(self.dsn)
+            db_path, read_only = _parse_duckdb_dsn(
+                self.dsn, default_read_only=self.read_only
+            )
             try:
                 self._duckdb_conn = duckdb.connect(db_path, read_only=read_only)
             except Exception as exc:
@@ -186,9 +256,10 @@ class DirectBackend(ExecutionBackend):
             kwargs: dict[str, Any] = {}
             c_args = dict(self.connect_args)
 
+            is_memory_sqlite = scheme == "sqlite" and _is_in_memory_sqlite_dsn(self.dsn)
             if scheme == "sqlite":
                 c_args.setdefault("check_same_thread", False)
-                if ":memory:" in self.dsn or self.dsn.rstrip("/") in ("sqlite:", "sqlite://"):
+                if is_memory_sqlite:
                     kwargs["poolclass"] = StaticPool
                 else:
                     kwargs["pool_pre_ping"] = True
@@ -199,7 +270,7 @@ class DirectBackend(ExecutionBackend):
                 kwargs["connect_args"] = c_args
 
             try:
-                self._engine = create_engine(self.dsn, **kwargs)
+                engine = create_engine(self.dsn, **kwargs)
             except ModuleNotFoundError as exc:
                 raise BackendError(
                     f"Database driver missing for DSN scheme '{scheme}': {exc}. "
@@ -208,7 +279,35 @@ class DirectBackend(ExecutionBackend):
             except Exception as exc:
                 raise BackendError(f"Cannot initialize database engine: {exc}") from exc
 
+            if self.read_only:
+                self._attach_readonly_listeners(engine, scheme, is_memory_sqlite=is_memory_sqlite)
+
+            self._engine = engine
             return self._engine
+
+    def _attach_readonly_listeners(
+        self, engine: Engine, scheme: str, *, is_memory_sqlite: bool
+    ) -> None:
+        """Install DBAPI connect/checkout read-only listeners where supported."""
+        if scheme == "sqlite" and not is_memory_sqlite:
+
+            @event.listens_for(engine, "connect")
+            def _on_sqlite_connect(dbapi_conn: Any, _conn_record: Any) -> None:
+                _apply_sqlite_readonly(dbapi_conn)
+
+            @event.listens_for(engine, "checkout")
+            def _on_sqlite_checkout(dbapi_conn: Any, _conn_record: Any, _conn_proxy: Any) -> None:
+                _apply_sqlite_readonly(dbapi_conn)
+
+        elif scheme in ("postgres", "postgresql"):
+
+            @event.listens_for(engine, "connect")
+            def _on_pg_connect(dbapi_conn: Any, _conn_record: Any) -> None:
+                _apply_postgres_readonly(dbapi_conn)
+
+            @event.listens_for(engine, "checkout")
+            def _on_pg_checkout(dbapi_conn: Any, _conn_record: Any, _conn_proxy: Any) -> None:
+                _apply_postgres_readonly(dbapi_conn)
 
     async def execute(self, sql: str, max_rows: int = 100) -> BackendExecutionResult:
         return await anyio.to_thread.run_sync(self._execute_sync, sql, max_rows)
