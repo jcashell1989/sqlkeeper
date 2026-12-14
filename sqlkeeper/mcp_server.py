@@ -16,6 +16,7 @@ from sqlkeeper.backends import (
     ExecutionBackend,
     create_backend,
     extract_keywords,
+    is_broad_query,
 )
 from sqlkeeper.backends.mcp_proxy import McpProxyBackend
 from sqlkeeper.config import Config, load_config
@@ -114,25 +115,69 @@ def create_server(
     mcp = FastMCP("sqlkeeper", instructions=_build_instructions(cfg), lifespan=lifespan)
 
     @mcp.tool()
-    async def discover_tables(question: str) -> str:
+    async def discover_tables(question: str = "*") -> str:
         """Search for relevant database tables given a natural language question.
 
+        Supports broad/cold-start exploration via empty string, ``"*"``, or generic
+        overview queries (e.g. ``"all tables in the database"``), and falls back to
+        listing available domains/schemas when keyword matching returns zero hits.
         Merges knowledge-store hits with live backend metadata and degrades
         gracefully to knowledge-only when no backend is configured or reachable.
         """
-        knowledge_entries = store.search(question)
-        knowledge_table_names: list[str] = []
-        for entry in knowledge_entries[:5]:
-            knowledge_table_names.extend(entry.tables)
+        keywords = extract_keywords(question)
+        broad = is_broad_query(question)
 
         backend_error: str | None = None
-        backend_only = []
-        keywords = extract_keywords(question)
-
+        active_backend: ExecutionBackend | None = None
         if cfg.is_backend_configured or state["backend"] is not None:
             try:
                 active_backend = await _get_backend()
-                if active_backend is not None and keywords:
+            except (BackendAuthError, BackendError) as exc:
+                backend_error = str(exc)
+            except Exception as exc:
+                backend_error = str(exc)
+
+        kb_lines: list[str] = []
+        backend_lines: list[str] = []
+        total_shown = 0
+        fallback_browse = False
+
+        if not broad:
+            knowledge_entries = store.search(question)
+            knowledge_table_names: list[str] = []
+
+            for entry in knowledge_entries[:5]:
+                if entry.entry_type == "domain_catalog" and entry.tables:
+                    matching = [
+                        t for t in entry.tables if any(kw in t.lower() for kw in keywords)
+                    ]
+                    if not matching and any(
+                        kw in entry.domain.lower() or kw in entry.title.lower()
+                        for kw in keywords
+                    ):
+                        matching = entry.tables[:10]
+                    if matching:
+                        shown = matching[:15]
+                        kb_lines.append(f"- **{entry.title}** ({entry.domain})")
+                        kb_lines.append(
+                            f"  Tables: {', '.join(f'`{t}`' for t in shown)}"
+                        )
+                        if len(matching) > 15:
+                            kb_lines.append(f"  *...and {len(matching) - 15} more*")
+                        knowledge_table_names.extend(shown)
+                        total_shown += len(shown)
+                else:
+                    kb_lines.append(f"- **{entry.title}** ({entry.domain})")
+                    if entry.tables:
+                        shown = entry.tables[:10]
+                        kb_lines.append(
+                            f"  Tables: {', '.join(f'`{t}`' for t in shown)}"
+                        )
+                        knowledge_table_names.extend(shown)
+                        total_shown += len(shown)
+
+            if active_backend is not None and keywords:
+                try:
                     raw_backend = await active_backend.discover_tables(keywords, limit=20)
                     backend_only = [
                         t
@@ -142,46 +187,90 @@ def create_server(
                             for kt in knowledge_table_names
                         )
                     ]
-            except (BackendAuthError, BackendError) as exc:
-                backend_error = str(exc)
-            except Exception as exc:
-                backend_error = str(exc)
+                    for table in backend_only[:20]:
+                        label = table.qualified_name or table.full_name or table.name
+                        backend_lines.append(f"- `{label}`")
+                    total_shown += len(backend_only[:20])
+                except (BackendAuthError, BackendError) as exc:
+                    backend_error = str(exc)
+                except Exception as exc:
+                    backend_error = str(exc)
 
-        total_shown = 0
+        if broad or (not kb_lines and not backend_lines):
+            fallback_browse = not broad
+            browse_kb_tables: list[str] = []
+            by_domain: dict[str, list[str]] = {}
+            for entry in store.get():
+                dom = entry.domain or "general"
+                bucket = by_domain.setdefault(dom, [])
+                for tbl in entry.tables:
+                    if not any(table_matches(tbl, existing) for existing in bucket):
+                        bucket.append(tbl)
+
+            for dom in sorted(by_domain)[:10]:
+                dom_tables = by_domain[dom]
+                if not dom_tables:
+                    continue
+                shown = dom_tables[:10]
+                kb_lines.append(f"- **Domain `{dom}`** ({len(dom_tables)} tables)")
+                kb_lines.append(f"  Tables: {', '.join(f'`{t}`' for t in shown)}")
+                if len(dom_tables) > 10:
+                    kb_lines.append(f"  *...and {len(dom_tables) - 10} more*")
+                browse_kb_tables.extend(shown)
+                total_shown += len(shown)
+            if len(by_domain) > 10:
+                kb_lines.append(f"- *...and {len(by_domain) - 10} more domains*")
+
+            if active_backend is not None:
+                try:
+                    all_backend = await active_backend.list_tables()
+                    remaining = [
+                        t
+                        for t in all_backend
+                        if not any(
+                            table_matches(t.qualified_name or t.full_name or t.name, kt)
+                            for kt in browse_kb_tables
+                        )
+                    ]
+                    by_schema: dict[str, list[str]] = {}
+                    for table in remaining:
+                        schema_label = (
+                            ".".join(p for p in (table.catalog, table.schema) if p)
+                            or "(default)"
+                        )
+                        label = table.qualified_name or table.full_name or table.name
+                        by_schema.setdefault(schema_label, []).append(label)
+
+                    for schema_label in sorted(by_schema)[:10]:
+                        schema_tables = by_schema[schema_label]
+                        shown = schema_tables[:10]
+                        backend_lines.append(
+                            f"- **Schema `{schema_label}`** ({len(schema_tables)} tables): "
+                            + ", ".join(f"`{t}`" for t in shown)
+                        )
+                        if len(schema_tables) > 10:
+                            backend_lines.append(
+                                f"  *...and {len(schema_tables) - 10} more*"
+                            )
+                        total_shown += len(shown)
+                    if len(by_schema) > 10:
+                        backend_lines.append(
+                            f"- *...and {len(by_schema) - 10} more schemas*"
+                        )
+                except (BackendAuthError, BackendError) as exc:
+                    backend_error = str(exc)
+                except Exception as exc:
+                    backend_error = str(exc)
+
         lines: list[str] = []
-
-        if knowledge_entries:
+        if kb_lines:
             lines.append("### From Knowledge Base")
-            for entry in knowledge_entries[:5]:
-                if entry.entry_type == "domain_catalog" and entry.tables:
-                    matching = (
-                        [t for t in entry.tables if any(kw in t.lower() for kw in keywords)]
-                        if keywords
-                        else entry.tables[:10]
-                    )
-                    if matching:
-                        lines.append(f"- **{entry.title}** ({entry.domain})")
-                        lines.append(
-                            f"  Tables: {', '.join(f'`{t}`' for t in matching[:15])}"
-                        )
-                        if len(matching) > 15:
-                            lines.append(f"  *...and {len(matching) - 15} more*")
-                        total_shown += len(matching[:15])
-                else:
-                    lines.append(f"- **{entry.title}** ({entry.domain})")
-                    if entry.tables:
-                        lines.append(
-                            f"  Tables: {', '.join(f'`{t}`' for t in entry.tables[:10])}"
-                        )
-                        total_shown += len(entry.tables[:10])
+            lines.extend(kb_lines)
             lines.append("")
 
-        if backend_only:
+        if backend_lines:
             lines.append("### From Database Backend")
-            for table in backend_only[:20]:
-                label = table.qualified_name or table.full_name or table.name
-                lines.append(f"- `{label}`")
-            total_shown += len(backend_only[:20])
+            lines.extend(backend_lines)
 
         if backend_error:
             quoted = "\n".join(f"> {line}" for line in backend_error.splitlines())
@@ -195,8 +284,18 @@ def create_server(
                 "> ℹ️ **Knowledge-only mode** — no database backend configured.\n",
             )
 
-        lines.insert(0, f"Found {total_shown} relevant tables:\n")
-        return "\n".join(lines)
+        if broad and total_shown > 0:
+            header = f"Showing {total_shown} available tables across domains/schemas:\n"
+        elif fallback_browse and total_shown > 0:
+            header = (
+                f"No direct keyword matches for '{question}'. "
+                f"Showing {total_shown} available tables across domains/schemas:\n"
+            )
+        else:
+            header = f"Found {total_shown} relevant tables:\n"
+
+        lines.insert(0, header)
+        return "\n".join(lines).rstrip()
 
     @mcp.tool()
     async def get_table_schema(table_name: str) -> str:
@@ -392,13 +491,59 @@ def create_server(
         return "\n".join(lines)
 
     @mcp.tool()
-    async def get_knowledge(topic: str, full: bool = False) -> str:
+    async def get_knowledge(topic: str = "*", full: bool = False) -> str:
         """Search accumulated tribal knowledge about tables, joins, gotchas, and terms.
 
-        Pass ``full=True`` to return full entry bodies without truncation.
+        Pass ``"*"``, an empty string, or a broad overview query to list all available
+        domains and entries in the knowledge base. Pass ``full=True`` to return full
+        entry bodies without truncation.
         """
+        if is_broad_query(topic):
+            all_entries = store.get()
+            if not all_entries:
+                return (
+                    "No knowledge entries found yet. "
+                    "Use `discover_tables` or `get_table_schema` to explore the database."
+                )
+            by_domain: dict[str, list[Any]] = {}
+            for entry in all_entries:
+                by_domain.setdefault(entry.domain or "general", []).append(entry)
+
+            lines = [
+                (
+                    f"Knowledge base overview ({len(all_entries)} active "
+                    f"{'entry' if len(all_entries) == 1 else 'entries'} across "
+                    f"{len(by_domain)} {'domain' if len(by_domain) == 1 else 'domains'}):\n"
+                )
+            ]
+            for dom in sorted(by_domain):
+                entries = by_domain[dom]
+                lines.append(f"### Domain: `{dom}` ({len(entries)})")
+                for entry in entries[:10]:
+                    tbl_suffix = ""
+                    if entry.tables:
+                        sample = ", ".join(f"`{t}`" for t in entry.tables[:5])
+                        more = f" (+{len(entry.tables) - 5} more)" if len(entry.tables) > 5 else ""
+                        tbl_suffix = f" — tables: {sample}{more}"
+                    lines.append(f"- **{entry.title}** (*{entry.entry_type}*){tbl_suffix}")
+                if len(entries) > 10:
+                    lines.append(f"- *...and {len(entries) - 10} more entries*")
+                lines.append("")
+            lines.append(
+                'Call `get_knowledge("<domain or title>")` to inspect specific entries.'
+            )
+            return "\n".join(lines).rstrip()
+
         results = store.search(topic)
         if not results:
+            active_domains = sorted({e.domain for e in store.get() if e.domain})
+            if active_domains:
+                dom_list = ", ".join(f"`{d}`" for d in active_domains[:15])
+                return (
+                    f"No knowledge found for '{topic}'. "
+                    f"Available domains: {dom_list}. "
+                    'Try `get_knowledge("*")` for an overview, or `discover_tables` / `get_table_schema`.'
+                )
             return (
                 f"No knowledge found for '{topic}'. "
                 "Try `discover_tables` or `get_table_schema` instead."

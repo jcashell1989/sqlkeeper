@@ -683,3 +683,106 @@ class TestCleanTruncationAndCatalogSubsections:
             await server.call_tool("get_knowledge", {"topic": "sales.orders", "full": True})
         )
         assert "Target full entry body text." in out
+
+
+class TestColdStartAndBroadExploration:
+    @pytest.mark.asyncio
+    async def test_discover_tables_broad_queries_list_domains_and_live_backend(
+        self, tmp_path, sqlite_dsn
+    ):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        store.save_active(
+            "domain_catalog",
+            "commerce",
+            "Commerce Domain",
+            "### `orders`\nCustomer orders.",
+            tables=["orders"],
+        )
+
+        cfg = Config(dsn=sqlite_dsn, knowledge_dir=kdir)
+        async with DirectBackend(sqlite_dsn) as backend:
+            server = create_server(cfg, backend=backend)
+
+            for query in ("all tables in the database", "*", ""):
+                out = _extract_text(
+                    await server.call_tool("discover_tables", {"question": query})
+                )
+                assert "### From Knowledge Base" in out
+                assert "commerce" in out
+                assert "`orders`" in out
+                assert "### From Database Backend" in out
+                assert "`products`" in out
+                assert "Found 0 relevant tables" not in out
+
+    @pytest.mark.asyncio
+    async def test_discover_tables_omits_empty_knowledge_header_and_falls_back(
+        self, tmp_path, sqlite_dsn
+    ):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        # Catalog body mentions "widgets", but table name does not contain "widgets"
+        store.save_active(
+            "domain_catalog",
+            "staging",
+            "Staging Domain",
+            "Staging views for widgets and telemetry.",
+            tables=["staging.stg_monitors"],
+        )
+
+        cfg = Config(dsn=sqlite_dsn, knowledge_dir=kdir)
+        async with DirectBackend(sqlite_dsn) as backend:
+            server = create_server(cfg, backend=backend)
+
+            # Matching body keyword with no matching table names -> falls back to browse, never empty KB section
+            out = _extract_text(
+                await server.call_tool("discover_tables", {"question": "widgets"})
+            )
+            assert "staging.stg_monitors" in out
+            assert "`orders`" in out
+            # Ensure no dangling empty heading
+            assert "### From Knowledge Base\n\n" not in out
+
+        # With an empty store and no backend, never emit a dangling KB header
+        empty_server = create_server(Config(knowledge_dir=str(tmp_path / "empty_k")))
+        empty_out = _extract_text(
+            await empty_server.call_tool("discover_tables", {"question": "all tables"})
+        )
+        assert "Found 0 relevant tables" in empty_out
+        assert "### From Knowledge Base" not in empty_out
+
+    @pytest.mark.asyncio
+    async def test_get_knowledge_broad_overview_and_domain_hints(self, tmp_path):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        store.save_active(
+            "domain_catalog",
+            "staging",
+            "Staging Domain",
+            "Staging views.",
+            tables=["staging.stg_monitors", "staging.stg_heartbeats"],
+        )
+        store.save_active(
+            "gotcha",
+            "billing",
+            "Refunds Caveat",
+            "Exclude voided invoices.",
+            tables=["billing.invoices"],
+        )
+
+        server = create_server(Config(knowledge_dir=kdir))
+
+        for query in ("database tables overview", "*", ""):
+            out = _extract_text(await server.call_tool("get_knowledge", {"topic": query}))
+            assert "Knowledge base overview" in out
+            assert "`staging`" in out
+            assert "`billing`" in out
+            assert "Staging Domain" in out
+            assert "Refunds Caveat" in out
+
+        miss = _extract_text(
+            await server.call_tool("get_knowledge", {"topic": "nonexistent_topic_xyz"})
+        )
+        assert "No knowledge found" in miss
+        assert "`billing`" in miss
+        assert "`staging`" in miss

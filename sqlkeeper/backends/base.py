@@ -125,8 +125,14 @@ _STOP_WORDS: frozenset[str] = frozenset(
         "they", "them", "their", "show", "find", "get", "list", "give",
         "tell", "count", "total", "number", "average", "sum", "per",
         "last", "first", "top", "bottom",
+        # Generic schema/exploration meta-words that rarely identify specific tables
+        "table", "tables", "database", "databases", "schema", "schemas",
+        "overview", "available", "existing", "exist", "exists", "explore",
+        "browse", "everything", "summary", "knowledge", "entries",
     }
 )
+
+_WILDCARD_QUERIES: frozenset[str] = frozenset({"", "*", "%", "all"})
 
 
 def extract_keywords(question: str) -> list[str]:
@@ -139,3 +145,11 @@ def extract_keywords(question: str) -> list[str]:
             seen.add(clean)
             keywords.append(clean)
     return keywords
+
+
+def is_broad_query(query: str) -> bool:
+    """Return True for empty, wildcard, or generic cold-start overview queries."""
+    stripped = query.strip().lower()
+    if stripped in _WILDCARD_QUERIES:
+        return True
+    return len(extract_keywords(stripped)) == 0

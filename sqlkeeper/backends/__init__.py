@@ -12,6 +12,7 @@ from sqlkeeper.backends.base import (
     ExecutionBackend,
     TableInfo,
     extract_keywords,
+    is_broad_query,
 )
 from sqlkeeper.backends.direct import DirectBackend
 
@@ -48,4 +49,5 @@ __all__ = [
     "TableInfo",
     "create_backend",
     "extract_keywords",
+    "is_broad_query",
 ]
