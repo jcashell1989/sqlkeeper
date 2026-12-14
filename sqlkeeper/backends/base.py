@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -125,8 +126,39 @@ _STOP_WORDS: frozenset[str] = frozenset(
         "they", "them", "their", "show", "find", "get", "list", "give",
         "tell", "count", "total", "number", "average", "sum", "per",
         "last", "first", "top", "bottom",
+        # Generic schema/exploration meta-words that rarely identify specific tables
+        "table", "tables", "database", "databases", "schema", "schemas",
+        "overview", "available", "existing", "exist", "exists", "explore",
+        "browse", "everything",
     }
 )
+
+_WILDCARD_QUERIES: frozenset[str] = frozenset({"", "*", "%", "all"})
+_OVERVIEW_INTENT_WORDS: frozenset[str] = frozenset(
+    {
+        "table",
+        "tables",
+        "database",
+        "databases",
+        "db",
+        "schema",
+        "schemas",
+        "domain",
+        "domains",
+        "overview",
+        "catalog",
+        "catalogs",
+        "knowledge",
+        "entries",
+        "everything",
+        "explore",
+        "browse",
+    }
+)
+_OVERVIEW_FILLER_WORDS: frozenset[str] = (
+    _STOP_WORDS | _OVERVIEW_INTENT_WORDS | {"base", "summary"}
+)
+_QUERY_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 def extract_keywords(question: str) -> list[str]:
@@ -139,3 +171,20 @@ def extract_keywords(question: str) -> list[str]:
             seen.add(clean)
             keywords.append(clean)
     return keywords
+
+
+def is_broad_query(query: str) -> bool:
+    """Return True for empty, wildcard, or explicit cold-start overview queries.
+
+    Avoids misclassifying short/specific topics (e.g. ``"HR"``, ``"Q4"``,
+    ``"summary"``, ``"count"``) as broad overview requests.
+    """
+    stripped = query.strip().lower()
+    if stripped in _WILDCARD_QUERIES:
+        return True
+    tokens = _QUERY_TOKEN_RE.findall(stripped)
+    if not tokens:
+        return True
+    return all(tok in _OVERVIEW_FILLER_WORDS for tok in tokens) and any(
+        tok in _OVERVIEW_INTENT_WORDS for tok in tokens
+    )
