@@ -95,6 +95,88 @@ def _as_str_list(value: Any) -> list[str]:
     return []
 
 
+_ALLOWED_TABLE_RULE_KEYS: frozenset[str] = frozenset({"partition_by", "required_filters"})
+
+
+def _normalize_table_rules(
+    table_rules: dict[str, dict[str, Any]] | None,
+    *,
+    strict: bool = True,
+) -> dict[str, dict[str, list[str]]]:
+    """Validate and normalize per-table guardrail rules ({table: {partition_by, required_filters}})."""
+    if not table_rules:
+        return {}
+    if not isinstance(table_rules, dict):
+        if strict:
+            raise ValueError(
+                "table_rules must be a mapping of table name to {partition_by, required_filters}."
+            )
+        return {}
+
+    normalized: dict[str, dict[str, list[str]]] = {}
+    for raw_table, raw_cfg in table_rules.items():
+        tbl = str(raw_table).strip()
+        if not tbl:
+            if strict:
+                raise ValueError("table_rules keys must be non-empty table names.")
+            continue
+        if not isinstance(raw_cfg, dict):
+            if strict:
+                raise ValueError(
+                    f"table_rules['{tbl}'] must be a dict with 'partition_by' and/or 'required_filters'."
+                )
+            continue
+        unknown_keys = set(raw_cfg.keys()) - _ALLOWED_TABLE_RULE_KEYS
+        if unknown_keys and strict:
+            allowed = ", ".join(sorted(_ALLOWED_TABLE_RULE_KEYS))
+            bad = ", ".join(sorted(str(k) for k in unknown_keys))
+            raise ValueError(
+                f"Unsupported key(s) in table_rules['{tbl}']: {bad}. Allowed keys: {allowed}"
+            )
+        entry_cfg: dict[str, list[str]] = {}
+        p_by = _as_str_list(raw_cfg.get("partition_by"))
+        r_flt = _as_str_list(raw_cfg.get("required_filters"))
+        if p_by:
+            entry_cfg["partition_by"] = p_by
+        if r_flt:
+            entry_cfg["required_filters"] = r_flt
+        if entry_cfg:
+            normalized[tbl] = entry_cfg
+    return normalized
+
+
+def _merge_tables(
+    tables: list[str] | None,
+    table_rules: dict[str, dict[str, list[str]]],
+) -> list[str]:
+    """Combine explicit tables and table_rules keys while preserving order and deduplicating."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for tbl in [*(tables or []), *table_rules.keys()]:
+        cleaned = str(tbl).strip()
+        norm = normalize_table_name(cleaned)
+        if cleaned and norm and norm not in seen:
+            seen.add(norm)
+            merged.append(cleaned)
+    return merged
+
+
+def _validate_guardrail_scoping(
+    tables: list[str],
+    partition_by: list[str] | None,
+    required_filters: list[str] | None,
+) -> None:
+    """Reject entry-level partition_by/required_filters on multi-table entries."""
+    has_entry_guardrails = bool(_as_str_list(partition_by) or _as_str_list(required_filters))
+    if has_entry_guardrails and len(tables) > 1:
+        raise ValueError(
+            "Entry-level partition_by/required_filters cannot be applied when multiple tables "
+            "are listed because they apply to every table in `tables`. Use "
+            "`table_rules={\"<table_name>\": {\"partition_by\": [...], \"required_filters\": [...]}}` "
+            "to scope guardrails to specific tables."
+        )
+
+
 @dataclass
 class KnowledgeEntry:
     filepath: str
@@ -121,6 +203,10 @@ class KnowledgeEntry:
     @property
     def required_filters(self) -> list[str]:
         return _as_str_list(self.metadata.get("required_filters"))
+
+    @property
+    def table_rules(self) -> dict[str, dict[str, list[str]]]:
+        return _normalize_table_rules(self.metadata.get("table_rules"), strict=False)
 
     @property
     def columns(self) -> Any:
@@ -225,7 +311,7 @@ class KnowledgeStore:
         tables: list[str] = []
         seen: set[str] = set()
         for entry in self._active_entries():
-            for tbl in entry.tables:
+            for tbl in [*entry.tables, *entry.table_rules.keys()]:
                 norm = normalize_table_name(tbl)
                 if norm and norm not in seen:
                     seen.add(norm)
@@ -242,6 +328,7 @@ class KnowledgeStore:
         *,
         partition_by: list[str] | None = None,
         required_filters: list[str] | None = None,
+        table_rules: dict[str, dict[str, Any]] | None = None,
         columns: list[str] | dict[str, Any] | None = None,
         confidence: str = "medium",
     ) -> str:
@@ -249,6 +336,9 @@ class KnowledgeStore:
         valid_type = _validate_entry_type(entry_type)
         safe_domain = _sanitize_domain(domain)
         slug = _slugify_title(title)
+        norm_table_rules = _normalize_table_rules(table_rules, strict=True)
+        effective_tables = _merge_tables(tables, norm_table_rules)
+        _validate_guardrail_scoping(effective_tables, partition_by, required_filters)
         timestamp = date.today().isoformat()
 
         domain_dir = _ensure_within(self.domains_dir / safe_domain, self.domains_dir)
@@ -262,9 +352,10 @@ class KnowledgeStore:
             validated=timestamp,
             status="active",
             confidence=confidence,
-            tables=tables or [],
+            tables=effective_tables,
             partition_by=partition_by,
             required_filters=required_filters,
+            table_rules=norm_table_rules,
             columns=columns,
         )
 
@@ -281,6 +372,7 @@ class KnowledgeStore:
         *,
         partition_by: list[str] | None = None,
         required_filters: list[str] | None = None,
+        table_rules: dict[str, dict[str, Any]] | None = None,
         columns: list[str] | dict[str, Any] | None = None,
         confidence: str = "medium",
     ) -> str:
@@ -288,6 +380,9 @@ class KnowledgeStore:
         valid_type = _validate_entry_type(entry_type)
         safe_domain = _sanitize_domain(domain)
         slug = _slugify_title(title)
+        norm_table_rules = _normalize_table_rules(table_rules, strict=True)
+        effective_tables = _merge_tables(tables, norm_table_rules)
+        _validate_guardrail_scoping(effective_tables, partition_by, required_filters)
         timestamp = date.today().isoformat()
 
         self.staging_dir.mkdir(parents=True, exist_ok=True)
@@ -303,9 +398,10 @@ class KnowledgeStore:
             validated=None,
             status="staged",
             confidence=confidence,
-            tables=tables or [],
+            tables=effective_tables,
             partition_by=partition_by,
             required_filters=required_filters,
+            table_rules=norm_table_rules,
             columns=columns,
         )
 
@@ -478,7 +574,7 @@ def _score_entry(
     # Table identifier matching (highest weight)
     table_tokens: set[str] = set()
     table_matched_exact = False
-    for tbl in entry.tables:
+    for tbl in [*entry.tables, *entry.table_rules.keys()]:
         norm = normalize_table_name(tbl)
         table_tokens.update(_TOKEN_RE.findall(norm))
         if table_matches(query_lower, norm):
@@ -538,6 +634,7 @@ def _build_frontmatter(
     tables: list[str],
     partition_by: list[str] | None = None,
     required_filters: list[str] | None = None,
+    table_rules: dict[str, dict[str, list[str]]] | None = None,
     columns: list[str] | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     fm: dict[str, Any] = {
@@ -553,6 +650,8 @@ def _build_frontmatter(
         fm["partition_by"] = list(partition_by)
     if required_filters:
         fm["required_filters"] = list(required_filters)
+    if table_rules:
+        fm["table_rules"] = table_rules
     if columns:
         fm["columns"] = columns
     return fm

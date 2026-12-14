@@ -89,6 +89,7 @@ async def validate_all_async(
     needed_tables: set[str] = set()
     for entry in entries:
         needed_tables.update(entry.tables)
+        needed_tables.update(entry.table_rules.keys())
         if isinstance(entry.columns, dict):
             needed_tables.update(entry.columns.keys())
         for sql_block in _extract_sql_blocks(entry):
@@ -198,7 +199,7 @@ def _validate_entries_against_schemas(
 
     for entry in entries:
         sql_blocks = _extract_sql_blocks(entry)
-        if not entry.tables and not sql_blocks and not entry.columns:
+        if not entry.tables and not sql_blocks and not entry.columns and not entry.table_rules:
             continue
 
         report.checked += 1
@@ -273,26 +274,62 @@ def _validate_entry_columns(
                         )
                     )
 
-    # Validate partition_by and required_filters columns against resolved tables
+    # Validate entry-level partition_by and required_filters against EACH table that inherits them
     rule_cols = list(dict.fromkeys([*entry.partition_by, *entry.required_filters]))
     if rule_cols:
-        known_union = _union_known_columns(resolved_entry_tables)
-        if known_union is not None:
-            tbl_label = ", ".join(resolved_entry_tables.keys())
+        for tbl_ref, known_cols in resolved_entry_tables.items():
+            if not known_cols:
+                continue
             for col in rule_cols:
-                if col.lower() not in known_union:
+                if col.lower() not in known_cols:
                     report.broken += 1
                     report.issues.append(
                         ValidationIssue(
                             filepath=entry.filepath,
-                            table=tbl_label,
+                            table=tbl_ref,
                             issue=(
                                 f"Guardrail column '{col}' (partition_by/required_filters) "
-                                f"not found on table(s) {tbl_label}"
+                                f"not found on table '{tbl_ref}'"
                             ),
                             severity="broken",
                         )
                     )
+
+    # Validate per-table table_rules against each target table
+    for tbl, cfg in entry.table_rules.items():
+        matched_key = _find_matching_schema_key(tbl, schema_index)
+        if matched_key is None:
+            if not any(table_matches(tbl, et) for et in entry.tables):
+                report.stale += 1
+                report.issues.append(
+                    ValidationIssue(
+                        filepath=entry.filepath,
+                        table=tbl,
+                        issue=f"Table '{tbl}' referenced in table_rules not found in schema",
+                        severity="stale",
+                    )
+                )
+            continue
+        known_cols = schema_index.get(matched_key)
+        if not known_cols:
+            continue
+        per_table_cols = list(
+            dict.fromkeys([*cfg.get("partition_by", []), *cfg.get("required_filters", [])])
+        )
+        for col in per_table_cols:
+            if col.lower() not in known_cols:
+                report.broken += 1
+                report.issues.append(
+                    ValidationIssue(
+                        filepath=entry.filepath,
+                        table=tbl,
+                        issue=(
+                            f"Guardrail column '{col}' (table_rules) "
+                            f"not found on table '{tbl}'"
+                        ),
+                        severity="broken",
+                    )
+                )
 
 
 def _union_known_columns(
