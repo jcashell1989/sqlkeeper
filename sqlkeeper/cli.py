@@ -350,10 +350,51 @@ def knowledge_validate(ctx, domain, offline, fail_on_issues):
     default=None,
     help="Directory containing SQLMesh model .sql files (default: <repo_root>/sqlmesh/models)",
 )
+@click.option(
+    "--from-db",
+    is_flag=True,
+    default=False,
+    help="Introspect schemas, tables, columns, and comments from the configured ExecutionBackend",
+)
+@click.option(
+    "--schema",
+    "schemas",
+    multiple=True,
+    help="Filter --from-db seeding to specific schema name(s) (repeatable)",
+)
+@click.option(
+    "--include",
+    "include_patterns",
+    multiple=True,
+    help="Glob pattern(s) of table names to include with --from-db (repeatable)",
+)
+@click.option(
+    "--exclude",
+    "exclude_patterns",
+    multiple=True,
+    help="Glob pattern(s) of table names to exclude with --from-db (repeatable)",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Preview --from-db domain catalogs without writing files",
+)
 @click.pass_context
-def knowledge_seed(ctx, schema_dir, dbt_dir, sqlmesh_dir):
-    """Bootstrap knowledge idempotently from DDL schemas, dbt, and SQLMesh."""
+def knowledge_seed(
+    ctx,
+    schema_dir,
+    dbt_dir,
+    sqlmesh_dir,
+    from_db,
+    schemas,
+    include_patterns,
+    exclude_patterns,
+    dry_run,
+):
+    """Bootstrap knowledge idempotently from DDL schemas, dbt, SQLMesh, or a live backend."""
     from sqlkeeper.knowledge.seeder import (
+        seed_from_backend,
         seed_from_dbt,
         seed_from_schema,
         seed_from_sqlmesh,
@@ -362,6 +403,56 @@ def knowledge_seed(ctx, schema_dir, dbt_dir, sqlmesh_dir):
     config: Config = ctx.obj["config"]
     repo_root = Path(config.repo_root)
     dialect = config.dialect or None
+
+    if from_db:
+        from sqlkeeper.backends import BackendError, create_backend
+
+        backend = create_backend(config)
+        if backend is None:
+            console.print(
+                "[red]No backend configured for --from-db.[/red] "
+                "Pass --dsn or configure a direct/mcp_proxy backend in sqlkeeper.yaml."
+            )
+            raise SystemExit(1)
+
+        async def _seed_live():
+            async with backend:
+                return await seed_from_backend(
+                    backend,
+                    config.knowledge_dir,
+                    schemas=schemas,
+                    include=include_patterns,
+                    exclude=exclude_patterns,
+                    dry_run=dry_run,
+                )
+
+        try:
+            db_result = asyncio.run(_seed_live())
+        except BackendError as exc:
+            console.print(f"[red]Database seeding failed:[/red] {exc}")
+            raise SystemExit(1) from exc
+
+        header = (
+            "[bold]Dry run — would seed from live backend:[/bold]\n"
+            if dry_run
+            else "[bold]Seeded from live backend:[/bold]\n"
+        )
+        console.print(header)
+        console.print(
+            f"  Database: [green]{db_result.tables_seeded} tables[/green] across "
+            f"[green]{len(db_result.domains)} domains[/green] "
+            f"({db_result.tables_skipped} skipped)"
+        )
+        for item in db_result.domains:
+            action = "create" if item.created else "update"
+            console.print(
+                f"    - [{action}] {item.domain} ({len(item.tables)} tables): {item.filepath}"
+            )
+
+        # If no local source flags were also explicitly passed, stop here
+        if not any((schema_dir, dbt_dir, sqlmesh_dir)):
+            console.print(f"\nKnowledge base: {config.knowledge_dir}")
+            return
 
     resolved_schema = schema_dir or str(repo_root / "schema")
     resolved_sqlmesh = sqlmesh_dir or str(repo_root / "sqlmesh" / "models")

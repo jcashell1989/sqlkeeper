@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from sqlkeeper.assumptions import extract_assumptions
 from sqlkeeper.knowledge.seeder import (
     _parse_create_table,
@@ -387,3 +389,177 @@ class TestSeedIdempotencyAndGuardrails:
         assert seed_from_schema("/nonexistent", str(tmp_path)) == 0
         assert seed_from_dbt("/nonexistent", str(tmp_path)) == 0
         assert seed_from_sqlmesh("/nonexistent", str(tmp_path)) == 0
+
+
+class TestSeedFromBackend:
+    @pytest.mark.asyncio
+    async def test_seed_from_sqlite_idempotent_preserves_human_notes_and_rules_and_filters(
+        self, tmp_path
+    ):
+        import sqlite3
+
+        import yaml
+
+        from sqlkeeper.backends import DirectBackend
+        from sqlkeeper.knowledge.seeder import seed_from_backend
+
+        db_path = tmp_path / "app.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE orders (order_id INTEGER PRIMARY KEY, tenant_id INTEGER, amount REAL);
+            CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, email TEXT);
+            CREATE TABLE tmp_scratch (id INTEGER);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        kdir = tmp_path / "k"
+
+        async with DirectBackend(f"sqlite:///{db_path}") as backend:
+            # 1. Dry-run previews without writing anything
+            dry = await seed_from_backend(
+                backend,
+                str(kdir),
+                exclude=["tmp_*"],
+                dry_run=True,
+            )
+            assert dry.dry_run is True
+            assert dry.tables_seeded == 2
+            assert dry.tables_skipped == 1
+            assert len(dry.domains) == 1
+            assert dry.domains[0].created is True
+            assert not (kdir / "domains" / "default.md").exists()
+
+            # 2. Real seed creates catalog
+            res1 = await seed_from_backend(
+                backend,
+                str(kdir),
+                include=["orders", "customers"],
+            )
+            assert res1.tables_seeded == 2
+            catalog = kdir / "domains" / "default.md"
+            assert catalog.exists()
+            text1 = catalog.read_text()
+            assert "### `orders`" in text1
+            assert "### `customers`" in text1
+            assert "tmp_scratch" not in text1
+
+            # 3. Human adds notes & custom frontmatter rules outside managed section
+            parts = text1.split("---", 2)
+            fm = yaml.safe_load(parts[1])
+            fm["table_rules"] = {"orders": {"required_filters": ["tenant_id"]}}
+            fm["owner"] = "analytics-team"
+            human_edited = (
+                f"---\n{yaml.safe_dump(fm, sort_keys=False)}---\n"
+                f"{parts[2].rstrip()}\n\n## Team Notes\nNever sum cancelled orders.\n"
+            )
+            catalog.write_text(human_edited)
+
+            # 4. Re-seeding updates managed section idempotently WITHOUT clobbering human notes/rules
+            res2 = await seed_from_backend(
+                backend,
+                str(kdir),
+                include=["orders", "customers"],
+            )
+            assert res2.domains[0].created is False
+            text2 = catalog.read_text()
+            assert text2.count("## Database Tables") == 1
+            assert "Never sum cancelled orders." in text2
+            fm2 = yaml.safe_load(text2.split("---", 2)[1])
+            assert fm2["owner"] == "analytics-team"
+            assert fm2["table_rules"]["orders"]["required_filters"] == ["tenant_id"]
+
+    @pytest.mark.asyncio
+    async def test_seed_from_duckdb_multi_schema_filter_and_comments(self, tmp_path):
+        duckdb = pytest.importorskip("duckdb")
+        from sqlkeeper.backends import DirectBackend
+        from sqlkeeper.knowledge.seeder import seed_from_backend
+
+        db_file = tmp_path / "wh.duckdb"
+        setup = duckdb.connect(str(db_file))
+        setup.execute("CREATE SCHEMA sales")
+        setup.execute("CREATE SCHEMA billing")
+        setup.execute("CREATE TABLE sales.orders (order_id INTEGER, amount DOUBLE)")
+        setup.execute("COMMENT ON TABLE sales.orders IS 'Core commerce orders'")
+        setup.execute("CREATE TABLE billing.invoices (invoice_id INTEGER, total DOUBLE)")
+        setup.close()
+
+        kdir = tmp_path / "k_duck"
+        async with DirectBackend(f"duckdb:///{db_file}") as backend:
+            res = await seed_from_backend(backend, str(kdir), schemas=["sales"])
+            assert res.tables_seeded == 1
+            assert [d.domain for d in res.domains] == ["sales"]
+            sales_md = (kdir / "domains" / "sales.md").read_text()
+            assert "### `wh.sales.orders`" in sales_md
+            assert "Core commerce orders" in sales_md
+            assert not (kdir / "domains" / "billing.md").exists()
+
+    @pytest.mark.asyncio
+    async def test_seed_from_mock_mcp_proxy_handles_partial_metadata_gracefully(self, tmp_path):
+        from unittest.mock import AsyncMock
+
+        from sqlkeeper.backends.base import ColumnInfo, TableInfo
+        from sqlkeeper.backends.mcp_proxy import McpProxyBackend
+        from sqlkeeper.config import BackendConfig
+        from sqlkeeper.knowledge.seeder import seed_from_backend
+
+        proxy = McpProxyBackend(BackendConfig(command="echo", args=["unused"]))
+        proxy.list_tables = AsyncMock(  # type: ignore[method-assign]
+            return_value=[
+                TableInfo(catalog="iceberg", schema="sales", name="orders"),
+                TableInfo(catalog="iceberg", schema="sales", name="raw_events"),
+                TableInfo(catalog="iceberg", schema="sales", name="broken_meta"),
+                TableInfo(catalog="iceberg", schema="internal", name="audit_log"),
+            ]
+        )
+
+        async def _fake_schema(name: str):
+            if "orders" in name:
+                return TableInfo(
+                    catalog="iceberg",
+                    schema="sales",
+                    name="orders",
+                    comment="",  # missing table comment
+                    columns=[
+                        ColumnInfo(name="order_id", data_type="bigint", comment=""),
+                        ColumnInfo(
+                            name="order_date",
+                            data_type="date",
+                            comment="",
+                            is_partition=True,
+                        ),
+                    ],
+                )
+            if "raw_events" in name:
+                # Partial metadata: returns None for schema lookup
+                return None
+            if "broken_meta" in name:
+                raise RuntimeError("upstream describe_table failed")
+            return TableInfo(catalog="iceberg", schema="internal", name="audit_log")
+
+        proxy.get_table_schema = AsyncMock(side_effect=_fake_schema)  # type: ignore[method-assign]
+
+        kdir = tmp_path / "k_mcp"
+        res = await seed_from_backend(
+            proxy,
+            str(kdir),
+            schemas=["sales"],
+            exclude=["*audit*"],
+        )
+        assert res.tables_seeded == 3
+        assert res.tables_skipped == 1
+        catalog = kdir / "domains" / "sales.md"
+        assert catalog.exists()
+        content = catalog.read_text()
+        assert "### `iceberg.sales.orders`" in content
+        assert "### `iceberg.sales.raw_events`" in content
+        assert "### `iceberg.sales.broken_meta`" in content
+        assert "*No column metadata returned by backend.*" in content
+        # Partition column from ColumnInfo.is_partition recorded in table_rules
+        store = KnowledgeStore(str(kdir))
+        rules = store.get_table_rules()
+        assert any(
+            r.table == "iceberg.sales.orders" and "order_date" in r.partition_by for r in rules
+        )
