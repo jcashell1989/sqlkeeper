@@ -207,12 +207,12 @@ def _iter_shallow_columns(root_expr: exp.Expression) -> list[exp.Column]:
     return cols
 
 
-def _resolve_columns_in_expr(
+def _resolve_columns_with_counts(
     expr: exp.Expression,
     scope: Scope,
-) -> tuple[set[tuple[str, str]], set[str]]:
-    """Resolve all shallow columns in ``expr`` to ``(source_key, col_lower)`` pairs."""
-    resolved: set[tuple[str, str]] = set()
+) -> tuple[dict[tuple[str, str], int], set[str]]:
+    """Resolve shallow columns in ``expr`` to ``{(source_key, col_lower): occurrence_count}``."""
+    counts: dict[tuple[str, str], int] = {}
     ambiguous: set[str] = set()
     for col in _iter_shallow_columns(expr):
         col_name = col.name.lower()
@@ -220,10 +220,20 @@ def _resolve_columns_in_expr(
             continue
         key, is_ambig = _resolve_column_in_scope(col, scope)
         if key is not None:
-            resolved.add((key, col_name))
+            pair = (key, col_name)
+            counts[pair] = counts.get(pair, 0) + 1
         elif is_ambig:
             ambiguous.add(col_name)
-    return resolved, ambiguous
+    return counts, ambiguous
+
+
+def _resolve_columns_in_expr(
+    expr: exp.Expression,
+    scope: Scope,
+) -> tuple[set[tuple[str, str]], set[str]]:
+    """Resolve all shallow columns in ``expr`` to ``(source_key, col_lower)`` pairs."""
+    counts, ambiguous = _resolve_columns_with_counts(expr, scope)
+    return set(counts), ambiguous
 
 
 def _merge_filter_maps(
@@ -517,12 +527,19 @@ def _extract_binary_comparison_filters(
     ):
         return {}, set()
 
-    left_res, left_amb = _resolve_columns_in_expr(predicate.this, scope)
-    right_res, right_amb = _resolve_columns_in_expr(predicate.expression, scope)
+    left_counts, left_amb = _resolve_columns_with_counts(predicate.this, scope)
+    right_counts, right_amb = _resolve_columns_with_counts(predicate.expression, scope)
+    left_res = set(left_counts)
+    right_res = set(right_counts)
 
-    # Reject trivial self-comparisons where the same (source, col) appears on both sides
-    # (e.g. `tenant = tenant`, `tenant >= tenant`, `COALESCE(tenant, 0) = tenant`).
-    self_compared = left_res & right_res
+    # Reject trivial self-comparisons & self-cancelling arithmetic where the same
+    # (source, col) appears on both sides OR multiple times on the same side
+    # (e.g. `tenant = tenant`, `tenant - tenant = 0`, `COALESCE(tenant, 0) = tenant`).
+    self_compared = (
+        (left_res & right_res)
+        | {pair for pair, cnt in left_counts.items() if cnt >= 2}
+        | {pair for pair, cnt in right_counts.items() if cnt >= 2}
+    )
 
     # Reject bare cross-source column equality (e.g. `o.tenant = c.tenant`)
     if (
@@ -537,14 +554,14 @@ def _extract_binary_comparison_filters(
         ):
             return {}, left_amb | right_amb
 
-    # Reject comparisons against correlated subqueries (e.g. `tenant = (SELECT o.tenant)`)
-    if left_res and _expr_has_correlated_subquery(predicate.expression, scope, left_res):
-        left_res = set()
-    if right_res and _expr_has_correlated_subquery(predicate.this, scope, right_res):
-        right_res = set()
+    all_candidates = (left_res | right_res) - self_compared
+    # Reject any comparison containing a correlated subquery on EITHER side
+    # (e.g. `o.tenant = (SELECT o.tenant)` or `o.tenant - (SELECT o.tenant) = 0`)
+    if all_candidates and _expr_has_correlated_subquery(predicate, scope, all_candidates):
+        return {}, left_amb | right_amb
 
     guaranteed: dict[str, set[str]] = {}
-    for key, col_name in (left_res | right_res) - self_compared:
+    for key, col_name in all_candidates:
         if _filter_allowed_key(key, allowed_keys=allowed_keys, excluded_keys=excluded_keys):
             guaranteed.setdefault(key, set()).add(col_name)
 
@@ -689,8 +706,8 @@ def _extract_correlated_exists_filters(
     if where is None:
         return {}, set()
 
-    def _resolve_ancestor_cols(sub_expr: exp.Expression) -> set[tuple[str, str]]:
-        found: set[tuple[str, str]] = set()
+    def _resolve_ancestor_col_counts(sub_expr: exp.Expression) -> dict[tuple[str, str], int]:
+        counts: dict[tuple[str, str], int] = {}
         for col in _iter_shallow_columns(sub_expr):
             col_name = col.name.lower()
             if not col_name or not _column_qualifier_parts(col):
@@ -700,8 +717,12 @@ def _extract_correlated_exists_filters(
                 continue
             anc_key, anc_amb = _resolve_column_in_scope(col, ancestor_scope)
             if anc_key is not None and not anc_amb:
-                found.add((anc_key, col_name))
-        return found
+                pair = (anc_key, col_name)
+                counts[pair] = counts.get(pair, 0) + 1
+        return counts
+
+    def _resolve_ancestor_cols(sub_expr: exp.Expression) -> set[tuple[str, str]]:
+        return set(_resolve_ancestor_col_counts(sub_expr))
 
     def _walk_corr(node: exp.Expression) -> dict[str, set[str]]:
         node = _unwrap_parens(node)
@@ -722,20 +743,21 @@ def _extract_correlated_exists_filters(
         if isinstance(node, _BINARY_COMPARISON_TYPES):
             if _contains_nested_predicate(node.this) or _contains_nested_predicate(node.expression):
                 return {}
-            left_anc = _resolve_ancestor_cols(node.this)
-            right_anc = _resolve_ancestor_cols(node.expression)
-            # Reject comparisons against correlated scalar subqueries (e.g. `o.tenant = (SELECT o.tenant)`)
-            if left_anc and _expr_has_correlated_subquery(
-                node.expression, ancestor_scope, left_anc
-            ):
-                left_anc = set()
-            if right_anc and _expr_has_correlated_subquery(
-                node.this, ancestor_scope, right_anc
-            ):
-                right_anc = set()
-            # Reject self-comparisons like `EXISTS (SELECT 1 WHERE o.tenant = o.tenant)`
-            self_cmp = left_anc & right_anc
+            left_counts = _resolve_ancestor_col_counts(node.this)
+            right_counts = _resolve_ancestor_col_counts(node.expression)
+            left_anc = set(left_counts)
+            right_anc = set(right_counts)
+            # Reject self-comparisons & self-cancelling arithmetic on either or both sides
+            self_cmp = (
+                (left_anc & right_anc)
+                | {pair for pair, cnt in left_counts.items() if cnt >= 2}
+                | {pair for pair, cnt in right_counts.items() if cnt >= 2}
+            )
             candidates = (left_anc | right_anc) - self_cmp
+            # Reject correlated scalar subqueries anywhere in the comparison (either side),
+            # e.g. `o.tenant = (SELECT o.tenant)` or `o.tenant - (SELECT o.tenant) = 0`.
+            if candidates and _expr_has_correlated_subquery(node, ancestor_scope, candidates):
+                return {}
         elif isinstance(node, exp.Between):
             if _contains_nested_predicate(node.this):
                 return {}

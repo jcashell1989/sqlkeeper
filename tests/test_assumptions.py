@@ -447,8 +447,11 @@ class TestScopedFilterRules:
             "SELECT * FROM orders WHERE tenant IN (SELECT tenant)",
             "SELECT * FROM orders WHERE (tenant = 1 OR TRUE) = TRUE",
             "SELECT * FROM orders o WHERE o.tenant = (SELECT o.tenant)",
+            "SELECT * FROM orders o WHERE o.tenant - o.tenant = 0",
+            "SELECT * FROM orders o WHERE o.tenant - (SELECT o.tenant) = 0",
             "SELECT * FROM orders o WHERE EXISTS (SELECT 1 WHERE o.tenant = o.tenant)",
             "SELECT * FROM orders o WHERE EXISTS (SELECT 1 WHERE o.tenant = (SELECT o.tenant))",
+            "SELECT * FROM orders o WHERE EXISTS (SELECT 1 WHERE o.tenant - (SELECT o.tenant) = 0)",
             "SELECT * FROM orders o WHERE EXISTS (SELECT COUNT(*) WHERE o.tenant = 1)",
             "SELECT * FROM orders o WHERE EXISTS (SELECT COUNT(*) WHERE o.tenant = 1 GROUP BY ())",
         ):
