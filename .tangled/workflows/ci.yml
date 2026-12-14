@@ -11,14 +11,14 @@ dependencies:
     - ruff
 
 steps:
-  - name: "Install dependencies"
+  - name: "Install dependencies (including native DuckDB driver)"
     command: |
-      uv sync --frozen
+      uv sync --frozen --extra duckdb
 
   - name: "Lint with ruff"
     command: |
       ruff check .
 
-  - name: "Run test suite"
+  - name: "Run test suite with engine coverage summary"
     command: |
-      uv run pytest -q
+      uv run pytest -rs

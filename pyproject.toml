@@ -66,6 +66,11 @@ dev = [
 [project.scripts]
 sqlkeeper = "sqlkeeper.cli:cli"
 
+[tool.pytest.ini_options]
+markers = [
+    "integration: tests exercising real database engines (DuckDB, PostgreSQL, Trino)",
+]
+
 [tool.ruff.lint]
 # Broad `except Exception` is intentional: the server must report errors to the
 # MCP client instead of crashing.
