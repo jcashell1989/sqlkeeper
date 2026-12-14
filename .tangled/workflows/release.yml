@@ -15,8 +15,11 @@ steps:
   - name: "Verify release tag matches package version"
     command: |
       set -euo pipefail
-      TAG="$(git describe --tags --exact-match HEAD)"
-      python3 scripts/verify_release_tag.py "$TAG"
+      if [ -z "${TANGLED_REF:-}" ]; then
+        echo "Error: TANGLED_REF is not set; refusing to guess release tag from git describe." >&2
+        exit 1
+      fi
+      python3 scripts/verify_release_tag.py "$TANGLED_REF"
 
   - name: "Install dependencies (including DuckDB)"
     command: |

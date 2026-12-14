@@ -7,13 +7,13 @@ from typing import TYPE_CHECKING
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.scope import Scope, ScopeType, build_scope
 
 from sqlkeeper.validator import (
     extract_tables,
     format_table_expr,
     is_system_table,
+    normalize_table_name,
     table_matches,
 )
 
@@ -111,22 +111,24 @@ def _as_str_list(val: object) -> list[str]:
 def _safe_selected_sources(
     scope: Scope,
 ) -> dict[str, tuple[exp.Expression, exp.Expression | Scope]]:
-    """Return selected sources for ``scope``, tolerating duplicate unaliased table names."""
-    try:
-        return dict(scope.selected_sources)
-    except OptimizeError:
-        result: dict[str, tuple[exp.Expression, exp.Expression | Scope]] = {}
-        seen_counts: dict[str, int] = {}
-        for name, node in scope.references:
-            count = seen_counts.get(name, 0) + 1
-            seen_counts[name] = count
-            key = name if count == 1 else f"{name}_{count}"
-            if isinstance(node, exp.Table) and (node.db or node.catalog):
-                source: exp.Expression | Scope = node
-            else:
-                source = scope.sources.get(key) or scope.sources.get(name) or node
-            result[key] = (node, source)
-        return result
+    """Return all referenced sources in ``scope``, including SEMI/ANTI joins and duplicate names.
+
+    Unlike ``scope.selected_sources``, this preserves right-hand tables of ``SEMI JOIN``
+    and ``ANTI JOIN`` (which sqlglot omits from ``selected_sources``) and tolerates
+    multiple unaliased tables sharing the same bare name across schemas.
+    """
+    result: dict[str, tuple[exp.Expression, exp.Expression | Scope]] = {}
+    seen_counts: dict[str, int] = {}
+    for name, node in scope.references:
+        count = seen_counts.get(name, 0) + 1
+        seen_counts[name] = count
+        key = name if count == 1 else f"{name}_{count}"
+        if isinstance(node, exp.Table) and (node.db or node.catalog):
+            source: exp.Expression | Scope = node
+        else:
+            source = scope.sources.get(key) or scope.sources.get(name) or node
+        result[key] = (node, source)
+    return result
 
 
 def _column_qualifier_parts(col: exp.Column) -> list[str]:
@@ -159,7 +161,7 @@ def _resolve_column_in_scope(
     col: exp.Column,
     scope: Scope,
 ) -> tuple[str | None, bool]:
-    """Resolve ``col`` against ``scope.selected_sources``.
+    """Resolve ``col`` against all referenced sources in ``scope``.
 
     Returns ``(source_key, is_ambiguous)``.
     - ``(key, False)``: unambiguously belongs to ``key``.
@@ -205,22 +207,607 @@ def _iter_shallow_columns(root_expr: exp.Expression) -> list[exp.Column]:
     return cols
 
 
-def _is_cross_source_column_eq(
-    col: exp.Column,
-    resolved_key: str,
+def _resolve_columns_with_counts(
+    expr: exp.Expression,
     scope: Scope,
+) -> tuple[dict[tuple[str, str], int], set[str]]:
+    """Resolve shallow columns in ``expr`` to ``{(source_key, col_lower): occurrence_count}``."""
+    counts: dict[tuple[str, str], int] = {}
+    ambiguous: set[str] = set()
+    for col in _iter_shallow_columns(expr):
+        col_name = col.name.lower()
+        if not col_name:
+            continue
+        key, is_ambig = _resolve_column_in_scope(col, scope)
+        if key is not None:
+            pair = (key, col_name)
+            counts[pair] = counts.get(pair, 0) + 1
+        elif is_ambig:
+            ambiguous.add(col_name)
+    return counts, ambiguous
+
+
+def _resolve_columns_in_expr(
+    expr: exp.Expression,
+    scope: Scope,
+) -> tuple[set[tuple[str, str]], set[str]]:
+    """Resolve all shallow columns in ``expr`` to ``(source_key, col_lower)`` pairs."""
+    counts, ambiguous = _resolve_columns_with_counts(expr, scope)
+    return set(counts), ambiguous
+
+
+def _merge_filter_maps(
+    left: dict[str, set[str]],
+    right: dict[str, set[str]],
+    *,
+    intersect: bool,
+) -> dict[str, set[str]]:
+    if intersect:
+        shared_keys = set(left) & set(right)
+        return {k: left[k] & right[k] for k in shared_keys if left[k] & right[k]}
+    merged: dict[str, set[str]] = {k: set(v) for k, v in left.items()}
+    for k, vals in right.items():
+        merged.setdefault(k, set()).update(vals)
+    return merged
+
+
+_BINARY_COMPARISON_TYPES = (
+    exp.EQ,
+    exp.NEQ,
+    exp.GT,
+    exp.GTE,
+    exp.LT,
+    exp.LTE,
+    exp.NullSafeEQ,
+    exp.Like,
+    exp.ILike,
+)
+
+_NESTED_PREDICATE_TYPES = (
+    exp.And,
+    exp.Or,
+    exp.Not,
+    exp.Between,
+    exp.In,
+    exp.Is,
+    exp.Exists,
+    exp.Case,
+    exp.If,
+    *_BINARY_COMPARISON_TYPES,
+)
+
+
+def _unwrap_parens(node: exp.Expression) -> exp.Expression:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    return node
+
+
+def _contains_nested_predicate(expr: exp.Expression) -> bool:
+    """Return True if ``expr`` contains Boolean/comparison/conditional subexpressions."""
+    return any(isinstance(node, _NESTED_PREDICATE_TYPES) for node in expr.walk())
+
+
+def _is_true_boolean_literal(expr: exp.Expression) -> bool:
+    unwrapped = _unwrap_parens(expr)
+    return isinstance(unwrapped, exp.Boolean) and bool(unwrapped.this)
+
+
+def _subquery_references_outer(
+    subquery_node: exp.Expression,
+    outer_scope: Scope,
+    target_pairs: set[tuple[str, str]],
 ) -> bool:
-    """Return True if ``col`` is only compared directly to a column of another source via ``=``."""
-    parent = col.parent
-    if not isinstance(parent, exp.EQ):
-        return False
-    other = parent.expression if parent.this is col else parent.this
-    if not isinstance(other, exp.Column):
-        return False
-    other_key, other_ambig = _resolve_column_in_scope(other, scope)
-    if other_ambig:
+    """Return True if a subquery inside a comparison/IN references outer scope columns.
+
+    Catches correlated bypasses like ``tenant = (SELECT o.tenant)`` and
+    ``tenant IN (SELECT tenant)`` (where the inner SELECT has no FROM clause or
+    references an enclosing alias/column).
+    """
+    inner = subquery_node.this if isinstance(subquery_node, exp.Subquery) else subquery_node
+    inner_root = build_scope(inner)
+    if inner_root is None:
+        # Conservatively treat unanalyzable subqueries as potentially correlated
         return True
-    return other_key is not None and other_key != resolved_key
+
+    target_col_names = {col for _, col in target_pairs}
+    for sub in inner_root.traverse():
+        sub_sources = _safe_selected_sources(sub)
+        if not isinstance(sub.expression, exp.Select):
+            continue
+        for child in sub.expression.iter_expressions():
+            for col in _iter_shallow_columns(child):
+                col_name = col.name.lower()
+                if not col_name:
+                    continue
+                qual_parts = _column_qualifier_parts(col)
+                if qual_parts:
+                    # Qualified column that does not belong to this inner scope is a correlated outer ref
+                    sub_key, sub_amb = _resolve_column_in_scope(col, sub)
+                    if sub_key is None and not sub_amb:
+                        return True
+                else:
+                    # Unqualified column in a FROM-less subquery (`SELECT tenant`) always resolves outer;
+                    # an unqualified column matching the outer target column name in a subquery with
+                    # unknown schema (`SELECT tenant FROM dummy`) can also correlate to outer.
+                    if not sub_sources or col_name in target_col_names:
+                        return True
+    return False
+
+
+def _expr_has_correlated_subquery(
+    expr: exp.Expression,
+    outer_scope: Scope,
+    target_pairs: set[tuple[str, str]],
+) -> bool:
+    for node in expr.walk():
+        if isinstance(node, (exp.Subquery, exp.Select, exp.Union)) and _subquery_references_outer(
+            node, outer_scope, target_pairs
+        ):
+            return True
+    return False
+
+
+def _extract_predicate_filters(
+    predicate: exp.Expression | None,
+    scope: Scope,
+    *,
+    allowed_keys: set[str] | None = None,
+    excluded_keys: set[str] | None = None,
+    correlated_target: tuple[Scope, dict[int, dict[str, set[str]]]] | None = None,
+    subquery_scopes: dict[int, Scope] | None = None,
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Extract columns guaranteed to be restricted by ``predicate`` in ``scope``.
+
+    Respects Boolean logic:
+    - ``AND`` unions guaranteed filters from both operands.
+    - ``OR`` intersects guaranteed filters across both branches so ``tenant = 1 OR id > 0``
+      does NOT satisfy a required ``tenant`` filter, whereas ``tenant = 1 OR tenant = 2`` does.
+    - Rejects trivial self-comparisons (e.g. ``tenant = tenant``, ``tenant >= tenant``,
+      ``tenant BETWEEN tenant AND tenant``, ``tenant IN (tenant)``) and bare cross-source
+      join equalities (``o.tenant = c.tenant``).
+    """
+    if predicate is None:
+        return {}, set()
+
+    while isinstance(predicate, exp.Paren):
+        predicate = predicate.this
+
+    if isinstance(predicate, exp.And):
+        lg, la = _extract_predicate_filters(
+            predicate.this,
+            scope,
+            allowed_keys=allowed_keys,
+            excluded_keys=excluded_keys,
+            correlated_target=correlated_target,
+            subquery_scopes=subquery_scopes,
+        )
+        rg, ra = _extract_predicate_filters(
+            predicate.expression,
+            scope,
+            allowed_keys=allowed_keys,
+            excluded_keys=excluded_keys,
+            correlated_target=correlated_target,
+            subquery_scopes=subquery_scopes,
+        )
+        return _merge_filter_maps(lg, rg, intersect=False), la | ra
+
+    if isinstance(predicate, exp.Or):
+        lg, la = _extract_predicate_filters(
+            predicate.this,
+            scope,
+            allowed_keys=allowed_keys,
+            excluded_keys=excluded_keys,
+            correlated_target=correlated_target,
+            subquery_scopes=subquery_scopes,
+        )
+        rg, ra = _extract_predicate_filters(
+            predicate.expression,
+            scope,
+            allowed_keys=allowed_keys,
+            excluded_keys=excluded_keys,
+            correlated_target=correlated_target,
+            subquery_scopes=subquery_scopes,
+        )
+        return _merge_filter_maps(lg, rg, intersect=True), la | ra
+
+    if isinstance(predicate, exp.Not):
+        inner = predicate.this
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+        # Allow `col IS NOT NULL` as an explicit non-null predicate, but stay conservative
+        # for general negations (e.g. `NOT (tenant = 1 AND status = 'paid')`).
+        if isinstance(inner, exp.Is) and isinstance(inner.expression, exp.Null):
+            return _extract_leaf_is_filter(
+                inner,
+                scope,
+                allowed_keys=allowed_keys,
+                excluded_keys=excluded_keys,
+            )
+        return {}, set()
+
+    if isinstance(predicate, exp.Exists):
+        if subquery_scopes is not None:
+            inner_q = predicate.this
+            if isinstance(inner_q, exp.Subquery):
+                inner_q = inner_q.this
+            child_scope = subquery_scopes.get(id(inner_q))
+            if child_scope is not None:
+                return _extract_correlated_exists_filters(
+                    child_scope,
+                    scope,
+                    allowed_keys=allowed_keys,
+                    excluded_keys=excluded_keys,
+                )
+        return {}, set()
+
+    if isinstance(predicate, _BINARY_COMPARISON_TYPES):
+        return _extract_binary_comparison_filters(
+            predicate,
+            scope,
+            allowed_keys=allowed_keys,
+            excluded_keys=excluded_keys,
+            subquery_scopes=subquery_scopes,
+        )
+
+    if isinstance(predicate, exp.Between):
+        return _extract_between_filters(
+            predicate,
+            scope,
+            allowed_keys=allowed_keys,
+            excluded_keys=excluded_keys,
+        )
+
+    if isinstance(predicate, exp.In):
+        return _extract_in_filters(
+            predicate,
+            scope,
+            allowed_keys=allowed_keys,
+            excluded_keys=excluded_keys,
+        )
+
+    if isinstance(predicate, exp.Is):
+        return _extract_leaf_is_filter(
+            predicate,
+            scope,
+            allowed_keys=allowed_keys,
+            excluded_keys=excluded_keys,
+            subquery_scopes=subquery_scopes,
+        )
+
+    return {}, set()
+
+
+def _filter_allowed_key(
+    key: str,
+    *,
+    allowed_keys: set[str] | None,
+    excluded_keys: set[str] | None,
+) -> bool:
+    if allowed_keys is not None and key not in allowed_keys:
+        return False
+    return not (excluded_keys is not None and key in excluded_keys)
+
+
+def _extract_binary_comparison_filters(
+    predicate: exp.Binary,
+    scope: Scope,
+    *,
+    allowed_keys: set[str] | None,
+    excluded_keys: set[str] | None,
+    subquery_scopes: dict[int, Scope] | None = None,
+) -> tuple[dict[str, set[str]], set[str]]:
+    # Handle `(<bool_expr>) = TRUE` by delegating to Boolean predicate evaluation
+    # so `(tenant = 1 OR TRUE) = TRUE` is rejected while `(tenant = 1 AND ...) = TRUE` works.
+    if isinstance(predicate, exp.EQ):
+        if _is_true_boolean_literal(predicate.expression) and _contains_nested_predicate(
+            predicate.this
+        ):
+            return _extract_predicate_filters(
+                predicate.this,
+                scope,
+                allowed_keys=allowed_keys,
+                excluded_keys=excluded_keys,
+                subquery_scopes=subquery_scopes,
+            )
+        if _is_true_boolean_literal(predicate.this) and _contains_nested_predicate(
+            predicate.expression
+        ):
+            return _extract_predicate_filters(
+                predicate.expression,
+                scope,
+                allowed_keys=allowed_keys,
+                excluded_keys=excluded_keys,
+                subquery_scopes=subquery_scopes,
+            )
+
+    # Do not extract columns from comparisons over arbitrary nested Boolean/CASE expressions
+    if _contains_nested_predicate(predicate.this) or _contains_nested_predicate(
+        predicate.expression
+    ):
+        return {}, set()
+
+    left_counts, left_amb = _resolve_columns_with_counts(predicate.this, scope)
+    right_counts, right_amb = _resolve_columns_with_counts(predicate.expression, scope)
+    left_res = set(left_counts)
+    right_res = set(right_counts)
+
+    # Reject trivial self-comparisons & self-cancelling arithmetic where the same
+    # (source, col) appears on both sides OR multiple times on the same side
+    # (e.g. `tenant = tenant`, `tenant - tenant = 0`, `COALESCE(tenant, 0) = tenant`).
+    self_compared = (
+        (left_res & right_res)
+        | {pair for pair, cnt in left_counts.items() if cnt >= 2}
+        | {pair for pair, cnt in right_counts.items() if cnt >= 2}
+    )
+
+    # Reject bare cross-source column equality (e.g. `o.tenant = c.tenant`)
+    if (
+        isinstance(predicate, exp.EQ)
+        and isinstance(predicate.this, exp.Column)
+        and isinstance(predicate.expression, exp.Column)
+    ):
+        left_keys = {k for k, _ in left_res}
+        right_keys = {k for k, _ in right_res}
+        if (left_amb or right_amb) or (
+            left_keys and right_keys and left_keys != right_keys
+        ):
+            return {}, left_amb | right_amb
+
+    all_candidates = (left_res | right_res) - self_compared
+    # Reject any comparison containing a correlated subquery on EITHER side
+    # (e.g. `o.tenant = (SELECT o.tenant)` or `o.tenant - (SELECT o.tenant) = 0`)
+    if all_candidates and _expr_has_correlated_subquery(predicate, scope, all_candidates):
+        return {}, left_amb | right_amb
+
+    guaranteed: dict[str, set[str]] = {}
+    for key, col_name in all_candidates:
+        if _filter_allowed_key(key, allowed_keys=allowed_keys, excluded_keys=excluded_keys):
+            guaranteed.setdefault(key, set()).add(col_name)
+
+    return guaranteed, left_amb | right_amb
+
+
+def _extract_between_filters(
+    predicate: exp.Between,
+    scope: Scope,
+    *,
+    allowed_keys: set[str] | None,
+    excluded_keys: set[str] | None,
+) -> tuple[dict[str, set[str]], set[str]]:
+    if _contains_nested_predicate(predicate.this):
+        return {}, set()
+    target_res, target_amb = _resolve_columns_in_expr(predicate.this, scope)
+    low_expr = predicate.args.get("low")
+    high_expr = predicate.args.get("high")
+    low_res, low_amb = (
+        _resolve_columns_in_expr(low_expr, scope)
+        if isinstance(low_expr, exp.Expression)
+        else (set(), set())
+    )
+    high_res, high_amb = (
+        _resolve_columns_in_expr(high_expr, scope)
+        if isinstance(high_expr, exp.Expression)
+        else (set(), set())
+    )
+    bound_res = low_res | high_res
+
+    if target_res and (
+        (
+            isinstance(low_expr, exp.Expression)
+            and _expr_has_correlated_subquery(low_expr, scope, target_res)
+        )
+        or (
+            isinstance(high_expr, exp.Expression)
+            and _expr_has_correlated_subquery(high_expr, scope, target_res)
+        )
+    ):
+        return {}, target_amb | low_amb | high_amb
+
+    guaranteed: dict[str, set[str]] = {}
+    for key, col_name in target_res - bound_res:
+        if _filter_allowed_key(key, allowed_keys=allowed_keys, excluded_keys=excluded_keys):
+            guaranteed.setdefault(key, set()).add(col_name)
+
+    return guaranteed, target_amb | low_amb | high_amb
+
+
+def _extract_in_filters(
+    predicate: exp.In,
+    scope: Scope,
+    *,
+    allowed_keys: set[str] | None,
+    excluded_keys: set[str] | None,
+) -> tuple[dict[str, set[str]], set[str]]:
+    if _contains_nested_predicate(predicate.this):
+        return {}, set()
+    target_res, target_amb = _resolve_columns_in_expr(predicate.this, scope)
+    list_exprs = list(predicate.expressions or [])
+    subquery = predicate.args.get("query")
+
+    # Reject `col IN (SELECT ...)` if the subquery is correlated (e.g. `tenant IN (SELECT tenant)`)
+    if subquery is not None and target_res and _subquery_references_outer(
+        subquery, scope, target_res
+    ):
+        return {}, target_amb
+
+    # Reject `col IN (col, 1)` whenever ANY element references `col` itself or a correlated subquery
+    tautological: set[tuple[str, str]] = set()
+    for item in list_exprs:
+        if target_res and _expr_has_correlated_subquery(item, scope, target_res):
+            return {}, target_amb
+        item_res, _ = _resolve_columns_in_expr(item, scope)
+        tautological.update(target_res & item_res)
+
+    guaranteed: dict[str, set[str]] = {}
+    for key, col_name in target_res - tautological:
+        if _filter_allowed_key(key, allowed_keys=allowed_keys, excluded_keys=excluded_keys):
+            guaranteed.setdefault(key, set()).add(col_name)
+
+    return guaranteed, target_amb
+
+
+def _extract_leaf_is_filter(
+    predicate: exp.Is,
+    scope: Scope,
+    *,
+    allowed_keys: set[str] | None,
+    excluded_keys: set[str] | None,
+    subquery_scopes: dict[int, Scope] | None = None,
+) -> tuple[dict[str, set[str]], set[str]]:
+    if _is_true_boolean_literal(predicate.expression) and _contains_nested_predicate(
+        predicate.this
+    ):
+        return _extract_predicate_filters(
+            predicate.this,
+            scope,
+            allowed_keys=allowed_keys,
+            excluded_keys=excluded_keys,
+            subquery_scopes=subquery_scopes,
+        )
+    if _contains_nested_predicate(predicate.this):
+        return {}, set()
+    if not isinstance(predicate.expression, (exp.Null, exp.Boolean)):
+        return {}, set()
+    target_res, target_amb = _resolve_columns_in_expr(predicate.this, scope)
+    guaranteed: dict[str, set[str]] = {}
+    for key, col_name in target_res:
+        if _filter_allowed_key(key, allowed_keys=allowed_keys, excluded_keys=excluded_keys):
+            guaranteed.setdefault(key, set()).add(col_name)
+    return guaranteed, target_amb
+
+
+def _extract_correlated_exists_filters(
+    child_scope: Scope,
+    ancestor_scope: Scope,
+    *,
+    allowed_keys: set[str] | None,
+    excluded_keys: set[str] | None,
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Extract outer-scope columns guaranteed to be constrained by a correlated EXISTS WHERE."""
+    expr = child_scope.expression
+    if not isinstance(expr, exp.Select):
+        return {}, set()
+    # An aggregate or grouping-set query that can emit a grand-total row even when zero
+    # input rows match WHERE (e.g. `SELECT COUNT(*)`, `GROUP BY ()`, `GROUPING SETS (())`,
+    # `ROLLUP`, `CUBE`) never guarantees filtering of the outer query!
+    group = expr.args.get("group")
+    if group is not None and (
+        group.args.get("grouping_sets")
+        or group.args.get("cube")
+        or group.args.get("rollup")
+        or not group.expressions
+        or any(isinstance(g, exp.Tuple) and not g.expressions for g in group.expressions)
+    ):
+        return {}, set()
+    if expr.find(exp.AggFunc) is not None and group is None:
+        return {}, set()
+    where = expr.args.get("where")
+    if where is None:
+        return {}, set()
+
+    def _resolve_ancestor_col_counts(sub_expr: exp.Expression) -> dict[tuple[str, str], int]:
+        counts: dict[tuple[str, str], int] = {}
+        for col in _iter_shallow_columns(sub_expr):
+            col_name = col.name.lower()
+            if not col_name or not _column_qualifier_parts(col):
+                continue
+            child_key, child_amb = _resolve_column_in_scope(col, child_scope)
+            if child_key is not None or child_amb:
+                continue
+            anc_key, anc_amb = _resolve_column_in_scope(col, ancestor_scope)
+            if anc_key is not None and not anc_amb:
+                pair = (anc_key, col_name)
+                counts[pair] = counts.get(pair, 0) + 1
+        return counts
+
+    def _resolve_ancestor_cols(sub_expr: exp.Expression) -> set[tuple[str, str]]:
+        return set(_resolve_ancestor_col_counts(sub_expr))
+
+    def _walk_corr(node: exp.Expression) -> dict[str, set[str]]:
+        node = _unwrap_parens(node)
+        if isinstance(node, exp.And):
+            return _merge_filter_maps(
+                _walk_corr(node.this), _walk_corr(node.expression), intersect=False
+            )
+        if isinstance(node, exp.Or):
+            return _merge_filter_maps(
+                _walk_corr(node.this), _walk_corr(node.expression), intersect=True
+            )
+        if isinstance(node, exp.EQ):
+            if _is_true_boolean_literal(node.expression) and _contains_nested_predicate(node.this):
+                return _walk_corr(node.this)
+            if _is_true_boolean_literal(node.this) and _contains_nested_predicate(node.expression):
+                return _walk_corr(node.expression)
+
+        if isinstance(node, _BINARY_COMPARISON_TYPES):
+            if _contains_nested_predicate(node.this) or _contains_nested_predicate(node.expression):
+                return {}
+            left_counts = _resolve_ancestor_col_counts(node.this)
+            right_counts = _resolve_ancestor_col_counts(node.expression)
+            left_anc = set(left_counts)
+            right_anc = set(right_counts)
+            # Reject self-comparisons & self-cancelling arithmetic on either or both sides
+            self_cmp = (
+                (left_anc & right_anc)
+                | {pair for pair, cnt in left_counts.items() if cnt >= 2}
+                | {pair for pair, cnt in right_counts.items() if cnt >= 2}
+            )
+            candidates = (left_anc | right_anc) - self_cmp
+            # Reject correlated scalar subqueries anywhere in the comparison (either side),
+            # e.g. `o.tenant = (SELECT o.tenant)` or `o.tenant - (SELECT o.tenant) = 0`.
+            if candidates and _expr_has_correlated_subquery(node, ancestor_scope, candidates):
+                return {}
+        elif isinstance(node, exp.Between):
+            if _contains_nested_predicate(node.this):
+                return {}
+            target_anc = _resolve_ancestor_cols(node.this)
+            low_e = node.args.get("low")
+            high_e = node.args.get("high")
+            if target_anc and (
+                (
+                    isinstance(low_e, exp.Expression)
+                    and _expr_has_correlated_subquery(low_e, ancestor_scope, target_anc)
+                )
+                or (
+                    isinstance(high_e, exp.Expression)
+                    and _expr_has_correlated_subquery(high_e, ancestor_scope, target_anc)
+                )
+            ):
+                return {}
+            bound_anc = (
+                (_resolve_ancestor_cols(low_e) if isinstance(low_e, exp.Expression) else set())
+                | (_resolve_ancestor_cols(high_e) if isinstance(high_e, exp.Expression) else set())
+            )
+            candidates = target_anc - bound_anc
+        elif isinstance(node, exp.In):
+            if _contains_nested_predicate(node.this):
+                return {}
+            target_anc = _resolve_ancestor_cols(node.this)
+            if node.args.get("query") is not None and _subquery_references_outer(
+                node.args["query"], ancestor_scope, target_anc
+            ):
+                return {}
+            taut: set[tuple[str, str]] = set()
+            for item in node.expressions or []:
+                if target_anc and _expr_has_correlated_subquery(
+                    item, ancestor_scope, target_anc
+                ):
+                    return {}
+                taut.update(target_anc & _resolve_ancestor_cols(item))
+            candidates = target_anc - taut
+        else:
+            return {}
+
+        result: dict[str, set[str]] = {}
+        for anc_key, col_name in candidates:
+            if _filter_allowed_key(
+                anc_key, allowed_keys=allowed_keys, excluded_keys=excluded_keys
+            ):
+                result.setdefault(anc_key, set()).add(col_name)
+        return result
+
+    return _walk_corr(where.this), set()
 
 
 def _join_target_source_keys(join: exp.Join, scope: Scope) -> set[str]:
@@ -238,31 +825,31 @@ def _collect_scope_filters(
 ) -> tuple[
     dict[int, dict[str, set[str]]],
     dict[int, set[str]],
-    dict[int, list[tuple[Scope, str]]],
+    dict[int, list[tuple[Scope, str, exp.Expression]]],
 ]:
     """Analyze every scope to collect per-source filtered columns and consumer edges.
 
     Returns:
         - ``direct_filters``: ``id(scope) -> {source_key: {col_lower, ...}}``
-        - ``ambiguous_cols``: ``id(scope) -> {col_lower, ...}`` (filtered columns that could
-          not be attributed unambiguously to a single source in that scope)
-        - ``consumers``: ``id(child_scope) -> [(parent_scope, parent_source_key), ...]``
+        - ``ambiguous_cols``: ``id(scope) -> {col_lower, ...}``
+        - ``consumers``: ``id(child_scope) -> [(parent_scope, parent_source_key, consumer_node), ...]``
     """
     direct_filters: dict[int, dict[str, set[str]]] = {}
     ambiguous_cols: dict[int, set[str]] = {}
-    consumers: dict[int, list[tuple[Scope, str]]] = {}
+    consumers: dict[int, list[tuple[Scope, str, exp.Expression]]] = {}
 
     scopes = list(root_scope.traverse())
+    subquery_scopes: dict[int, Scope] = {id(s.expression): s for s in scopes}
+
     for scope in scopes:
         sid = id(scope)
         selected = _safe_selected_sources(scope)
         direct_filters[sid] = {k: set() for k in selected}
         ambiguous_cols[sid] = set()
 
-        # Record consumer edges from this scope to any CTE / derived-table child scope
-        for key, (_node, src) in selected.items():
+        for key, (node, src) in selected.items():
             if isinstance(src, Scope):
-                consumers.setdefault(id(src), []).append((scope, key))
+                consumers.setdefault(id(src), []).append((scope, key, node))
 
     for scope in scopes:
         sid = id(scope)
@@ -273,129 +860,149 @@ def _collect_scope_filters(
         # 1. Scope's own WHERE clause
         where = expr.args.get("where")
         if where is not None:
-            for col in _iter_shallow_columns(where):
-                col_name = col.name.lower()
-                if not col_name:
-                    continue
-                key, is_ambig = _resolve_column_in_scope(col, scope)
-                if key is not None:
-                    if not _is_cross_source_column_eq(col, key, scope):
-                        direct_filters[sid][key].add(col_name)
-                elif is_ambig:
-                    ambiguous_cols[sid].add(col_name)
-                else:
-                    # Correlated column referencing an enclosing scope inside a WHERE subquery
-                    _record_correlated_filter(col, scope, direct_filters)
+            w_filters, w_ambig = _extract_predicate_filters(
+                where.this,
+                scope,
+                subquery_scopes=subquery_scopes,
+            )
+            for key, cols in w_filters.items():
+                direct_filters[sid].setdefault(key, set()).update(cols)
+            ambiguous_cols[sid].update(w_ambig)
 
-        # 2. JOIN ... ON clauses (filtering predicates only, respecting outer-join semantics)
+        # 2. JOIN ... ON clauses (filtering predicates only, respecting outer/anti-join semantics)
         for join in expr.args.get("joins") or []:
             on_clause = join.args.get("on")
             if on_clause is None:
                 continue
             side = (join.side or "").upper()
+            kind = (join.kind or "").upper()
             if side == "FULL":
-                # FULL OUTER JOIN ON does not filter scanned rows from either side
                 continue
             target_keys = _join_target_source_keys(join, scope)
-            for col in _iter_shallow_columns(on_clause):
-                col_name = col.name.lower()
-                if not col_name:
-                    continue
-                key, is_ambig = _resolve_column_in_scope(col, scope)
-                if key is None or is_ambig:
-                    continue
-                if side == "LEFT" and key not in target_keys:
-                    continue
-                if side == "RIGHT" and key in target_keys:
-                    continue
-                if _is_cross_source_column_eq(col, key, scope):
-                    continue
-                direct_filters[sid][key].add(col_name)
+            # In LEFT JOIN and (LEFT) ANTI JOIN, unmatched rows from the left side survive,
+            # so ON predicates restrict only the joined right-hand table (`target_keys`).
+            if side == "LEFT" or (kind == "ANTI" and side != "RIGHT"):
+                allowed = target_keys
+                excluded = None
+            elif side == "RIGHT":
+                allowed = None
+                excluded = target_keys
+            else:
+                allowed = None
+                excluded = None
+            j_filters, _ = _extract_predicate_filters(
+                on_clause,
+                scope,
+                allowed_keys=allowed,
+                excluded_keys=excluded,
+                subquery_scopes=subquery_scopes,
+            )
+            for key, cols in j_filters.items():
+                direct_filters[sid].setdefault(key, set()).update(cols)
 
     return direct_filters, ambiguous_cols, consumers
 
 
-def _record_correlated_filter(
-    col: exp.Column,
-    child_scope: Scope,
-    direct_filters: dict[int, dict[str, set[str]]],
-) -> None:
-    """If ``child_scope`` lives inside an ancestor's WHERE, attribute correlated refs to it."""
-    col_name = col.name.lower()
-    if not col_name:
-        return
-    # Require explicit qualifier on correlated references so unqualified typos don't silence outer rules
-    if not _column_qualifier_parts(col):
-        return
-    ancestor = child_scope.parent
-    cur_expr = child_scope.expression
-    while ancestor is not None:
-        ancestor_where = (
-            ancestor.expression.args.get("where")
-            if isinstance(ancestor.expression, exp.Select)
-            else None
-        )
-        in_ancestor_where = ancestor_where is not None and _is_descendant(
-            cur_expr, ancestor_where
-        )
-        key, is_ambig = _resolve_column_in_scope(col, ancestor)
-        if key is not None and not is_ambig:
-            if in_ancestor_where:
-                direct_filters.setdefault(id(ancestor), {}).setdefault(key, set()).add(
-                    col_name
-                )
-            return
-        cur_expr = ancestor.expression
-        ancestor = ancestor.parent
+def _explicit_alias_columns(node: exp.Expression | None) -> list[str]:
+    """Return explicit column alias list from a CTE/Subquery/Table alias (e.g. `x(id, tenant)`)."""
+    if node is None:
+        return []
+    alias = node.args.get("alias")
+    if isinstance(alias, exp.TableAlias) and alias.columns:
+        return [c.name.lower() for c in alias.columns if getattr(c, "name", "")]
+    return []
 
 
-def _is_descendant(node: exp.Expression, potential_ancestor: exp.Expression) -> bool:
-    cur = node
-    while cur is not None:
-        if cur is potential_ancestor:
-            return True
-        cur = cur.parent
-    return False
+def _star_projected_name(
+    star: exp.Star,
+    col_name_lower: str,
+) -> str | None:
+    """Return the output column name for ``col_name_lower`` through ``exp.Star`` (or None if hidden/replaced)."""
+    except_cols = {
+        c.name.lower()
+        for c in (star.args.get("except_") or [])
+        if getattr(c, "name", "")
+    }
+    if col_name_lower in except_cols:
+        return None
+
+    replace_targets = {
+        a.alias.lower()
+        for a in (star.args.get("replace") or [])
+        if isinstance(a, exp.Alias) and a.alias
+    }
+    if col_name_lower in replace_targets:
+        return None
+
+    rename_from: dict[str, str] = {}
+    rename_targets: set[str] = set()
+    for item in star.args.get("rename") or []:
+        if isinstance(item, exp.Alias) and getattr(item.this, "name", "") and item.alias:
+            src_col = item.this.name.lower()
+            dst_col = item.alias.lower()
+            rename_from[src_col] = dst_col
+            rename_targets.add(dst_col)
+
+    if col_name_lower in rename_from:
+        return rename_from[col_name_lower]
+    # If another column was renamed to `col_name_lower`, avoid misattributing the shadowed name
+    if col_name_lower in rename_targets:
+        return None
+    return col_name_lower
 
 
-def _projected_output_names(
+def _projected_positions_and_names(
     scope: Scope,
     source_key: str,
     col_name_lower: str,
-) -> list[str]:
-    """Return output column names in ``scope`` that pass through ``(source_key, col_name_lower)``.
+) -> tuple[list[int], list[str], bool]:
+    """Analyze how ``(source_key, col_name_lower)`` is projected out of a SELECT scope.
 
-    Returns an empty list if the scope blocks simple predicate pushdown (e.g., LIMIT/OFFSET,
-    window functions) or does not project the column cleanly.
+    Returns ``(exact_ordinals, output_names_without_alias_list, has_star_match)``.
+    - ``exact_ordinals`` contains 0-based projection indices where ``(source_key, col_name_lower)``
+      is explicitly projected with NO preceding ``*`` expression.
+    - ``output_names_without_alias_list`` contains resulting output names (respecting DuckDB
+      ``SELECT * REPLACE / EXCLUDE / RENAME``).
+    - Returns empty results if the scope blocks simple predicate pushdown (e.g. ``LIMIT``,
+      ``OFFSET``, or window functions).
     """
     expr = scope.expression
     if not isinstance(expr, exp.Select):
-        return []
+        return [], [], False
     if expr.args.get("limit") is not None or expr.args.get("offset") is not None:
-        return []
+        return [], [], False
     if expr.find(exp.Window) is not None:
-        return []
+        return [], [], False
 
     selected = _safe_selected_sources(scope)
-    outputs: list[str] = []
-    for projection in expr.expressions:
-        # Plain SELECT * (unambiguous only when scope has a single source)
+    ordinals: list[int] = []
+    names: list[str] = []
+    saw_star = False
+    star_matched = False
+
+    for idx, projection in enumerate(expr.expressions):
         if isinstance(projection, exp.Star):
+            saw_star = True
             if len(selected) == 1:
-                outputs.append(col_name_lower)
+                out_name = _star_projected_name(projection, col_name_lower)
+                if out_name is not None:
+                    names.append(out_name)
+                    star_matched = True
             continue
 
-        # Qualified SELECT alias.*
         if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
+            saw_star = True
             qual_parts = _column_qualifier_parts(projection)
             node, source = selected[source_key]
             if qual_parts and _source_matches_qualifier(
                 source_key, node, source, qual_parts
             ):
-                outputs.append(col_name_lower)
+                out_name = _star_projected_name(projection.this, col_name_lower)
+                if out_name is not None:
+                    names.append(out_name)
+                    star_matched = True
             continue
 
-        # Direct column projection `col` or `col AS alias`
         target_col: exp.Column | None = None
         out_name = ""
         if isinstance(projection, exp.Alias) and isinstance(projection.this, exp.Column):
@@ -411,9 +1018,182 @@ def _projected_output_names(
             continue
         resolved_key, is_ambig = _resolve_column_in_scope(target_col, scope)
         if not is_ambig and resolved_key == source_key:
-            outputs.append(out_name)
+            names.append(out_name)
+            if not saw_star:
+                ordinals.append(idx)
 
-    return outputs
+    return ordinals, names, star_matched
+
+
+def _select_output_names_by_ordinal(select_expr: exp.Select) -> list[str] | None:
+    """Return positional output column names for ``select_expr``, or None if any star is present."""
+    names: list[str] = []
+    for projection in select_expr.expressions:
+        if isinstance(projection, exp.Star) or (
+            isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star)
+        ):
+            return None
+        if isinstance(projection, exp.Alias) and projection.alias:
+            names.append(projection.alias.lower())
+        elif isinstance(projection, exp.Column) and projection.name:
+            names.append(projection.name.lower())
+        else:
+            # Complex expression without alias -> ordinal exists but name is uncertain
+            names.append("")
+    return names
+
+
+def _resolve_projected_names_for_scope(
+    scope: Scope,
+    source_key: str,
+    col_name_lower: str,
+) -> tuple[list[int], list[str]]:
+    """Return ``(exact_ordinals, effective_output_names)`` honoring CTE/derived-table column lists."""
+    ordinals, raw_names, star_matched = _projected_positions_and_names(
+        scope, source_key, col_name_lower
+    )
+    alias_cols = _explicit_alias_columns(scope.expression.parent)
+    if alias_cols:
+        # Explicit column list `WITH x(id, tenant) AS (...)` renames outputs strictly by ordinal.
+        # If `*` was used, column order is unknown -> conservatively disallow pushdown.
+        if star_matched or not ordinals:
+            return [], []
+        select_expr = scope.expression
+        if not isinstance(select_expr, exp.Select) or len(select_expr.expressions) != len(
+            alias_cols
+        ):
+            return [], []
+        mapped_ordinals = [pos for pos in ordinals if pos < len(alias_cols)]
+        mapped_names = [alias_cols[pos] for pos in mapped_ordinals]
+        return mapped_ordinals, mapped_names
+
+    return ordinals, raw_names
+
+
+def _leftmost_select(expr: exp.Expression) -> exp.Select | None:
+    cur = expr
+    while isinstance(cur, exp.SetOperation):
+        cur = cur.this
+    return cur if isinstance(cur, exp.Select) else None
+
+
+def _all_union_branches_same_single_table_star(union_scope: Scope) -> bool:
+    """Return True only when every UNION branch is a plain single-source SELECT * on the same table."""
+    branches = list(union_scope.union_scopes)
+    if not branches:
+        return False
+    canonical_table: str | None = None
+    for branch in branches:
+        expr = branch.expression
+        if not isinstance(expr, exp.Select) or len(expr.expressions) != 1:
+            return False
+        proj = expr.expressions[0]
+        if not isinstance(proj, exp.Star):
+            return False
+        if proj.args.get("except_") or proj.args.get("replace") or proj.args.get("rename"):
+            return False
+        sel = _safe_selected_sources(branch)
+        if len(sel) != 1:
+            return False
+        _node, src = next(iter(sel.values()))
+        if not isinstance(src, exp.Table):
+            return False
+        t_norm = normalize_table_name(format_table_expr(src))
+        if not t_norm:
+            return False
+        if canonical_table is None:
+            canonical_table = t_norm
+        elif canonical_table != t_norm:
+            return False
+    return canonical_table is not None
+
+
+def _setop_alignment_mode(expr: exp.Expression) -> str:
+    """Classify a set-operation chain as ``'by_name'``, ``'positional'``, or ``'mixed'``."""
+    modes: set[bool] = set()
+    stack: list[exp.Expression] = [expr]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, exp.SetOperation):
+            modes.add(bool(cur.args.get("by_name")))
+            if isinstance(cur.this, exp.SetOperation):
+                stack.append(cur.this)
+            if isinstance(cur.expression, exp.SetOperation):
+                stack.append(cur.expression)
+    if modes == {True}:
+        return "by_name"
+    if modes == {False}:
+        return "positional"
+    return "mixed"
+
+
+def _resolve_union_branch_output_names(
+    branch_scope: Scope,
+    union_scope: Scope,
+    source_key: str,
+    col_name_lower: str,
+) -> tuple[list[int], list[str]]:
+    """Map a UNION branch's column projection to the enclosing UNION's output names."""
+    ordinals, raw_names, star_matched = _projected_positions_and_names(
+        branch_scope, source_key, col_name_lower
+    )
+    union_alias_cols = _explicit_alias_columns(union_scope.expression.parent)
+    alignment = _setop_alignment_mode(union_scope.expression)
+
+    # Mixed BY NAME + positional set-operation chains have dialect-specific alignment -> stay safe
+    if alignment == "mixed":
+        return [], []
+
+    # Pure DuckDB `UNION [ALL] BY NAME` aligns columns by output column name rather than ordinal.
+    if alignment == "by_name":
+        if union_alias_cols:
+            # Explicit positional alias list over BY NAME union has uncertain alignment
+            return [], []
+        return [], raw_names
+
+    if star_matched:
+        # In a positional UNION, `SELECT *` is only provably aligned across branches if there is no
+        # explicit positional alias list AND every branch is plain `SELECT *` on the same table.
+        if not union_alias_cols and _all_union_branches_same_single_table_star(union_scope):
+            return [], raw_names
+        return [], []
+
+    if not ordinals:
+        return [], []
+
+    if union_alias_cols:
+        branch_expr = branch_scope.expression
+        if not isinstance(branch_expr, exp.Select) or len(branch_expr.expressions) != len(
+            union_alias_cols
+        ):
+            return [], []
+        mapped_ordinals = [pos for pos in ordinals if pos < len(union_alias_cols)]
+        return mapped_ordinals, [union_alias_cols[pos] for pos in mapped_ordinals]
+
+    left_sel = _leftmost_select(union_scope.expression)
+    if left_sel is None:
+        return [], []
+    left_names = _select_output_names_by_ordinal(left_sel)
+    if left_names is None:
+        return [], []
+
+    mapped_ordinals = [pos for pos in ordinals if pos < len(left_names) and left_names[pos]]
+    mapped_names = [left_names[pos] for pos in mapped_ordinals]
+    return mapped_ordinals, mapped_names
+
+
+def _consumer_output_names(
+    ordinals: list[int],
+    default_names: list[str],
+    consumer_node: exp.Expression,
+) -> list[str]:
+    """Apply any consumer-side column alias list (e.g. `FROM cte AS c(a, b)`)."""
+    consumer_alias_cols = _explicit_alias_columns(consumer_node)
+    if not consumer_alias_cols:
+        return default_names
+    if not ordinals:
+        return []
+    return [consumer_alias_cols[pos] for pos in ordinals if pos < len(consumer_alias_cols)]
 
 
 def _is_filter_satisfied(
@@ -421,7 +1201,7 @@ def _is_filter_satisfied(
     source_key: str,
     col_name_lower: str,
     direct_filters: dict[int, dict[str, set[str]]],
-    consumers: dict[int, list[tuple[Scope, str]]],
+    consumers: dict[int, list[tuple[Scope, str, exp.Expression]]],
     visited: set[tuple[int, str, str]],
 ) -> bool:
     """Return True if ``(source_key, col_name_lower)`` is filtered in ``scope`` or all consumers."""
@@ -433,7 +1213,7 @@ def _is_filter_satisfied(
     if col_name_lower in direct_filters.get(id(scope), {}).get(source_key, set()):
         return True
 
-    # If this scope is a UNION branch inside a CTE / derived table, check the enclosing union scope.
+    # If this scope is a UNION branch inside a CTE / derived table, map by ordinal to the union's outputs.
     if (
         scope.scope_type == ScopeType.UNION
         and scope.parent is not None
@@ -442,7 +1222,9 @@ def _is_filter_satisfied(
         union_consumers = consumers.get(id(scope.parent), [])
         if not union_consumers:
             return False
-        out_names = _projected_output_names(scope, source_key, col_name_lower)
+        ordinals, out_names = _resolve_union_branch_output_names(
+            scope, scope.parent, source_key, col_name_lower
+        )
         if not out_names:
             return False
         return all(
@@ -455,9 +1237,9 @@ def _is_filter_satisfied(
                     consumers,
                     set(visited),
                 )
-                for out_col in out_names
+                for out_col in _consumer_output_names(ordinals, out_names, consumer_node)
             )
-            for consumer_scope, consumer_key in union_consumers
+            for consumer_scope, consumer_key, consumer_node in union_consumers
         )
 
     # If this scope is a CTE or derived table, check whether every consumer filters
@@ -466,7 +1248,9 @@ def _is_filter_satisfied(
         scope_consumers = consumers.get(id(scope), [])
         if not scope_consumers:
             return False
-        out_names = _projected_output_names(scope, source_key, col_name_lower)
+        ordinals, out_names = _resolve_projected_names_for_scope(
+            scope, source_key, col_name_lower
+        )
         if not out_names:
             return False
         return all(
@@ -479,9 +1263,9 @@ def _is_filter_satisfied(
                     consumers,
                     set(visited),
                 )
-                for out_col in out_names
+                for out_col in _consumer_output_names(ordinals, out_names, consumer_node)
             )
-            for consumer_scope, consumer_key in scope_consumers
+            for consumer_scope, consumer_key, consumer_node in scope_consumers
         )
 
     return False

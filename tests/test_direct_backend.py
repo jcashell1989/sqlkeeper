@@ -453,9 +453,16 @@ class TestDirectBackendReadOnlySessions:
             _apply_sqlite_readonly(bad_conn)
 
     def test_duckdb_dsn_defaults_file_backed_to_readonly_and_memory_to_writable(self):
-        from sqlkeeper.backends.direct import _parse_duckdb_dsn
+        from sqlkeeper.backends.direct import (
+            _is_in_memory_sqlite_dsn,
+            _parse_duckdb_dsn,
+        )
 
         assert _parse_duckdb_dsn("duckdb:///warehouse.duckdb") == ("warehouse.duckdb", True)
+        assert _parse_duckdb_dsn("duckdb:///warehouse.duckdb?read_only=on") == (
+            "warehouse.duckdb",
+            True,
+        )
         assert _parse_duckdb_dsn("duckdb:///warehouse.duckdb?read_only=false") == (
             "warehouse.duckdb",
             False,
@@ -465,6 +472,69 @@ class TestDirectBackendReadOnlySessions:
             False,
         )
         assert _parse_duckdb_dsn("duckdb:///:memory:") == (":memory:", False)
+        for bad_ro in ("invalid", "%20", ""):
+            with pytest.raises(BackendError, match="Invalid DuckDB read_only"):
+                _parse_duckdb_dsn(f"duckdb:///warehouse.duckdb?read_only={bad_ro}")
+
+        # SQLite URI & memory detection: require `uri=true` + `file:` scheme (and exact `:memory:`)
+        assert _is_in_memory_sqlite_dsn("sqlite:///orders.db?mode=memory") is False
+        assert _is_in_memory_sqlite_dsn("sqlite:///orders.db?uri=true&mode=memory") is False
+        assert _is_in_memory_sqlite_dsn("sqlite:///file::memory:backup?uri=true") is False
+        assert _is_in_memory_sqlite_dsn("sqlite:///file:memdb?mode=memory&uri=true") is True
+        assert _is_in_memory_sqlite_dsn("sqlite:///file::memory:?cache=shared&uri=true") is True
+        assert _is_in_memory_sqlite_dsn("sqlite:///:memory:") is True
+        assert _is_in_memory_sqlite_dsn("sqlite://") is True
+
+    @pytest.mark.asyncio
+    async def test_sqlite_file_with_mode_memory_without_uri_and_injected_engine_are_readonly(
+        self, tmp_path
+    ):
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.exc import OperationalError
+
+        db_path = tmp_path / "orders.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE orders (id INTEGER)")
+        conn.commit()
+        conn.close()
+
+        # 1. File DSN with `?mode=memory` without uri=true must still enforce read-only
+        async with DirectBackend(f"sqlite:///{db_path}?mode=memory") as backend:
+            engine = backend._get_engine()
+            with pytest.raises((OperationalError, BackendError)), engine.begin() as c:
+                c.execute(text("INSERT INTO orders VALUES (1)"))
+
+        # 2. Injected real SQLAlchemy file Engine gets read-only protection even if caller
+        #    passes a conflicting in-memory DSN (`sqlite://`)
+        injected = create_engine(f"sqlite:///{db_path}")
+        try:
+            backend_inj = DirectBackend("sqlite://", engine=injected, read_only=True)
+            assert backend_inj._get_engine() is injected
+            with pytest.raises((OperationalError, BackendError)), injected.begin() as c:
+                c.execute(text("INSERT INTO orders VALUES (2)"))
+        finally:
+            injected.dispose()
+
+        # 3. Injected engine created without `uri=true` in its own URL must NOT be misclassified
+        #    as in-memory just because DirectBackend received `connect_args={"uri": True}`.
+        file_like_engine = create_engine("sqlite:///file:memdb?mode=memory")
+        try:
+            DirectBackend(
+                engine=file_like_engine,
+                connect_args={"uri": True},
+                read_only=True,
+            )
+            assert len(list(file_like_engine.pool.dispatch.checkout.listeners)) >= 1
+        finally:
+            file_like_engine.dispose()
+
+        # 4. Conflicting backend scheme between DSN and injected engine is rejected
+        sqlite_mem = create_engine("sqlite:///:memory:")
+        try:
+            with pytest.raises(ValueError, match="Conflicting DSN scheme"):
+                DirectBackend("postgresql://u:p@localhost/db", engine=sqlite_mem)
+        finally:
+            sqlite_mem.dispose()
 
     @pytest.mark.asyncio
     async def test_file_backed_duckdb_real_readonly_protection(self, tmp_path):
@@ -487,7 +557,10 @@ class TestDirectBackendReadOnlySessions:
                 await backend.execute("INSERT INTO items VALUES (3, 'gamma')", max_rows=10)
 
     def test_postgres_readonly_listeners_apply_on_connect_and_checkout_and_fail_closed(self):
-        from sqlalchemy import create_engine
+        from sqlalchemy.dialects.postgresql.base import PGDialect
+        from sqlalchemy.engine import Engine
+        from sqlalchemy.engine.url import make_url
+        from sqlalchemy.pool import QueuePool
 
         from sqlkeeper.backends.direct import _apply_postgres_readonly
 
@@ -521,12 +594,19 @@ class TestDirectBackendReadOnlySessions:
         assert executed == ["SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"]
         assert pg_conn.commits == 1
 
-        # Verify listeners attach for both connect and checkout on a postgres engine pool
-        dummy_engine = create_engine("sqlite:///:memory:")
-        backend = DirectBackend(dsn="postgresql+psycopg://u:p@localhost/db", engine=dummy_engine)
-        backend._attach_readonly_listeners(dummy_engine, "postgresql", is_memory_sqlite=False)
-        connect_listeners = list(dummy_engine.pool.dispatch.connect.listeners)
-        checkout_listeners = list(dummy_engine.pool.dispatch.checkout.listeners)
+        # Verify public constructor attaches connect and checkout listeners on a real PG Engine
+        pg_engine = Engine(
+            QueuePool(lambda: pg_conn),
+            PGDialect(),
+            make_url("postgresql+psycopg://u:p@localhost/db"),
+        )
+        DirectBackend(
+            dsn="postgresql+psycopg://u:p@localhost/db",
+            engine=pg_engine,
+            read_only=True,
+        )
+        connect_listeners = list(pg_engine.pool.dispatch.connect.listeners)
+        checkout_listeners = list(pg_engine.pool.dispatch.checkout.listeners)
         assert len(connect_listeners) >= 1
         assert len(checkout_listeners) >= 1
         # Invoke both listeners to confirm fresh & reused connections apply read-only mode
@@ -538,7 +618,7 @@ class TestDirectBackendReadOnlySessions:
             "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
         ]
         assert pg_conn.commits == 3
-        dummy_engine.dispose()
+        pg_engine.dispose()
 
         # Verify fail-closed behavior when server/driver rejects SET SESSION CHARACTERISTICS
         failing_cursor = MagicMock()
@@ -707,3 +787,43 @@ class TestDirectBackendQueryTimeouts:
         assert cols == ["val"]
         assert rows == [[7]]
         assert trunc is False
+
+    @pytest.mark.asyncio
+    async def test_shared_in_memory_sqlite_concurrent_timeouts_do_not_clobber_handlers(self):
+        import asyncio
+
+        from sqlalchemy import create_engine
+        from sqlalchemy.pool import StaticPool
+
+        from sqlkeeper.backends import BackendTimeoutError
+
+        slow_sql = (
+            "WITH RECURSIVE cnt(x) AS ("
+            "SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000"
+            ") SELECT count(*) FROM cnt"
+        )
+        # Verify serialization across TWO separate DirectBackend instances sharing one StaticPool
+        shared_engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        try:
+            b1 = DirectBackend(engine=shared_engine, query_timeout_seconds=0.12)
+            b2 = DirectBackend(engine=shared_engine, query_timeout_seconds=5.0)
+
+            slow_task = asyncio.create_task(b1.execute(slow_sql, max_rows=5))
+            fast_task = asyncio.create_task(b2.execute("SELECT 42 AS ok", max_rows=5))
+
+            with pytest.raises(BackendTimeoutError, match="SQLite"):
+                await slow_task
+
+            fast_res = await fast_task
+            assert fast_res.rows == [[42]]
+        finally:
+            shared_engine.dispose()
+
+    def test_rejects_non_finite_timeout_values(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="finite"):
+                DirectBackend("sqlite:///:memory:", query_timeout_seconds=bad)

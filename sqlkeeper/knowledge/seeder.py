@@ -179,11 +179,14 @@ async def seed_from_backend(
         existed = filepath.exists()
 
         if not dry_run:
+            existing_subsections = _read_existing_database_subsections(filepath)
             _upsert_domain_catalog(
                 knowledge_path,
                 domain,
                 section_name="database",
-                section_markdown=_render_database_section(deduped),
+                section_markdown=_render_database_section(
+                    deduped, existing_subsections=existing_subsections
+                ),
                 tables=table_names,
                 columns_by_table={
                     t["table"]: [c["name"] for c in t.get("columns", [])]
@@ -986,30 +989,89 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     return {}, text
 
 
-def _render_database_section(tables: list[dict[str, Any]]) -> str:
+_DB_SUBSECTION_HEADING_RE = re.compile(r"^###\s+`([^`]+)`\s*$")
+
+
+def _read_existing_database_subsections(filepath: Path) -> dict[str, str]:
+    """Extract existing ``### `<table>` `` blocks inside the managed database section."""
+    if not filepath.exists():
+        return {}
+    text = filepath.read_text()
+    start_marker = _SECTION_START_TMPL.format(name="database")
+    end_marker = _SECTION_END_TMPL.format(name="database")
+    pattern = re.compile(
+        rf"{re.escape(start_marker)}\n?(.*?){re.escape(end_marker)}",
+        re.DOTALL,
+    )
+    match = pattern.search(text)
+    if not match:
+        return {}
+
+    section = match.group(1)
+    blocks: dict[str, str] = {}
+    current_table: str | None = None
+    current_lines: list[str] = []
+
+    for line in section.splitlines():
+        heading = _DB_SUBSECTION_HEADING_RE.match(line.strip())
+        if heading:
+            if current_table is not None:
+                blocks[current_table] = "\n".join(current_lines).rstrip()
+            current_table = heading.group(1).strip()
+            current_lines = [line]
+        elif current_table is not None:
+            current_lines.append(line)
+
+    if current_table is not None:
+        blocks[current_table] = "\n".join(current_lines).rstrip()
+
+    return blocks
+
+
+def _render_database_table_block(table: dict[str, Any]) -> str:
+    lines = [f"### `{table['table']}`"]
+    if table.get("comment"):
+        lines.append(table["comment"])
+    parts = table.get("partition_by") or []
+    if parts:
+        lines.append(
+            "\n**Partition columns:** " + ", ".join(f"`{p}`" for p in parts)
+        )
+    if table.get("columns"):
+        lines.append("\n| Column | Type | Description |")
+        lines.append("|--------|------|-------------|")
+        for col in table["columns"]:
+            col_desc = str(col.get("comment") or "").replace("|", "\\|")
+            col_type = str(col.get("type") or "unknown").replace("|", "\\|")
+            lines.append(f"| `{col['name']}` | `{col_type}` | {col_desc} |")
+    else:
+        lines.append("\n*No column metadata returned by backend.*")
+    return "\n".join(lines).rstrip()
+
+
+def _render_database_section(
+    tables: list[dict[str, Any]],
+    *,
+    existing_subsections: dict[str, str] | None = None,
+) -> str:
+    merged_blocks: dict[str, str] = dict(existing_subsections or {})
+    lower_to_key: dict[str, str] = {k.lower(): k for k in merged_blocks}
+
+    for table in tables:
+        tbl_name = table["table"]
+        prev_key = lower_to_key.get(tbl_name.lower())
+        if prev_key is not None and prev_key != tbl_name:
+            del merged_blocks[prev_key]
+        merged_blocks[tbl_name] = _render_database_table_block(table)
+        lower_to_key[tbl_name.lower()] = tbl_name
+
     lines = [
-        f"## Database Tables ({len(tables)})",
+        f"## Database Tables ({len(merged_blocks)})",
         "\n*Seeded from live database backend.*",
         "",
     ]
-    for table in tables:
-        lines.append(f"### `{table['table']}`")
-        if table.get("comment"):
-            lines.append(table["comment"])
-        parts = table.get("partition_by") or []
-        if parts:
-            lines.append(
-                "\n**Partition columns:** " + ", ".join(f"`{p}`" for p in parts)
-            )
-        if table.get("columns"):
-            lines.append("\n| Column | Type | Description |")
-            lines.append("|--------|------|-------------|")
-            for col in table["columns"]:
-                col_desc = str(col.get("comment") or "").replace("|", "\\|")
-                col_type = str(col.get("type") or "unknown").replace("|", "\\|")
-                lines.append(f"| `{col['name']}` | `{col_type}` | {col_desc} |")
-        else:
-            lines.append("\n*No column metadata returned by backend.*")
+    for block in merged_blocks.values():
+        lines.append(block)
         lines.append("")
     return "\n".join(lines).rstrip()
 

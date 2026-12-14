@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 
 import pytest
 from sqlalchemy import text
@@ -213,31 +214,11 @@ class TestTrinoIntegration:
     async def test_trino_discovery_three_part_catalogs_outer_limit_and_bounded_results(self):
         pytest.importorskip("trino")
 
-        # Seed reproducible tables across two Trino memory catalogs (warehouse + staging)
-        async with DirectBackend(dsn=TRINO_DSN, query_timeout_seconds=30.0) as setup_backend:
-            for ddl in (
-                "CREATE SCHEMA IF NOT EXISTS warehouse.sales",
-                "CREATE SCHEMA IF NOT EXISTS staging.analytics",
-                "DROP TABLE IF EXISTS warehouse.sales.orders",
-                "DROP TABLE IF EXISTS staging.analytics.events",
-                (
-                    "CREATE TABLE warehouse.sales.orders "
-                    "(order_id BIGINT, customer_id BIGINT, amount DOUBLE)"
-                ),
-                (
-                    "INSERT INTO warehouse.sales.orders VALUES "
-                    "(1, 10, 50.0), (2, 10, 75.5), (3, 11, 120.0), (4, 12, 30.0), (5, 12, 99.0)"
-                ),
-                (
-                    "CREATE TABLE staging.analytics.events "
-                    "(event_id BIGINT, order_id BIGINT, event_type VARCHAR)"
-                ),
-                (
-                    "INSERT INTO staging.analytics.events VALUES "
-                    "(100, 1, 'placed'), (101, 2, 'paid'), (102, 3, 'shipped')"
-                ),
-            ):
-                await setup_backend.execute(ddl, max_rows=10)
+        run_id = uuid.uuid4().hex[:8]
+        sales_schema = f"sqlkeeper_it_sales_{run_id}"
+        analytics_schema = f"sqlkeeper_it_analytics_{run_id}"
+        orders_fqn = f"warehouse.{sales_schema}.orders"
+        events_fqn = f"staging.{analytics_schema}.events"
 
         cfg = Config(
             dsn=TRINO_DSN,
@@ -247,65 +228,126 @@ class TestTrinoIntegration:
             max_limit=3,
             query_timeout_seconds=30.0,
         )
-        async with DirectBackend(
-            dsn=TRINO_DSN,
-            catalog="warehouse",
-            query_timeout_seconds=30.0,
-        ) as backend:
-            # 1. Table discovery in default catalog (`warehouse`)
-            tables = await backend.list_tables()
-            assert any(t.schema == "sales" and t.name == "orders" for t in tables)
+        created_schemas: list[str] = []
+        created_tables: list[str] = []
+        primary_exc: BaseException | None = None
+        try:
+            # Seed isolated per-run schemas/tables, tracking only objects we actually created
+            async with DirectBackend(dsn=TRINO_DSN, query_timeout_seconds=30.0) as setup_backend:
+                await setup_backend.execute(f"CREATE SCHEMA warehouse.{sales_schema}", max_rows=10)
+                created_schemas.append(f"warehouse.{sales_schema}")
+                await setup_backend.execute(
+                    f"CREATE SCHEMA staging.{analytics_schema}", max_rows=10
+                )
+                created_schemas.append(f"staging.{analytics_schema}")
 
-            found = await backend.discover_tables(["orders"])
-            assert any(t.qualified_name == "warehouse.sales.orders" for t in found)
+                await setup_backend.execute(
+                    f"CREATE TABLE {orders_fqn} (order_id BIGINT, customer_id BIGINT, amount DOUBLE)",
+                    max_rows=10,
+                )
+                created_tables.append(orders_fqn)
+                await setup_backend.execute(
+                    f"INSERT INTO {orders_fqn} VALUES "
+                    "(1, 10, 50.0), (2, 10, 75.5), (3, 11, 120.0), (4, 12, 30.0), (5, 12, 99.0)",
+                    max_rows=10,
+                )
 
-            # 2. 2-part and 3-part schema lookups across multiple Trino catalogs
-            orders_schema = await backend.get_table_schema("warehouse.sales.orders")
-            assert orders_schema is not None
-            assert orders_schema.qualified_name == "warehouse.sales.orders"
-            assert [c.name for c in orders_schema.columns] == [
-                "order_id",
-                "customer_id",
-                "amount",
-            ]
+                await setup_backend.execute(
+                    f"CREATE TABLE {events_fqn} (event_id BIGINT, order_id BIGINT, event_type VARCHAR)",
+                    max_rows=10,
+                )
+                created_tables.append(events_fqn)
+                await setup_backend.execute(
+                    f"INSERT INTO {events_fqn} VALUES "
+                    "(100, 1, 'placed'), (101, 2, 'paid'), (102, 3, 'shipped')",
+                    max_rows=10,
+                )
 
-            staging_schema = await backend.get_table_schema("staging.analytics.events")
-            assert staging_schema is not None
-            assert staging_schema.qualified_name == "staging.analytics.events"
-            assert [c.name for c in staging_schema.columns] == [
-                "event_id",
-                "order_id",
-                "event_type",
-            ]
+            async with DirectBackend(
+                dsn=TRINO_DSN,
+                catalog="warehouse",
+                query_timeout_seconds=30.0,
+            ) as backend:
+                # 1. Table discovery in default catalog (`warehouse`)
+                tables = await backend.list_tables()
+                assert any(t.schema == sales_schema and t.name == "orders" for t in tables)
 
-            tpch_schema = await backend.get_table_schema("tpch.tiny.nation")
-            assert tpch_schema is not None
-            assert tpch_schema.qualified_name == "tpch.tiny.nation"
-            assert "nationkey" in [c.name for c in tpch_schema.columns]
+                found = await backend.discover_tables([sales_schema])
+                assert any(t.qualified_name == orders_fqn for t in found)
 
-            # 3. Cross-catalog 3-part SQL query + default LIMIT injection & bounded results
-            res_join = await execute_query(
-                backend,
-                (
-                    "SELECT o.order_id, e.event_type "
-                    "FROM warehouse.sales.orders o "
-                    "JOIN staging.analytics.events e ON o.order_id = e.order_id "
-                    "ORDER BY o.order_id"
-                ),
-                cfg,
-            )
-            assert res_join.error is None
-            assert res_join.row_count == 2
-            assert res_join.truncated is True
-            assert res_join.rows == [[1, "placed"], [2, "paid"]]
+                # 2. 3-part schema lookups across multiple Trino catalogs
+                orders_schema = await backend.get_table_schema(orders_fqn)
+                assert orders_schema is not None
+                assert orders_schema.qualified_name == orders_fqn
+                assert [c.name for c in orders_schema.columns] == [
+                    "order_id",
+                    "customer_id",
+                    "amount",
+                ]
 
-            # 4. Excessive outer LIMIT clamped to max_limit=3
-            res_clamped = await execute_query(
-                backend,
-                "SELECT order_id, amount FROM warehouse.sales.orders ORDER BY order_id LIMIT 99999",
-                cfg,
-            )
-            assert res_clamped.error is None
-            assert "LIMIT 3" in res_clamped.sql_executed.upper()
-            assert res_clamped.row_count == 3
-            assert res_clamped.rows == [[1, 50.0], [2, 75.5], [3, 120.0]]
+                staging_schema = await backend.get_table_schema(events_fqn)
+                assert staging_schema is not None
+                assert staging_schema.qualified_name == events_fqn
+                assert [c.name for c in staging_schema.columns] == [
+                    "event_id",
+                    "order_id",
+                    "event_type",
+                ]
+
+                tpch_schema = await backend.get_table_schema("tpch.tiny.nation")
+                assert tpch_schema is not None
+                assert tpch_schema.qualified_name == "tpch.tiny.nation"
+                assert "nationkey" in [c.name for c in tpch_schema.columns]
+
+                # 3. Cross-catalog 3-part SQL query + default LIMIT injection & bounded results
+                res_join = await execute_query(
+                    backend,
+                    (
+                        "SELECT o.order_id, e.event_type "
+                        f"FROM {orders_fqn} o "
+                        f"JOIN {events_fqn} e ON o.order_id = e.order_id "
+                        "ORDER BY o.order_id"
+                    ),
+                    cfg,
+                )
+                assert res_join.error is None
+                assert res_join.row_count == 2
+                assert res_join.truncated is True
+                assert res_join.rows == [[1, "placed"], [2, "paid"]]
+
+                # 4. Excessive outer LIMIT clamped to max_limit=3
+                res_clamped = await execute_query(
+                    backend,
+                    f"SELECT order_id, amount FROM {orders_fqn} ORDER BY order_id LIMIT 99999",
+                    cfg,
+                )
+                assert res_clamped.error is None
+                assert "LIMIT 3" in res_clamped.sql_executed.upper()
+                assert res_clamped.row_count == 3
+                assert res_clamped.rows == [[1, 50.0], [2, 75.5], [3, 120.0]]
+        except BaseException as exc:
+            primary_exc = exc
+            raise
+        finally:
+            cleanup_errors: list[str] = []
+            if created_tables or created_schemas:
+                async with DirectBackend(dsn=TRINO_DSN, query_timeout_seconds=30.0) as cleanup:
+                    for tbl in reversed(created_tables):
+                        try:
+                            await cleanup.execute(f"DROP TABLE IF EXISTS {tbl}", max_rows=10)
+                        except Exception as exc:
+                            cleanup_errors.append(f"DROP TABLE {tbl}: {exc}")
+                    for sch in reversed(created_schemas):
+                        try:
+                            await cleanup.execute(f"DROP SCHEMA IF EXISTS {sch}", max_rows=10)
+                        except Exception as exc:
+                            cleanup_errors.append(f"DROP SCHEMA {sch}: {exc}")
+            if cleanup_errors:
+                cleanup_msg = "Trino integration test cleanup failed: " + "; ".join(
+                    cleanup_errors
+                )
+                if primary_exc is not None:
+                    if hasattr(primary_exc, "add_note"):
+                        primary_exc.add_note(cleanup_msg)
+                else:
+                    raise AssertionError(cleanup_msg)

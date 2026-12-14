@@ -144,6 +144,32 @@ def validate_passthrough_conflict(
             )
 
 
+def validate_metadata_tool_conflicts(
+    query_tool: str,
+    *,
+    schema_tool: str = "",
+    list_tables_tool: str = "",
+    resolution_source: str,
+) -> None:
+    """Reject schema_tool / list_tables_tool mappings that point at the upstream SQL tool."""
+    if not query_tool:
+        return
+    q_norm = query_tool.strip()
+    q_low = q_norm.lower()
+    for field_name, mapped_tool in (
+        ("backend.schema_tool", schema_tool),
+        ("backend.list_tables_tool", list_tables_tool),
+    ):
+        if mapped_tool and mapped_tool.strip().lower() == q_low:
+            raise PassthroughConflictError(
+                f"Metadata tool configuration conflict: {field_name} ('{mapped_tool}') "
+                f"points to the upstream SQL tool '{q_norm}' ({resolution_source}). "
+                f"Routing metadata calls to the SQL execution tool would forward unvalidated "
+                f"input to '{q_norm}'. Configure a dedicated read-only metadata tool or leave "
+                f"{field_name} unset to use validated INFORMATION_SCHEMA fallback."
+            )
+
+
 def _is_auth_text(message: str) -> bool:
     low = message.lower()
     return (
@@ -201,6 +227,12 @@ class McpProxyBackend(ExecutionBackend):
             validate_passthrough_conflict(
                 backend_config.query_tool,
                 backend_config.passthrough_tools,
+                resolution_source="configured via backend.query_tool",
+            )
+            validate_metadata_tool_conflicts(
+                backend_config.query_tool,
+                schema_tool=backend_config.schema_tool,
+                list_tables_tool=backend_config.list_tables_tool,
                 resolution_source="configured via backend.query_tool",
             )
         self.config = backend_config
@@ -343,31 +375,42 @@ class McpProxyBackend(ExecutionBackend):
                 )
             self._sql_arg = arg
 
-        # 3. Resolve optional list_tables_tool
+        # 3. Resolve optional list_tables_tool (must never alias self._query_tool)
+        q_low = self._query_tool.lower()
         if self.config.list_tables_tool:
             if self.config.list_tables_tool not in available:
                 raise BackendError(
                     f"Configured list_tables_tool '{self.config.list_tables_tool}' not found on upstream MCP."
                 )
+            validate_metadata_tool_conflicts(
+                self._query_tool,
+                list_tables_tool=self.config.list_tables_tool,
+                resolution_source=resolution_source,
+            )
             self._list_tables_tool = self.config.list_tables_tool
         else:
             cands = (preset.list_tables_tools if preset else ()) + _AUTO_LIST_TABLES_NAMES
             for cand in cands:
-                if cand in available:
+                if cand in available and cand.lower() != q_low:
                     self._list_tables_tool = cand
                     break
 
-        # 4. Resolve optional schema_tool and its table argument
+        # 4. Resolve optional schema_tool and its table argument (must never alias self._query_tool)
         if self.config.schema_tool:
             if self.config.schema_tool not in available:
                 raise BackendError(
                     f"Configured schema_tool '{self.config.schema_tool}' not found on upstream MCP."
                 )
+            validate_metadata_tool_conflicts(
+                self._query_tool,
+                schema_tool=self.config.schema_tool,
+                resolution_source=resolution_source,
+            )
             self._schema_tool = self.config.schema_tool
         else:
             cands = (preset.schema_tools if preset else ()) + _AUTO_SCHEMA_TOOL_NAMES
             for cand in cands:
-                if cand in available:
+                if cand in available and cand.lower() != q_low:
                     self._schema_tool = cand
                     break
 
@@ -667,16 +710,16 @@ def _extract_tool_text(call_result: Any) -> str:
 def _try_parse_json(text: str, call_result: Any) -> Any:
     structured = getattr(call_result, "structured_content", None)
     if structured is not None:
-        # MCPServer wraps plain string return values as {"result": "<str>"}.
-        if (
-            isinstance(structured, dict)
-            and set(structured.keys()) == {"result"}
-            and isinstance(structured["result"], str)
-        ):
-            try:
-                return json.loads(structured["result"])
-            except (json.JSONDecodeError, TypeError):
-                return None
+        # MCPServer wraps non-object / primitive / list return values as {"result": <value>}.
+        if isinstance(structured, dict) and set(structured.keys()) == {"result"}:
+            inner = structured["result"]
+            if isinstance(inner, str):
+                try:
+                    return json.loads(inner)
+                except (json.JSONDecodeError, TypeError):
+                    return None
+            if isinstance(inner, (list, dict)):
+                return inner
         return structured
     if not text:
         return None

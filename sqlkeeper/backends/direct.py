@@ -6,6 +6,8 @@ import math
 import re
 import threading
 import time
+import weakref
+from contextlib import nullcontext
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -13,6 +15,7 @@ import anyio
 from loguru import logger
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.pool import StaticPool
 
 from sqlkeeper.backends.base import (
@@ -24,6 +27,7 @@ from sqlkeeper.backends.base import (
     ExecutionBackend,
     TableInfo,
 )
+from sqlkeeper.config import _parse_bool
 from sqlkeeper.validator import normalize_table_name
 
 _SYSTEM_SCHEMAS: frozenset[str] = frozenset(
@@ -54,6 +58,23 @@ def _is_system_schema(schema: str) -> bool:
     return lowered in _SYSTEM_SCHEMAS or lowered.startswith(_SYSTEM_SCHEMA_PREFIXES)
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_READONLY_ENGINES_LOCK = threading.Lock()
+_READONLY_PROTECTED_ENGINES: weakref.WeakSet[Engine] = weakref.WeakSet()
+_SQLITE_POOL_LOCKS_GUARD = threading.Lock()
+_SQLITE_POOL_LOCKS: weakref.WeakKeyDictionary[Any, threading.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_sqlite_shared_lock(engine: Engine) -> threading.Lock:
+    """Return a shared lock keyed by the engine's pool so all backends sharing a StaticPool serialize."""
+    key = getattr(engine, "pool", None) or engine
+    with _SQLITE_POOL_LOCKS_GUARD:
+        lock = _SQLITE_POOL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SQLITE_POOL_LOCKS[key] = lock
+        return lock
 
 
 def _parse_table_parts(table_name: str) -> tuple[str, str, str]:
@@ -68,28 +89,86 @@ def _parse_table_parts(table_name: str) -> tuple[str, str, str]:
     return "", "", ""
 
 
-def _is_in_memory_sqlite_dsn(dsn: str) -> bool:
-    """Return True if a SQLite DSN targets an in-memory database."""
+def _is_in_memory_sqlite_dsn(
+    dsn: str, connect_args: dict[str, Any] | None = None
+) -> bool:
+    """Return True only if SQLAlchemy/SQLite will actually open an in-memory database.
+
+    Matches ``sqlite://``, ``sqlite:///``, ``sqlite:///:memory:``, and true SQLite URI
+    in-memory targets where ``uri=true`` is enabled AND the filename uses the ``file:``
+    URI prefix with either exact path ``:memory:`` (e.g. ``file::memory:`` /
+    ``file::memory:?cache=shared``) or ``mode=memory`` (e.g. ``file:memdb?mode=memory``).
+
+    Disk targets like ``sqlite:///orders.db?mode=memory``,
+    ``sqlite:///orders.db?uri=true&mode=memory`` (missing ``file:`` prefix), and
+    ``sqlite:///file::memory:backup?uri=true`` return ``False``.
+    """
     if not dsn:
         return False
-    lower = dsn.lower()
-    if ":memory:" in lower or "mode=memory" in lower:
+    try:
+        url = make_url(dsn)
+    except Exception:
+        return False
+    if url.get_backend_name().lower() != "sqlite":
+        return False
+
+    db = url.database
+    if db is None or db == "" or db == ":memory:":
         return True
-    stripped = lower.split("?", 1)[0].rstrip("/")
-    return stripped in ("sqlite:", "sqlite://")
+
+    raw_uri_q = url.query.get("uri")
+    uri_q = raw_uri_q[0] if isinstance(raw_uri_q, (list, tuple)) else raw_uri_q
+    uri_enabled = bool((connect_args or {}).get("uri"))
+    if uri_q is not None and str(uri_q).strip():
+        try:
+            uri_enabled = uri_enabled or _parse_bool(uri_q)
+        except ValueError:
+            pass
+
+    # SQLite only interprets URI syntax (including mode=memory / :memory:) when BOTH
+    # uri=True is enabled AND the database target begins with the `file:` URI scheme.
+    if uri_enabled and db.lower().startswith("file:"):
+        after_file = db[5:]
+        uri_path, _, embedded_query = after_file.partition("?")
+        if uri_path == ":memory:":
+            return True
+
+        raw_mode = url.query.get("mode")
+        mode_val = raw_mode[0] if isinstance(raw_mode, (list, tuple)) else raw_mode
+        if mode_val is not None and str(mode_val).strip().lower() == "memory":
+            return True
+        if embedded_query:
+            embedded_qs = parse_qs(embedded_query, keep_blank_values=True)
+            if any(v.strip().lower() == "memory" for v in embedded_qs.get("mode", [])):
+                return True
+
+    return False
 
 
 def _parse_duckdb_dsn(dsn: str, *, default_read_only: bool = True) -> tuple[str, bool]:
     """Parse duckdb:// DSN into (database_path, read_only).
 
     File-backed DuckDB databases default to ``default_read_only`` (``True``) unless
-    explicitly overridden via ``?read_only=false``. In-memory DuckDB databases
-    cannot be opened read-only and always return ``read_only=False``.
+    explicitly overridden via ``?read_only=false``. Blank, whitespace-only, or
+    unrecognized Boolean values for ``read_only`` raise ``BackendError`` rather than
+    silently disabling protection. In-memory DuckDB databases always return ``False``.
     """
     parsed = urlparse(dsn)
-    qs = parse_qs(parsed.query)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
     if "read_only" in qs:
-        read_only = str(qs["read_only"][0]).lower() in ("1", "true", "yes")
+        raw_ro = qs["read_only"][0]
+        if not str(raw_ro).strip():
+            raise BackendError(
+                f"Invalid DuckDB read_only query parameter: {raw_ro!r}. "
+                "Use true/false, 1/0, yes/no, or on/off."
+            )
+        try:
+            read_only = _parse_bool(raw_ro)
+        except ValueError as exc:
+            raise BackendError(
+                f"Invalid DuckDB read_only query parameter: {raw_ro!r}. "
+                "Use true/false, 1/0, yes/no, or on/off."
+            ) from exc
     else:
         read_only = default_read_only
 
@@ -221,9 +300,9 @@ class DirectBackend(ExecutionBackend):
             )
         if query_timeout_seconds is not None:
             query_timeout_seconds = float(query_timeout_seconds)
-            if query_timeout_seconds < 0:
+            if not math.isfinite(query_timeout_seconds) or query_timeout_seconds < 0:
                 raise ValueError(
-                    f"query_timeout_seconds must be non-negative, got {query_timeout_seconds}"
+                    f"query_timeout_seconds must be a finite non-negative number, got {query_timeout_seconds}"
                 )
             if query_timeout_seconds == 0:
                 query_timeout_seconds = None
@@ -235,6 +314,7 @@ class DirectBackend(ExecutionBackend):
         self.query_timeout_seconds = query_timeout_seconds
 
         self._lock = threading.Lock()
+        self._sqlite_shared_lock = threading.Lock()
         self._engine: Engine | None = engine
         self._owns_engine: bool = engine is None
         self._duckdb_conn: Any = None
@@ -247,6 +327,31 @@ class DirectBackend(ExecutionBackend):
         # In-memory TTL metadata caches
         self._tables_cache: tuple[float, list[TableInfo]] | None = None
         self._schema_cache: dict[str, tuple[float, TableInfo | None]] = {}
+
+        # Enforce read-only protection on injected real SQLAlchemy Engine instances too.
+        # Always trust the injected engine's actual dialect & URL rather than a potentially
+        # conflicting `dsn` argument (and reject explicit scheme conflicts).
+        if engine is not None and isinstance(engine, Engine):
+            engine_scheme = engine.url.get_backend_name().lower()
+            if self.dsn and "://" in self.dsn:
+                dsn_scheme = self.dsn.split("://", 1)[0].split("+", 1)[0].lower()
+                norm_engine = "postgresql" if engine_scheme == "postgres" else engine_scheme
+                norm_dsn = "postgresql" if dsn_scheme == "postgres" else dsn_scheme
+                if norm_dsn != norm_engine:
+                    raise ValueError(
+                        f"Conflicting DSN scheme '{dsn_scheme}' and injected engine backend "
+                        f"'{engine_scheme}'."
+                    )
+            if self.read_only:
+                engine_url_str = engine.url.render_as_string(hide_password=False)
+                # For a pre-built injected Engine, self.connect_args were NOT passed to
+                # create_engine(); inspect only the engine's own URL to classify memory vs file.
+                is_memory_sqlite = engine_scheme == "sqlite" and _is_in_memory_sqlite_dsn(
+                    engine_url_str, None
+                )
+                self._attach_readonly_listeners(
+                    engine, engine_scheme, is_memory_sqlite=is_memory_sqlite
+                )
 
     def invalidate_cache(self) -> None:
         """Clear cached table lists and table schemas."""
@@ -284,7 +389,9 @@ class DirectBackend(ExecutionBackend):
             kwargs: dict[str, Any] = {}
             c_args = dict(self.connect_args)
 
-            is_memory_sqlite = scheme == "sqlite" and _is_in_memory_sqlite_dsn(self.dsn)
+            is_memory_sqlite = scheme == "sqlite" and _is_in_memory_sqlite_dsn(
+                self.dsn, c_args
+            )
             if scheme == "sqlite":
                 c_args.setdefault("check_same_thread", False)
                 if is_memory_sqlite:
@@ -324,26 +431,38 @@ class DirectBackend(ExecutionBackend):
     def _attach_readonly_listeners(
         self, engine: Engine, scheme: str, *, is_memory_sqlite: bool
     ) -> None:
-        """Install DBAPI connect/checkout read-only listeners where supported."""
-        if scheme == "sqlite" and not is_memory_sqlite:
+        """Install DBAPI connect/checkout read-only listeners where supported (idempotently)."""
+        with _READONLY_ENGINES_LOCK:
+            if engine in _READONLY_PROTECTED_ENGINES:
+                return
 
-            @event.listens_for(engine, "connect")
-            def _on_sqlite_connect(dbapi_conn: Any, _conn_record: Any) -> None:
-                _apply_sqlite_readonly(dbapi_conn)
+            if scheme == "sqlite" and not is_memory_sqlite:
 
-            @event.listens_for(engine, "checkout")
-            def _on_sqlite_checkout(dbapi_conn: Any, _conn_record: Any, _conn_proxy: Any) -> None:
-                _apply_sqlite_readonly(dbapi_conn)
+                @event.listens_for(engine, "connect")
+                def _on_sqlite_connect(dbapi_conn: Any, _conn_record: Any) -> None:
+                    _apply_sqlite_readonly(dbapi_conn)
 
-        elif scheme in ("postgres", "postgresql"):
+                @event.listens_for(engine, "checkout")
+                def _on_sqlite_checkout(
+                    dbapi_conn: Any, _conn_record: Any, _conn_proxy: Any
+                ) -> None:
+                    _apply_sqlite_readonly(dbapi_conn)
 
-            @event.listens_for(engine, "connect")
-            def _on_pg_connect(dbapi_conn: Any, _conn_record: Any) -> None:
-                _apply_postgres_readonly(dbapi_conn)
+                _READONLY_PROTECTED_ENGINES.add(engine)
 
-            @event.listens_for(engine, "checkout")
-            def _on_pg_checkout(dbapi_conn: Any, _conn_record: Any, _conn_proxy: Any) -> None:
-                _apply_postgres_readonly(dbapi_conn)
+            elif scheme in ("postgres", "postgresql"):
+
+                @event.listens_for(engine, "connect")
+                def _on_pg_connect(dbapi_conn: Any, _conn_record: Any) -> None:
+                    _apply_postgres_readonly(dbapi_conn)
+
+                @event.listens_for(engine, "checkout")
+                def _on_pg_checkout(
+                    dbapi_conn: Any, _conn_record: Any, _conn_proxy: Any
+                ) -> None:
+                    _apply_postgres_readonly(dbapi_conn)
+
+                _READONLY_PROTECTED_ENGINES.add(engine)
 
     async def execute(self, sql: str, max_rows: int = 100) -> BackendExecutionResult:
         return await anyio.to_thread.run_sync(self._execute_sync, sql, max_rows)
@@ -358,6 +477,8 @@ class DirectBackend(ExecutionBackend):
         return self._execute_sqlalchemy(sql, max_rows, start)
 
     def _effective_scheme(self) -> str:
+        if self._engine is not None and isinstance(self._engine, Engine):
+            return self._engine.url.get_backend_name().lower()
         if self.dsn and "://" in self.dsn:
             return self.dsn.split("://", 1)[0].split("+", 1)[0].lower()
         if self._engine is not None and getattr(self._engine, "dialect", None) is not None:
@@ -482,9 +603,25 @@ class DirectBackend(ExecutionBackend):
         timeout = self.query_timeout_seconds
         sqlite_timed_out = False
         raw_sqlite_conn: Any = None
+        # StaticPool shares a single underlying DBAPI connection across threads (e.g.
+        # sqlite:///:memory:). Serialize executions across ALL backends sharing the same
+        # pool/engine so concurrent progress handlers cannot overwrite or clear each other.
+        is_injected_engine = not self._owns_engine and isinstance(engine, Engine)
+        engine_url_str = (
+            engine.url.render_as_string(hide_password=False)
+            if isinstance(engine, Engine)
+            else self.dsn
+        )
+        use_shared_lock = scheme == "sqlite" and (
+            isinstance(getattr(engine, "pool", None), StaticPool)
+            or _is_in_memory_sqlite_dsn(
+                engine_url_str, None if is_injected_engine else self.connect_args
+            )
+        )
+        exec_guard = _get_sqlite_shared_lock(engine) if use_shared_lock else nullcontext()
 
         try:
-            with engine.connect() as conn:
+            with exec_guard, engine.connect() as conn:
                 if timeout is not None and scheme == "sqlite":
                     raw_conn = getattr(
                         getattr(conn, "connection", None), "dbapi_connection", None

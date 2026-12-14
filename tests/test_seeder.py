@@ -471,6 +471,19 @@ class TestSeedFromBackend:
             assert fm2["owner"] == "analytics-team"
             assert fm2["table_rules"]["orders"]["required_filters"] == ["tenant_id"]
 
+            # 5. Filtered partial reseed preserves unselected previously seeded table descriptions
+            res3 = await seed_from_backend(
+                backend,
+                str(kdir),
+                include=["orders"],
+            )
+            assert res3.tables_seeded == 1
+            text3 = catalog.read_text()
+            assert "### `orders`" in text3
+            assert "### `customers`" in text3
+            assert "## Database Tables (2)" in text3
+            assert "Never sum cancelled orders." in text3
+
     @pytest.mark.asyncio
     async def test_seed_from_duckdb_multi_schema_filter_and_comments(self, tmp_path):
         duckdb = pytest.importorskip("duckdb")

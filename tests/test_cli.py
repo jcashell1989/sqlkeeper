@@ -368,6 +368,36 @@ class TestCliSeedValidateAndQuery:
         assert "1 tables" in dry_res.output
         assert not (kdir / "domains" / "default.md").exists()
 
+        # Dry-run without --from-db or combined with local source flags fails before writing
+        dry_no_db = runner.invoke(
+            cli, ["--config", str(cfg_path), "knowledge", "seed", "--dry-run"]
+        )
+        assert dry_no_db.exit_code != 0
+        assert "--from-db" in dry_no_db.output
+        assert not (kdir / "domains").exists()
+
+        schema_dir = tmp_path / "ddl"
+        schema_dir.mkdir()
+        (schema_dir / "orders.sql").write_text("CREATE TABLE sales.orders (id INT);")
+        dry_mixed = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(cfg_path),
+                "--dsn",
+                dsn,
+                "knowledge",
+                "seed",
+                "--from-db",
+                "--dry-run",
+                "--schema-dir",
+                str(schema_dir),
+            ],
+        )
+        assert dry_mixed.exit_code != 0
+        assert "cannot be combined" in dry_mixed.output
+        assert not (kdir / "domains").exists()
+
         # Real seed writes catalog
         live_res = runner.invoke(
             cli,

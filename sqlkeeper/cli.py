@@ -404,6 +404,17 @@ def knowledge_seed(
     repo_root = Path(config.repo_root)
     dialect = config.dialect or None
 
+    if dry_run:
+        if not from_db:
+            raise click.UsageError(
+                "--dry-run is currently supported only with --from-db."
+            )
+        if any((schema_dir, dbt_dir, sqlmesh_dir)):
+            raise click.UsageError(
+                "--dry-run cannot be combined with --schema-dir, --dbt-dir, or --sqlmesh-dir "
+                "because local source seeders do not support dry-run preview."
+            )
+
     if from_db:
         from sqlkeeper.backends import BackendError, create_backend
 
