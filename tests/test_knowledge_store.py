@@ -333,6 +333,35 @@ class TestGuardrailMetadataAndSearchRanking:
                 table_rules={"orders": {"required_filters": ["tenant_id"]}},
             )
 
+        # Unqualified tables=["orders"] combined with multi-schema table_rules must not allow entry-level guardrails
+        with pytest.raises(ValueError, match="table_rules"):
+            store.save_active(
+                entry_type="gotcha",
+                domain="commerce",
+                title="Unqualified Plus Multi-Schema Rules",
+                content="Orders notes.",
+                tables=["orders"],
+                required_filters=["tenant_id"],
+                table_rules={
+                    "sales.orders": {"partition_by": ["order_date"]},
+                    "finance.orders": {"partition_by": ["posted_at"]},
+                },
+            )
+
+    @pytest.mark.parametrize("bad_top_level", [False, 0, [], ""])
+    def test_table_rules_strict_validation_rejects_falsy_malformed_top_level(
+        self, store, bad_top_level
+    ):
+        with pytest.raises(ValueError, match="table_rules must be a mapping"):
+            store.save_active(
+                entry_type="gotcha",
+                domain="commerce",
+                title="Malformed Top Level",
+                content="Bad top-level table_rules.",
+                tables=["sales.orders"],
+                table_rules=bad_top_level,  # type: ignore[arg-type]
+            )
+
     @pytest.mark.parametrize(
         "bad_cfg",
         [

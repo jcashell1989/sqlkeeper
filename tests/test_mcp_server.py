@@ -262,6 +262,38 @@ class TestToolGatingByApprovalMode:
         assert "Orders Tenant Rule" in schema_out
         assert "Required filters:** `tenant_id`" in schema_out
 
+    @pytest.mark.asyncio
+    async def test_get_table_schema_uses_resolved_qualified_name_for_table_rules(self, tmp_path):
+        from sqlkeeper.backends.base import ColumnInfo, TableInfo
+
+        kdir = tmp_path / "k_qualified"
+        store = KnowledgeStore(str(kdir))
+        store.save_active(
+            "gotcha",
+            "commerce",
+            "Cross-schema Orders Rules",
+            "Different schemas have different filters.",
+            tables=["sales.orders", "finance.orders"],
+            table_rules={
+                "sales.orders": {"required_filters": ["tenant_id"]},
+                "finance.orders": {"required_filters": ["ledger_code"]},
+            },
+        )
+
+        mock_backend = AsyncMock()
+        mock_backend.get_table_schema.return_value = TableInfo(
+            name="orders",
+            schema="sales",
+            columns=[ColumnInfo(name="order_id", data_type="BIGINT")],
+        )
+
+        server = create_server(Config(knowledge_dir=str(kdir)), backend=mock_backend)
+        schema_out = _extract_text(
+            await server.call_tool("get_table_schema", {"table_name": "orders"})
+        )
+        assert "Required filters:** `tenant_id`" in schema_out
+        assert "ledger_code" not in schema_out
+
 
 class TestLiveAndKnowledgeOnlyDegradation:
     @pytest.mark.asyncio

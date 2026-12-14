@@ -257,13 +257,18 @@ def create_server(
             lines.append(f"# `{table_name}` (from Knowledge Base)")
 
         if matching_knowledge:
+            target_table = (
+                backend_schema.qualified_name
+                if backend_schema is not None and backend_schema.qualified_name
+                else table_name
+            )
             lines.append("\n## Knowledge Base Context\n")
             for entry in matching_knowledge[:3]:
                 lines.append(f"### {entry.title}")
                 p_by = list(entry.partition_by)
                 r_flt = list(entry.required_filters)
                 for rule_tbl, rule_cfg in entry.table_rules.items():
-                    if table_matches(table_name, rule_tbl):
+                    if table_matches(target_table, rule_tbl):
                         p_by.extend(rule_cfg.get("partition_by", []))
                         r_flt.extend(rule_cfg.get("required_filters", []))
                 p_by = list(dict.fromkeys(p_by))

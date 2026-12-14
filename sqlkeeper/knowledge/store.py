@@ -129,13 +129,15 @@ def _normalize_table_rules(
     strict: bool = True,
 ) -> dict[str, dict[str, list[str]]]:
     """Validate and normalize per-table guardrail rules ({table: {partition_by, required_filters}})."""
-    if not table_rules:
+    if table_rules is None:
         return {}
     if not isinstance(table_rules, dict):
         if strict:
             raise ValueError(
                 "table_rules must be a mapping of table name to {partition_by, required_filters}."
             )
+        return {}
+    if not table_rules:
         return {}
 
     normalized: dict[str, dict[str, list[str]]] = {}
@@ -186,24 +188,15 @@ def _merge_tables(
     tables: list[str] | None,
     table_rules: dict[str, dict[str, list[str]]],
 ) -> list[str]:
-    """Combine explicit tables and table_rules keys while preserving order and deduplicating."""
+    """Combine explicit tables and table_rules keys with exact-normalized deduplication."""
     merged: list[str] = []
     seen: set[str] = set()
-    for tbl in tables or []:
+    for tbl in [*(tables or []), *table_rules.keys()]:
         cleaned = str(tbl).strip()
         norm = normalize_table_name(cleaned)
         if cleaned and norm and norm not in seen:
             seen.add(norm)
             merged.append(cleaned)
-    for tbl in table_rules:
-        cleaned = str(tbl).strip()
-        norm = normalize_table_name(cleaned)
-        if not cleaned or not norm or norm in seen:
-            continue
-        if any(table_matches(cleaned, existing) for existing in merged):
-            continue
-        seen.add(norm)
-        merged.append(cleaned)
     return merged
 
 
@@ -223,9 +216,14 @@ def _validate_guardrail_scoping(
             "to scope guardrails to specific tables."
         )
     for rule_tbl in table_rules or {}:
-        matched = [t for t in tables if table_matches(rule_tbl, t)]
-        if len(matched) > 1:
-            matched_list = ", ".join(f"'{t}'" for t in matched)
+        rule_norm = normalize_table_name(rule_tbl)
+        matched_others = [
+            t
+            for t in tables
+            if normalize_table_name(t) != rule_norm and table_matches(rule_tbl, t)
+        ]
+        if len(matched_others) > 1:
+            matched_list = ", ".join(f"'{t}'" for t in matched_others)
             raise ValueError(
                 f"Ambiguous table_rules key '{rule_tbl}' matches multiple listed tables "
                 f"({matched_list}); qualify the key with its schema name."

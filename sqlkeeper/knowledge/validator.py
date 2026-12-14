@@ -178,9 +178,13 @@ def _find_matching_schema_keys(
 ) -> list[str]:
     """Return all canonical schema keys matched by ``table_ref`` (exact match first)."""
     norm = normalize_table_name(table_ref)
+    matches: list[str] = []
     if norm in schema_index:
-        return [norm]
-    return [key for key in schema_index if table_matches(table_ref, key)]
+        matches.append(norm)
+    for key in schema_index:
+        if key != norm and table_matches(table_ref, key):
+            matches.append(key)
+    return matches
 
 
 def _find_matching_schema_key(
