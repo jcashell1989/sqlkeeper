@@ -304,3 +304,17 @@ class TestLegacyTrinoFallback:
 
         with pytest.raises(ValueError, match="query_timeout_seconds"):
             Config(query_timeout_seconds=-1)
+
+        for bad_num in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="finite"):
+                Config(query_timeout_seconds=bad_num)
+
+        nan_yaml = tmp_path / "nan.yaml"
+        nan_yaml.write_text("query_timeout_seconds: .nan\n")
+        monkeypatch.delenv("SQLKEEPER_QUERY_TIMEOUT", raising=False)
+        with pytest.raises(ValueError, match="finite"):
+            load_config(str(nan_yaml))
+
+        monkeypatch.setenv("SQLKEEPER_QUERY_TIMEOUT", "inf")
+        with pytest.raises(ValueError, match="finite"):
+            load_config(str(cfg_file))

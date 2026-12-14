@@ -432,3 +432,118 @@ class TestScopedFilterRules:
         """
         res_eq = extract_assumptions(bare_eq, table_rules=rules, dialect="postgres")
         assert len(res_eq.warnings) == 1
+
+    def test_rejects_self_comparisons_and_unrestricted_or_disjunctions(self):
+        rules = [TableRule(table="orders", required_filters=["tenant"])]
+
+        # Trivial self-comparisons must NOT satisfy required filters
+        for sql in (
+            "SELECT * FROM orders WHERE tenant = tenant",
+            "SELECT * FROM orders WHERE tenant >= tenant",
+            "SELECT * FROM orders WHERE COALESCE(tenant, 0) = tenant",
+            "SELECT * FROM orders WHERE tenant BETWEEN tenant AND tenant",
+            "SELECT * FROM orders WHERE tenant IN (tenant)",
+        ):
+            res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
+            assert len(res.filter_violations) == 1, f"Expected violation for: {sql}"
+
+        # Disjunctions where any branch omits the required filter must NOT satisfy it
+        for sql in (
+            "SELECT * FROM orders WHERE tenant = 1 OR id > 0",
+            "SELECT * FROM orders WHERE tenant = 1 OR TRUE",
+            "SELECT * FROM orders WHERE (tenant = 1 AND status = 'paid') OR id = 5",
+        ):
+            res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
+            assert len(res.filter_violations) == 1, f"Expected violation for: {sql}"
+
+        # Disjunction where EVERY branch restricts tenant DOES satisfy the rule
+        for sql in (
+            "SELECT * FROM orders WHERE tenant = 1 OR tenant = 2",
+            "SELECT * FROM orders WHERE (tenant = 1 AND status = 'a') OR (tenant = 2 AND status = 'b')",
+            "SELECT * FROM orders WHERE tenant IS NOT NULL",
+        ):
+            res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
+            assert res.filter_violations == [], f"Unexpected violation for: {sql}"
+
+    def test_cte_explicit_column_list_union_ordinals_and_duckdb_star_modifiers(self):
+        rules = [TableRule(table="orders", required_filters=["tenant"])]
+
+        # CTE column list swaps (id, tenant) -> outer WHERE tenant = 1 filters orders.id, NOT orders.tenant
+        cte_swapped = """
+        WITH x(id, tenant) AS (
+            SELECT tenant, id FROM orders
+        )
+        SELECT * FROM x WHERE tenant = 1
+        """
+        res_cte = extract_assumptions(cte_swapped, table_rules=rules, dialect="postgres")
+        assert len(res_cte.filter_violations) == 1
+
+        # Filtering x.id actually filters orders.tenant (ordinal 0)
+        cte_correct = """
+        WITH x(id, tenant) AS (
+            SELECT tenant, id FROM orders
+        )
+        SELECT * FROM x WHERE id = 1
+        """
+        assert extract_assumptions(cte_correct, table_rules=rules, dialect="postgres").filter_violations == []
+
+        # UNION positional mismatch: orders.tenant is at ordinal 1 (named 'id' by leftmost branch)
+        union_swapped = """
+        SELECT * FROM (
+            SELECT tenant, id FROM other
+            UNION ALL
+            SELECT id, tenant FROM orders
+        ) x WHERE tenant = 1
+        """
+        res_union = extract_assumptions(union_swapped, table_rules=rules, dialect="postgres")
+        assert len(res_union.filter_violations) == 1
+
+        # Filtering x.id (ordinal 1) filters orders.tenant
+        union_correct = """
+        SELECT * FROM (
+            SELECT tenant, id FROM other
+            UNION ALL
+            SELECT id, tenant FROM orders
+        ) x WHERE id = 1
+        """
+        assert extract_assumptions(union_correct, table_rules=rules, dialect="postgres").filter_violations == []
+
+        # DuckDB SELECT * REPLACE / EXCLUDE / RENAME
+        duck_replace = """
+        WITH x AS (SELECT * REPLACE (0 AS tenant) FROM orders)
+        SELECT * FROM x WHERE tenant = 1
+        """
+        assert len(extract_assumptions(duck_replace, table_rules=rules, dialect="duckdb").filter_violations) == 1
+
+        duck_exclude = """
+        WITH x AS (SELECT * EXCLUDE (tenant) FROM orders)
+        SELECT * FROM x WHERE tenant = 1
+        """
+        assert len(extract_assumptions(duck_exclude, table_rules=rules, dialect="duckdb").filter_violations) == 1
+
+        duck_rename_ok = """
+        WITH x AS (SELECT * RENAME (tenant AS tid) FROM orders)
+        SELECT * FROM x WHERE tid = 1
+        """
+        assert extract_assumptions(duck_rename_ok, table_rules=rules, dialect="duckdb").filter_violations == []
+
+    def test_duckdb_semi_join_and_anti_join_sources_are_evaluated(self):
+        rules = [TableRule(table="orders", required_filters=["tenant"])]
+
+        semi_unfiltered = "SELECT * FROM dim SEMI JOIN orders ON dim.id = orders.id"
+        res_semi = extract_assumptions(semi_unfiltered, table_rules=rules, dialect="duckdb")
+        assert len(res_semi.filter_violations) == 1
+        assert res_semi.filter_violations[0].table == "orders"
+
+        anti_unfiltered = "SELECT * FROM dim ANTI JOIN orders ON dim.id = orders.id"
+        res_anti = extract_assumptions(anti_unfiltered, table_rules=rules, dialect="duckdb")
+        assert len(res_anti.filter_violations) == 1
+        assert res_anti.filter_violations[0].table == "orders"
+
+        semi_filtered = (
+            "SELECT * FROM dim SEMI JOIN orders ON dim.id = orders.id AND orders.tenant = 7"
+        )
+        assert (
+            extract_assumptions(semi_filtered, table_rules=rules, dialect="duckdb").filter_violations
+            == []
+        )

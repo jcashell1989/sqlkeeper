@@ -24,7 +24,11 @@ from sqlkeeper.backends import (
     extract_keywords,
     is_broad_query,
 )
-from sqlkeeper.backends.mcp_proxy import McpProxyBackend, validate_passthrough_conflict
+from sqlkeeper.backends.mcp_proxy import (
+    McpProxyBackend,
+    validate_metadata_tool_conflicts,
+    validate_passthrough_conflict,
+)
 from sqlkeeper.config import Config, load_config
 from sqlkeeper.executor import check_query, execute_query
 from sqlkeeper.knowledge.store import EntryType, KnowledgeStore
@@ -77,6 +81,12 @@ def create_server(
         validate_passthrough_conflict(
             cfg.backend.query_tool,
             cfg.backend.passthrough_tools,
+            resolution_source="configured via backend.query_tool",
+        )
+        validate_metadata_tool_conflicts(
+            cfg.backend.query_tool,
+            schema_tool=cfg.backend.schema_tool,
+            list_tables_tool=cfg.backend.list_tables_tool,
             resolution_source="configured via backend.query_tool",
         )
     store = KnowledgeStore(cfg.knowledge_dir)

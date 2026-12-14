@@ -434,3 +434,97 @@ class TestMcpProxyHttpAndFallback:
             uv_server.should_exit = True
             await asyncio.wait_for(server_task, timeout=10.0)
             sock.close()
+
+    @pytest.mark.asyncio
+    async def test_rejects_schema_and_list_tables_tool_aliasing_query_tool(self, dummy_server_script):
+        from sqlkeeper.backends import PassthroughConflictError
+
+        # 1. Explicit query_tool == schema_tool rejected before connecting
+        with pytest.raises(PassthroughConflictError, match="backend.schema_tool"):
+            McpProxyBackend(
+                BackendConfig(
+                    command=sys.executable,
+                    args=[dummy_server_script],
+                    query_tool="read_query",
+                    schema_tool="read_query",
+                )
+            )
+
+        # 2. Explicit query_tool == list_tables_tool rejected before connecting
+        with pytest.raises(PassthroughConflictError, match="backend.list_tables_tool"):
+            McpProxyBackend(
+                BackendConfig(
+                    command=sys.executable,
+                    args=[dummy_server_script],
+                    query_tool="read_query",
+                    list_tables_tool="read_query",
+                )
+            )
+
+        # 3. Auto-detected query_tool == configured schema_tool rejected on connect
+        backend = McpProxyBackend(
+            BackendConfig(
+                command=sys.executable,
+                args=[dummy_server_script],
+                schema_tool="read_query",
+            )
+        )
+        with pytest.raises(PassthroughConflictError, match="backend.schema_tool"):
+            await backend.connect()
+        assert backend.is_connected is False
+
+    @pytest.mark.asyncio
+    async def test_mcp_v2_structured_list_dict_and_string_results(self):
+        from mcp.server.mcpserver import MCPServer
+
+        from sqlkeeper.backends.mcp_proxy import (
+            _parse_execution_result,
+            _parse_table_list,
+        )
+
+        srv = MCPServer("typed-results")
+
+        @srv.tool()
+        def query_list(query: str) -> list[dict]:
+            return [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
+
+        @srv.tool()
+        def query_dict(query: str) -> dict:
+            return {"columns": ["id", "name"], "rows": [[10, "x"], [20, "y"]]}
+
+        @srv.tool()
+        def query_str(query: str) -> str:
+            return '[{"id": 99}]'
+
+        @srv.tool()
+        def list_tables_typed() -> list[dict]:
+            return [{"schema": "sales", "name": "orders"}, {"schema": "sales", "name": "items"}]
+
+        # Real MCP SDK 2.x CallToolResult objects (wrapping lists as {"result": [...]})
+        res_list = _parse_execution_result(
+            await srv.call_tool("query_list", {"query": "SELECT 1"}),
+            max_rows=10,
+            elapsed_ms=1,
+        )
+        assert res_list.is_structured is True
+        assert res_list.columns == ["id", "name"]
+        assert res_list.rows == [[1, "alpha"], [2, "beta"]]
+
+        res_dict = _parse_execution_result(
+            await srv.call_tool("query_dict", {"query": "SELECT 1"}),
+            max_rows=10,
+            elapsed_ms=1,
+        )
+        assert res_dict.columns == ["id", "name"]
+        assert res_dict.rows == [[10, "x"], [20, "y"]]
+
+        res_str = _parse_execution_result(
+            await srv.call_tool("query_str", {"query": "SELECT 1"}),
+            max_rows=10,
+            elapsed_ms=1,
+        )
+        assert res_str.columns == ["id"]
+        assert res_str.rows == [[99]]
+
+        tables = _parse_table_list(await srv.call_tool("list_tables_typed", {}))
+        assert [t.full_name for t in tables] == ["sales.orders", "sales.items"]

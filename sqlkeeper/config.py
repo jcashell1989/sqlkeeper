@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -310,9 +311,9 @@ class Config:
         )
         if timeout is not None:
             timeout = float(timeout)
-            if timeout < 0:
+            if not math.isfinite(timeout) or timeout < 0:
                 raise ValueError(
-                    f"query_timeout_seconds must be non-negative (0 disables timeout), got {timeout}"
+                    f"query_timeout_seconds must be a finite non-negative number (0 disables timeout), got {timeout}"
                 )
             if timeout == 0:
                 timeout = None
