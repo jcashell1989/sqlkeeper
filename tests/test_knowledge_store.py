@@ -321,3 +321,35 @@ class TestGuardrailMetadataAndSearchRanking:
                 content="Oops.",
                 table_rules={"raw_beszel.system_stats": {"bad_key": ["created_at"]}},
             )
+
+    def test_table_rules_rejects_ambiguous_unqualified_key_across_schemas(self, store):
+        with pytest.raises(ValueError, match="Ambiguous table_rules key 'orders'"):
+            store.save_active(
+                entry_type="gotcha",
+                domain="commerce",
+                title="Cross-schema Orders",
+                content="Orders notes.",
+                tables=["sales.orders", "finance.orders"],
+                table_rules={"orders": {"required_filters": ["tenant_id"]}},
+            )
+
+    @pytest.mark.parametrize(
+        "bad_cfg",
+        [
+            {"required_filters": 123},
+            {"required_filters": {"col": "tenant_id"}},
+            {"partition_by": [1, 2]},
+            {"partition_by": ""},
+            {},
+        ],
+    )
+    def test_table_rules_strict_validation_rejects_malformed_values(self, store, bad_cfg):
+        with pytest.raises(ValueError):
+            store.save_active(
+                entry_type="gotcha",
+                domain="commerce",
+                title="Malformed Rule Value",
+                content="Bad rule value.",
+                tables=["sales.orders"],
+                table_rules={"sales.orders": bad_cfg},
+            )

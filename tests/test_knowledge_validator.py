@@ -306,3 +306,48 @@ class TestPerTableGuardrailValidation:
         broken = [i for i in report.issues if i.severity == "broken"]
         assert broken[0].table == "systems"
         assert "stat_type" in broken[0].issue
+
+    def test_offline_flags_unqualified_table_rule_missing_column_in_other_schema(self, tmp_path):
+        schema_dir = tmp_path / "schema" / "commerce"
+        schema_dir.mkdir(parents=True)
+        knowledge_dir = tmp_path / "knowledge"
+
+        (schema_dir / "orders.sql").write_text(
+            """
+            CREATE TABLE sales.orders (
+                order_id BIGINT,
+                tenant_id BIGINT
+            );
+            CREATE TABLE finance.orders (
+                order_id BIGINT,
+                ledger_code TEXT
+            );
+            """
+        )
+        seed_from_schema(str(tmp_path / "schema"), str(knowledge_dir))
+
+        legacy_path = knowledge_dir / "domains" / "commerce" / "2026-03-01_ambiguous.md"
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_path.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: commerce\n"
+            "status: active\n"
+            "tables:\n"
+            "  - sales.orders\n"
+            "  - finance.orders\n"
+            "table_rules:\n"
+            "  orders:\n"
+            "    required_filters:\n"
+            "      - tenant_id\n"
+            "---\n"
+            "# Ambiguous Orders Rule\n\n"
+            "Filter orders by tenant_id.\n"
+        )
+
+        store = KnowledgeStore(str(knowledge_dir))
+        report = validate_offline(store)
+        assert report.broken == 1
+        broken = [i for i in report.issues if i.severity == "broken"]
+        assert broken[0].table == "finance.orders"
+        assert "tenant_id" in broken[0].issue

@@ -98,6 +98,31 @@ def _as_str_list(value: Any) -> list[str]:
 _ALLOWED_TABLE_RULE_KEYS: frozenset[str] = frozenset({"partition_by", "required_filters"})
 
 
+def _as_strict_str_list(value: Any, *, field_name: str, table: str) -> list[str]:
+    """Validate and normalize a column list strictly (rejecting ints, dicts, booleans, etc.)."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(
+                f"table_rules['{table}']['{field_name}'] must contain non-empty column names."
+            )
+        return [cleaned]
+    if isinstance(value, (list, tuple, set)):
+        result: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"table_rules['{table}']['{field_name}'] must be a list of non-empty strings."
+                )
+            result.append(item.strip())
+        return result
+    raise ValueError(
+        f"table_rules['{table}']['{field_name}'] must be a list of column names (got {type(value).__name__})."
+    )
+
+
 def _normalize_table_rules(
     table_rules: dict[str, dict[str, Any]] | None,
     *,
@@ -115,11 +140,11 @@ def _normalize_table_rules(
 
     normalized: dict[str, dict[str, list[str]]] = {}
     for raw_table, raw_cfg in table_rules.items():
-        tbl = str(raw_table).strip()
-        if not tbl:
+        if not isinstance(raw_table, str) or not raw_table.strip():
             if strict:
                 raise ValueError("table_rules keys must be non-empty table names.")
             continue
+        tbl = raw_table.strip()
         if not isinstance(raw_cfg, dict):
             if strict:
                 raise ValueError(
@@ -134,14 +159,26 @@ def _normalize_table_rules(
                 f"Unsupported key(s) in table_rules['{tbl}']: {bad}. Allowed keys: {allowed}"
             )
         entry_cfg: dict[str, list[str]] = {}
-        p_by = _as_str_list(raw_cfg.get("partition_by"))
-        r_flt = _as_str_list(raw_cfg.get("required_filters"))
+        if strict:
+            p_by = _as_strict_str_list(
+                raw_cfg.get("partition_by"), field_name="partition_by", table=tbl
+            )
+            r_flt = _as_strict_str_list(
+                raw_cfg.get("required_filters"), field_name="required_filters", table=tbl
+            )
+        else:
+            p_by = _as_str_list(raw_cfg.get("partition_by"))
+            r_flt = _as_str_list(raw_cfg.get("required_filters"))
         if p_by:
             entry_cfg["partition_by"] = p_by
         if r_flt:
             entry_cfg["required_filters"] = r_flt
         if entry_cfg:
             normalized[tbl] = entry_cfg
+        elif strict:
+            raise ValueError(
+                f"table_rules['{tbl}'] must specify at least one non-empty 'partition_by' or 'required_filters' column."
+            )
     return normalized
 
 
@@ -152,12 +189,21 @@ def _merge_tables(
     """Combine explicit tables and table_rules keys while preserving order and deduplicating."""
     merged: list[str] = []
     seen: set[str] = set()
-    for tbl in [*(tables or []), *table_rules.keys()]:
+    for tbl in tables or []:
         cleaned = str(tbl).strip()
         norm = normalize_table_name(cleaned)
         if cleaned and norm and norm not in seen:
             seen.add(norm)
             merged.append(cleaned)
+    for tbl in table_rules:
+        cleaned = str(tbl).strip()
+        norm = normalize_table_name(cleaned)
+        if not cleaned or not norm or norm in seen:
+            continue
+        if any(table_matches(cleaned, existing) for existing in merged):
+            continue
+        seen.add(norm)
+        merged.append(cleaned)
     return merged
 
 
@@ -165,8 +211,9 @@ def _validate_guardrail_scoping(
     tables: list[str],
     partition_by: list[str] | None,
     required_filters: list[str] | None,
+    table_rules: dict[str, dict[str, list[str]]] | None = None,
 ) -> None:
-    """Reject entry-level partition_by/required_filters on multi-table entries."""
+    """Reject ambiguous entry-level or unqualified per-table guardrails on multi-table entries."""
     has_entry_guardrails = bool(_as_str_list(partition_by) or _as_str_list(required_filters))
     if has_entry_guardrails and len(tables) > 1:
         raise ValueError(
@@ -175,6 +222,14 @@ def _validate_guardrail_scoping(
             "`table_rules={\"<table_name>\": {\"partition_by\": [...], \"required_filters\": [...]}}` "
             "to scope guardrails to specific tables."
         )
+    for rule_tbl in table_rules or {}:
+        matched = [t for t in tables if table_matches(rule_tbl, t)]
+        if len(matched) > 1:
+            matched_list = ", ".join(f"'{t}'" for t in matched)
+            raise ValueError(
+                f"Ambiguous table_rules key '{rule_tbl}' matches multiple listed tables "
+                f"({matched_list}); qualify the key with its schema name."
+            )
 
 
 @dataclass
@@ -338,7 +393,9 @@ class KnowledgeStore:
         slug = _slugify_title(title)
         norm_table_rules = _normalize_table_rules(table_rules, strict=True)
         effective_tables = _merge_tables(tables, norm_table_rules)
-        _validate_guardrail_scoping(effective_tables, partition_by, required_filters)
+        _validate_guardrail_scoping(
+            effective_tables, partition_by, required_filters, norm_table_rules
+        )
         timestamp = date.today().isoformat()
 
         domain_dir = _ensure_within(self.domains_dir / safe_domain, self.domains_dir)
@@ -382,7 +439,9 @@ class KnowledgeStore:
         slug = _slugify_title(title)
         norm_table_rules = _normalize_table_rules(table_rules, strict=True)
         effective_tables = _merge_tables(tables, norm_table_rules)
-        _validate_guardrail_scoping(effective_tables, partition_by, required_filters)
+        _validate_guardrail_scoping(
+            effective_tables, partition_by, required_filters, norm_table_rules
+        )
         timestamp = date.today().isoformat()
 
         self.staging_dir.mkdir(parents=True, exist_ok=True)

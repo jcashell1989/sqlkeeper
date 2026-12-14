@@ -77,13 +77,13 @@ async def validate_all_async(
     entries = store.get(domain=domain) if domain else store.get()
     live_tables = await backend.list_tables()
 
-    # Build normalized table -> column-set index lazily for referenced tables
+    # Build canonical normalized table -> column-set index lazily for referenced tables
     schema_index: dict[str, set[str] | None] = {}
     for tbl in live_tables:
-        for variant in {tbl.qualified_name, tbl.full_name, tbl.name}:
-            norm = normalize_table_name(variant)
-            if norm:
-                schema_index.setdefault(norm, None)
+        canonical = tbl.qualified_name or tbl.full_name or tbl.name
+        norm = normalize_table_name(canonical)
+        if norm:
+            schema_index.setdefault(norm, None)
 
     # Collect all tables referenced across entries and query_template SQL blocks
     needed_tables: set[str] = set()
@@ -100,25 +100,21 @@ async def validate_all_async(
             except Exception:
                 continue
 
-    # Fetch column metadata from the live backend for matched tables
+    # Fetch column metadata from the live backend for every matched canonical table
     fetched: dict[str, set[str]] = {}
     for ref in sorted(needed_tables):
-        matched_key = _find_matching_schema_key(ref, schema_index)
-        if matched_key is None:
-            continue
-        if matched_key in fetched:
-            continue
-        try:
-            info = await backend.get_table_schema(ref)
-            if info is not None and info.columns:
-                col_set = {c.name.lower() for c in info.columns}
-                fetched[matched_key] = col_set
-                for variant in {info.qualified_name, info.full_name, info.name, ref}:
-                    norm = normalize_table_name(variant)
-                    if norm:
-                        schema_index[norm] = col_set
-        except Exception as exc:
-            logger.debug("Could not fetch columns for '{}': {}", ref, exc)
+        matched_keys = _find_matching_schema_keys(ref, schema_index)
+        for matched_key in matched_keys:
+            if matched_key in fetched:
+                continue
+            try:
+                info = await backend.get_table_schema(matched_key)
+                if info is not None and info.columns:
+                    col_set = {c.name.lower() for c in info.columns}
+                    fetched[matched_key] = col_set
+                    schema_index[matched_key] = col_set
+            except Exception as exc:
+                logger.debug("Could not fetch columns for '{}': {}", matched_key, exc)
 
     return _validate_entries_against_schemas(entries, schema_index, dialect=dialect)
 
@@ -177,16 +173,21 @@ def _build_offline_schema_index(store: KnowledgeStore) -> dict[str, set[str] | N
     return index
 
 
+def _find_matching_schema_keys(
+    table_ref: str, schema_index: dict[str, set[str] | None]
+) -> list[str]:
+    """Return all canonical schema keys matched by ``table_ref`` (exact match first)."""
+    norm = normalize_table_name(table_ref)
+    if norm in schema_index:
+        return [norm]
+    return [key for key in schema_index if table_matches(table_ref, key)]
+
+
 def _find_matching_schema_key(
     table_ref: str, schema_index: dict[str, set[str] | None]
 ) -> str | None:
-    norm = normalize_table_name(table_ref)
-    if norm in schema_index:
-        return norm
-    for key in schema_index:
-        if table_matches(table_ref, key):
-            return key
-    return None
+    matches = _find_matching_schema_keys(table_ref, schema_index)
+    return matches[0] if matches else None
 
 
 def _validate_entries_against_schemas(
@@ -277,28 +278,36 @@ def _validate_entry_columns(
     # Validate entry-level partition_by and required_filters against EACH table that inherits them
     rule_cols = list(dict.fromkeys([*entry.partition_by, *entry.required_filters]))
     if rule_cols:
-        for tbl_ref, known_cols in resolved_entry_tables.items():
-            if not known_cols:
-                continue
-            for col in rule_cols:
-                if col.lower() not in known_cols:
-                    report.broken += 1
-                    report.issues.append(
-                        ValidationIssue(
-                            filepath=entry.filepath,
-                            table=tbl_ref,
-                            issue=(
-                                f"Guardrail column '{col}' (partition_by/required_filters) "
-                                f"not found on table '{tbl_ref}'"
-                            ),
-                            severity="broken",
+        reported_entry_rule: set[tuple[str, str]] = set()
+        for tbl_ref in resolved_entry_tables:
+            matched_keys = _find_matching_schema_keys(tbl_ref, schema_index)
+            for matched_key in matched_keys:
+                known_cols = schema_index.get(matched_key)
+                if not known_cols:
+                    continue
+                target_label = tbl_ref if len(matched_keys) == 1 else matched_key
+                for col in rule_cols:
+                    issue_key = (target_label.lower(), col.lower())
+                    if col.lower() not in known_cols and issue_key not in reported_entry_rule:
+                        reported_entry_rule.add(issue_key)
+                        report.broken += 1
+                        report.issues.append(
+                            ValidationIssue(
+                                filepath=entry.filepath,
+                                table=target_label,
+                                issue=(
+                                    f"Guardrail column '{col}' (partition_by/required_filters) "
+                                    f"not found on table '{target_label}'"
+                                ),
+                                severity="broken",
+                            )
                         )
-                    )
 
-    # Validate per-table table_rules against each target table
+    # Validate per-table table_rules against every matching target table
+    reported_table_rule: set[tuple[str, str]] = set()
     for tbl, cfg in entry.table_rules.items():
-        matched_key = _find_matching_schema_key(tbl, schema_index)
-        if matched_key is None:
+        matched_keys = _find_matching_schema_keys(tbl, schema_index)
+        if not matched_keys:
             if not any(table_matches(tbl, et) for et in entry.tables):
                 report.stale += 1
                 report.issues.append(
@@ -310,26 +319,30 @@ def _validate_entry_columns(
                     )
                 )
             continue
-        known_cols = schema_index.get(matched_key)
-        if not known_cols:
-            continue
         per_table_cols = list(
             dict.fromkeys([*cfg.get("partition_by", []), *cfg.get("required_filters", [])])
         )
-        for col in per_table_cols:
-            if col.lower() not in known_cols:
-                report.broken += 1
-                report.issues.append(
-                    ValidationIssue(
-                        filepath=entry.filepath,
-                        table=tbl,
-                        issue=(
-                            f"Guardrail column '{col}' (table_rules) "
-                            f"not found on table '{tbl}'"
-                        ),
-                        severity="broken",
+        for matched_key in matched_keys:
+            known_cols = schema_index.get(matched_key)
+            if not known_cols:
+                continue
+            target_label = tbl if len(matched_keys) == 1 else matched_key
+            for col in per_table_cols:
+                issue_key = (target_label.lower(), col.lower())
+                if col.lower() not in known_cols and issue_key not in reported_table_rule:
+                    reported_table_rule.add(issue_key)
+                    report.broken += 1
+                    report.issues.append(
+                        ValidationIssue(
+                            filepath=entry.filepath,
+                            table=target_label,
+                            issue=(
+                                f"Guardrail column '{col}' (table_rules) "
+                                f"not found on table '{target_label}'"
+                            ),
+                            severity="broken",
+                        )
                     )
-                )
 
 
 def _union_known_columns(

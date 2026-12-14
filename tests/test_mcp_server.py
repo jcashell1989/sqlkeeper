@@ -228,6 +228,40 @@ class TestToolGatingByApprovalMode:
         )
         assert "Learning staged" in prop_ok
 
+    @pytest.mark.asyncio
+    async def test_get_table_schema_includes_rule_only_entries(self, tmp_path):
+        kdir = tmp_path / "k_rule_only"
+        store = KnowledgeStore(str(kdir))
+        store.save_active(
+            "term_mapping",
+            "commerce",
+            "Orders Overview",
+            "General orders note.",
+            tables=["sales.orders"],
+        )
+        rule_only_path = kdir / "domains" / "commerce" / "2026-03-01_rule_only.md"
+        rule_only_path.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: commerce\n"
+            "status: active\n"
+            "tables: []\n"
+            "table_rules:\n"
+            "  sales.orders:\n"
+            "    required_filters:\n"
+            "      - tenant_id\n"
+            "---\n"
+            "# Orders Tenant Rule\n\n"
+            "Always filter sales.orders by tenant_id.\n"
+        )
+
+        server = create_server(Config(knowledge_dir=str(kdir)))
+        schema_out = _extract_text(
+            await server.call_tool("get_table_schema", {"table_name": "sales.orders"})
+        )
+        assert "Orders Tenant Rule" in schema_out
+        assert "Required filters:** `tenant_id`" in schema_out
+
 
 class TestLiveAndKnowledgeOnlyDegradation:
     @pytest.mark.asyncio

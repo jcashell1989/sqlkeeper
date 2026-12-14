@@ -208,7 +208,7 @@ def create_server(
         matching_knowledge = [
             e
             for e in knowledge
-            if any(table_matches(table_name, t) for t in e.tables)
+            if any(table_matches(table_name, t) for t in [*e.tables, *e.table_rules.keys()])
         ] or knowledge[:3]
 
         backend_schema = None
