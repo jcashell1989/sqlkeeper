@@ -21,6 +21,7 @@ from sqlkeeper.backends.base import (
     BackendExecutionResult,
     ColumnInfo,
     ExecutionBackend,
+    PassthroughConflictError,
     TableInfo,
 )
 from sqlkeeper.validator import normalize_table_name
@@ -120,6 +121,29 @@ _DANGEROUS_TOOL_FRAGMENTS: tuple[str, ...] = (
 _SAFE_SQL_LITERAL_RE = re.compile(r"^[A-Za-z0-9_.\-$]+$")
 
 
+def validate_passthrough_conflict(
+    query_tool: str,
+    passthrough_tools: list[str] | set[str],
+    *,
+    resolution_source: str,
+) -> None:
+    """Reject passthrough allowlists that expose the upstream SQL execution tool."""
+    if not query_tool or not passthrough_tools:
+        return
+    q_norm = query_tool.strip()
+    q_low = q_norm.lower()
+    for tool_name in passthrough_tools:
+        if tool_name and tool_name.strip().lower() == q_low:
+            raise PassthroughConflictError(
+                f"Passthrough configuration conflict: upstream SQL tool '{q_norm}' "
+                f"({resolution_source}) is also listed in backend.passthrough_tools. "
+                f"Exposing '{q_norm}' directly would bypass run_query SQL validation, "
+                f"outer LIMIT clamping, and knowledge filter guardrails. "
+                f"To fix this, remove '{tool_name}' from backend.passthrough_tools "
+                f"(keep only vetted read-only metadata tools) and run SQL through run_query."
+            )
+
+
 def _is_auth_text(message: str) -> bool:
     low = message.lower()
     return (
@@ -172,6 +196,12 @@ class McpProxyBackend(ExecutionBackend):
         if not backend_config.is_mcp_configured:
             raise BackendError(
                 "McpProxyBackend requires either 'command' (stdio) or 'url' (Streamable HTTP)."
+            )
+        if backend_config.query_tool:
+            validate_passthrough_conflict(
+                backend_config.query_tool,
+                backend_config.passthrough_tools,
+                resolution_source="configured via backend.query_tool",
             )
         self.config = backend_config
         self.cache_ttl_seconds = cache_ttl_seconds
@@ -273,6 +303,7 @@ class McpProxyBackend(ExecutionBackend):
         available = self._upstream_tools
 
         # 1. Resolve query_tool
+        resolution_source = ""
         if self.config.query_tool:
             if self.config.query_tool not in available:
                 raise BackendError(
@@ -280,14 +311,23 @@ class McpProxyBackend(ExecutionBackend):
                     f"Available tools: {sorted(available)}"
                 )
             self._query_tool = self.config.query_tool
+            resolution_source = "configured via backend.query_tool"
         elif preset:
             for cand in preset.query_tools:
                 if cand in available:
                     self._query_tool = cand
+                    resolution_source = f"selected by preset '{self.config.preset}'"
                     break
 
         if not self._query_tool:
             self._query_tool = self._autodetect_query_tool()
+            resolution_source = "auto-detected from upstream MCP"
+
+        validate_passthrough_conflict(
+            self._query_tool,
+            self.config.passthrough_tools,
+            resolution_source=resolution_source,
+        )
 
         # 2. Resolve sql_arg
         q_tool_obj = available[self._query_tool]
@@ -373,11 +413,12 @@ class McpProxyBackend(ExecutionBackend):
         return self._session
 
     def get_passthrough_tools(self) -> list[Tool]:
-        """Return ONLY upstream tools explicitly permitted by passthrough_tools."""
+        """Return ONLY vetted upstream tools explicitly permitted by passthrough_tools."""
+        q_low = self._query_tool.lower() if self._query_tool else ""
         return [
             self._upstream_tools[name]
             for name in self.config.passthrough_tools
-            if name in self._upstream_tools
+            if name in self._upstream_tools and name.lower() != q_low
         ]
 
     async def call_passthrough_tool(
@@ -389,6 +430,12 @@ class McpProxyBackend(ExecutionBackend):
                 f"Upstream tool '{tool_name}' is not in the passthrough_tools allowlist."
             )
         session = await self._ensure_session()
+        if self._query_tool and tool_name.lower() == self._query_tool.lower():
+            validate_passthrough_conflict(
+                self._query_tool,
+                [tool_name],
+                resolution_source="resolved upstream SQL tool",
+            )
         if tool_name not in self._upstream_tools:
             raise BackendError(f"Allowlisted tool '{tool_name}' is not exposed by upstream MCP.")
         raw_result = await session.call_tool(tool_name, arguments or {})

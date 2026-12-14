@@ -524,3 +524,7 @@ def get_knowledge(ctx, topic):
                 preview += "..."
             console.print(f"   {preview}")
         console.print()
+
+
+if __name__ == "__main__":
+    cli()
