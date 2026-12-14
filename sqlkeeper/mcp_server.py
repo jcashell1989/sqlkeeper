@@ -145,17 +145,21 @@ def create_server(
         if not broad:
             knowledge_entries = store.search(question)
             knowledge_table_names: list[str] = []
+            match_tokens = keywords or re.findall(r"[^\W_]+", question.lower())
 
             for entry in knowledge_entries[:5]:
                 if not entry.tables:
                     continue
                 if entry.entry_type == "domain_catalog":
                     matching = [
-                        t for t in entry.tables if any(kw in t.lower() for kw in keywords)
+                        t for t in entry.tables if any(tok in t.lower() for tok in match_tokens)
                     ]
-                    if not matching and any(
-                        kw in entry.domain.lower() or kw in entry.title.lower()
-                        for kw in keywords
+                    if not matching and (
+                        not keywords
+                        or any(
+                            tok in entry.domain.lower() or tok in entry.title.lower()
+                            for tok in match_tokens
+                        )
                     ):
                         matching = list(entry.tables)
                     if matching:
@@ -183,9 +187,9 @@ def create_server(
                         norm for t in shown if (norm := normalize_table_name(t))
                     )
 
-            if active_backend is not None and keywords:
+            if active_backend is not None and match_tokens:
                 try:
-                    raw_backend = await active_backend.discover_tables(keywords, limit=20)
+                    raw_backend = await active_backend.discover_tables(match_tokens, limit=20)
                     backend_only = _filter_unambiguous_backend_duplicates(
                         raw_backend, knowledge_table_names
                     )

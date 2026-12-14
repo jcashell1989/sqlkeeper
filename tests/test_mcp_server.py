@@ -842,6 +842,37 @@ class TestColdStartAndBroadExploration:
         assert "*...and 3 more*" in out
 
     @pytest.mark.asyncio
+    async def test_discover_tables_short_or_stopword_topic_returns_matching_catalog(
+        self, tmp_path
+    ):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        store.save_active(
+            "domain_catalog",
+            "metrics",
+            "Headcount Metrics",
+            "Daily active count metrics.",
+            tables=["metrics.daily_count", "metrics.active_users"],
+        )
+        store.save_active(
+            "domain_catalog",
+            "billing",
+            "Billing Domain",
+            "Invoices and payments.",
+            tables=["billing.invoices"],
+        )
+
+        server = create_server(Config(knowledge_dir=kdir))
+
+        count_out = _extract_text(
+            await server.call_tool("discover_tables", {"question": "count"})
+        )
+        assert "Found 1 relevant tables" in count_out
+        assert "`metrics.daily_count`" in count_out
+        assert "billing.invoices" not in count_out
+        assert "No direct keyword matches" not in count_out
+
+    @pytest.mark.asyncio
     async def test_get_knowledge_broad_overview_specific_short_topics_and_domain_hints(
         self, tmp_path
     ):
