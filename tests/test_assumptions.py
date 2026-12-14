@@ -146,6 +146,38 @@ class TestExtractAssumptions:
         result = extract_assumptions("NOT VALID SQL !!!")
         assert isinstance(result.warnings, list)
 
+    def test_suppresses_system_catalog_tables_from_unknowns(self):
+        queries = [
+            "SELECT table_name FROM information_schema.tables",
+            "SELECT hypertable_name FROM timescaledb_information.hypertables",
+            "SELECT * FROM _timescaledb_catalog.hypertable",
+            "SELECT relname FROM pg_catalog.pg_class",
+            "SELECT relname FROM pg_stat_user_tables",
+            "SELECT viewname FROM pg_views",
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+            "SELECT name FROM sqlite_schema WHERE type = 'table'",
+        ]
+        for sql in queries:
+            result = extract_assumptions(sql, knowledge_tables=["sales.orders"], dialect="postgres")
+            assert result.unknowns == [], f"Unexpected unknowns for {sql}: {result.unknowns}"
+
+    def test_user_tables_overlapping_system_names_still_flagged_as_unknown(self):
+        user_queries = [
+            ("SELECT * FROM analytics.pg_metrics", "analytics.pg_metrics"),
+            ("SELECT * FROM pg_metrics", "pg_metrics"),
+            ("SELECT * FROM analytics.duckdb_tables", "analytics.duckdb_tables"),
+            ("SELECT * FROM metadata", "metadata"),
+            ("SELECT * FROM system", "system"),
+        ]
+        for sql, expected_table in user_queries:
+            result = extract_assumptions(
+                sql,
+                knowledge_tables=["sales.orders"],
+                dialect="postgres",
+            )
+            assert len(result.unknowns) == 1, f"Expected unknown for {sql}: {result.unknowns}"
+            assert expected_table in result.unknowns[0]
+
 
 class TestFormatAssumptions:
     def test_formats_basic(self):

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import sqlglot
 from sqlglot import exp
 
-from sqlkeeper.validator import extract_tables, table_matches
+from sqlkeeper.validator import extract_tables, is_system_table, table_matches
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -167,6 +167,8 @@ def extract_assumptions(
 
     # Check for tables not in knowledge (trailing path-segment match, no raw substring match)
     for table in assumptions.tables_used:
+        if is_system_table(table):
+            continue
         if not any(table_matches(table, kt) for kt in knowledge_tables):
             assumptions.unknowns.append(
                 f"Table '{table}' not found in knowledge base — verify it exists"

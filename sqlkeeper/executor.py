@@ -18,38 +18,13 @@ from sqlkeeper.backends.base import BackendAuthError, BackendError, ExecutionBac
 from sqlkeeper.validator import (
     ValidationResult,
     inject_limit,
+    is_system_table,
     table_matches,
     validate,
 )
 
 if TYPE_CHECKING:
     from sqlkeeper.config import Config
-
-_SYSTEM_SCHEMAS: frozenset[str] = frozenset(
-    {
-        "information_schema",
-        "system",
-        "pg_catalog",
-        "pg_toast",
-        "metadata",
-        "jmx",
-        "sys",
-        "sqlite_master",
-        "sqlite_temp_master",
-        "timescaledb_information",
-        "timescaledb_experimental",
-    }
-)
-
-_SYSTEM_SCHEMA_PREFIXES: tuple[str, ...] = (
-    "pg_temp_",
-    "pg_toast_temp_",
-    "_timescaledb_",
-)
-
-
-def _is_system_schema(part: str) -> bool:
-    return part in _SYSTEM_SCHEMAS or part.startswith(_SYSTEM_SCHEMA_PREFIXES)
 
 
 @dataclass
@@ -220,10 +195,9 @@ def _detect_learnings(
     """Detect undocumented tables or join patterns worth capturing in knowledge."""
     learnings: list[dict[str, Any]] = []
 
-    for table in validation.tables_referenced:
-        table_parts = [p.lower() for p in table.split(".")]
-        if any(_is_system_schema(part) for part in table_parts):
-            continue
+    user_tables = [t for t in validation.tables_referenced if not is_system_table(t)]
+
+    for table in user_tables:
         if not any(table_matches(table, kt) for kt in knowledge_tables):
             learnings.append(
                 {
@@ -236,7 +210,7 @@ def _detect_learnings(
                 }
             )
 
-    if assumptions.join_logic:
+    if assumptions.join_logic and user_tables:
         learnings.append(
             {
                 "type": "join_pattern",
@@ -244,7 +218,7 @@ def _detect_learnings(
                     f"Join pattern detected: {'; '.join(assumptions.join_logic)}. "
                     "Consider documenting this join if commonly used."
                 ),
-                "tables": list(validation.tables_referenced),
+                "tables": user_tables,
             }
         )
 
