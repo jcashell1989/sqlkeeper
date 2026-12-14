@@ -11,7 +11,7 @@ import pytest
 
 from sqlkeeper.backends import BackendError, DirectBackend
 from sqlkeeper.config import BackendConfig, Config
-from sqlkeeper.knowledge.store import KnowledgeStore
+from sqlkeeper.knowledge.store import VALID_ENTRY_TYPES, KnowledgeStore
 from sqlkeeper.mcp_server import create_server
 
 
@@ -293,6 +293,28 @@ class TestToolGatingByApprovalMode:
         )
         assert "Required filters:** `tenant_id`" in schema_out
         assert "ledger_code" not in schema_out
+
+    @pytest.mark.asyncio
+    async def test_learning_tool_schemas_advertise_entry_type_enum(self, tmp_path):
+        # Default mode -> save_learning
+        save_server = create_server(
+            Config(knowledge_dir=str(tmp_path / "k_save"), require_approval=False)
+        )
+        save_tools = {t.name: t for t in await save_server.list_tools()}
+        save_entry_type = save_tools["save_learning"].inputSchema["properties"]["entry_type"]
+        assert set(save_entry_type["enum"]) == VALID_ENTRY_TYPES
+        assert "term_mapping" in save_entry_type.get("description", "")
+        assert "gotcha" in (save_tools["save_learning"].description or "")
+
+        # Approval mode -> propose_learning
+        prop_server = create_server(
+            Config(knowledge_dir=str(tmp_path / "k_prop"), require_approval=True)
+        )
+        prop_tools = {t.name: t for t in await prop_server.list_tools()}
+        prop_entry_type = prop_tools["propose_learning"].inputSchema["properties"]["entry_type"]
+        assert set(prop_entry_type["enum"]) == VALID_ENTRY_TYPES
+        assert "join_pattern" in prop_entry_type.get("description", "")
+        assert "query_template" in (prop_tools["propose_learning"].description or "")
 
 
 class TestLiveAndKnowledgeOnlyDegradation:
