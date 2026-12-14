@@ -208,7 +208,7 @@ def create_server(
         matching_knowledge = [
             e
             for e in knowledge
-            if any(table_matches(table_name, t) for t in e.tables)
+            if any(table_matches(table_name, t) for t in [*e.tables, *e.table_rules.keys()])
         ] or knowledge[:3]
 
         backend_schema = None
@@ -257,16 +257,29 @@ def create_server(
             lines.append(f"# `{table_name}` (from Knowledge Base)")
 
         if matching_knowledge:
+            target_table = (
+                backend_schema.qualified_name
+                if backend_schema is not None and backend_schema.qualified_name
+                else table_name
+            )
             lines.append("\n## Knowledge Base Context\n")
             for entry in matching_knowledge[:3]:
                 lines.append(f"### {entry.title}")
-                if entry.partition_by:
+                p_by = list(entry.partition_by)
+                r_flt = list(entry.required_filters)
+                for rule_tbl, rule_cfg in entry.table_rules.items():
+                    if table_matches(target_table, rule_tbl):
+                        p_by.extend(rule_cfg.get("partition_by", []))
+                        r_flt.extend(rule_cfg.get("required_filters", []))
+                p_by = list(dict.fromkeys(p_by))
+                r_flt = list(dict.fromkeys(r_flt))
+                if p_by:
                     lines.append(
-                        f"- **Partitioned by:** {', '.join(f'`{p}`' for p in entry.partition_by)}"
+                        f"- **Partitioned by:** {', '.join(f'`{p}`' for p in p_by)}"
                     )
-                if entry.required_filters:
+                if r_flt:
                     lines.append(
-                        f"- **Required filters:** {', '.join(f'`{f}`' for f in entry.required_filters)}"
+                        f"- **Required filters:** {', '.join(f'`{f}`' for f in r_flt)}"
                     )
                 lines.append(entry.body[:600])
                 lines.append("")
@@ -392,6 +405,22 @@ def create_server(
                 lines.append(
                     f"Required filters: {', '.join(f'`{f}`' for f in entry.required_filters)}"
                 )
+            if entry.table_rules:
+                rule_parts: list[str] = []
+                for rule_tbl, rule_cfg in entry.table_rules.items():
+                    details: list[str] = []
+                    if rule_cfg.get("partition_by"):
+                        details.append(
+                            f"partition_by={', '.join(f'`{c}`' for c in rule_cfg['partition_by'])}"
+                        )
+                    if rule_cfg.get("required_filters"):
+                        details.append(
+                            f"required_filters={', '.join(f'`{c}`' for c in rule_cfg['required_filters'])}"
+                        )
+                    if details:
+                        rule_parts.append(f"`{rule_tbl}` ({'; '.join(details)})")
+                if rule_parts:
+                    lines.append(f"Table rules: {', '.join(rule_parts)}")
             lines.append(f"\n{entry.body[:800]}")
             lines.append("")
 
@@ -446,11 +475,14 @@ def create_server(
             tables: list[str] | None = None,
             partition_by: list[str] | None = None,
             required_filters: list[str] | None = None,
+            table_rules: dict[str, dict[str, list[str]]] | None = None,
             columns: list[str] | None = None,
         ) -> str:
             """Stage a new tribal knowledge entry in `_staging/` for human review.
 
             Approval is performed by a human via CLI (`knowledge approve`) or git PR.
+            For multi-table entries, scope partition/filter guardrails per table using
+            ``table_rules={"schema.table": {"partition_by": [...], "required_filters": [...]}}``.
             """
             try:
                 filepath = store.propose(
@@ -461,6 +493,7 @@ def create_server(
                     tables,
                     partition_by=partition_by,
                     required_filters=required_filters,
+                    table_rules=table_rules,
                     columns=columns,
                 )
             except ValueError as exc:
@@ -481,9 +514,14 @@ def create_server(
             tables: list[str] | None = None,
             partition_by: list[str] | None = None,
             required_filters: list[str] | None = None,
+            table_rules: dict[str, dict[str, list[str]]] | None = None,
             columns: list[str] | None = None,
         ) -> str:
-            """Save a new active tribal knowledge entry directly into the knowledge store."""
+            """Save a new active tribal knowledge entry directly into the knowledge store.
+
+            For multi-table entries, scope partition/filter guardrails per table using
+            ``table_rules={"schema.table": {"partition_by": [...], "required_filters": [...]}}``.
+            """
             try:
                 filepath = store.save_active(
                     entry_type,
@@ -493,6 +531,7 @@ def create_server(
                     tables,
                     partition_by=partition_by,
                     required_filters=required_filters,
+                    table_rules=table_rules,
                     columns=columns,
                 )
             except ValueError as exc:

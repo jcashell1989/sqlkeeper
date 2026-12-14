@@ -132,6 +132,168 @@ class TestToolGatingByApprovalMode:
         )
         assert "Net Revenue" in search_after
 
+    @pytest.mark.asyncio
+    async def test_save_and_propose_learning_per_table_rules_and_multi_table_rejection(
+        self, tmp_path, sqlite_dsn
+    ):
+        cfg = Config(dsn=sqlite_dsn, knowledge_dir=str(tmp_path / "k"), require_approval=False)
+        async with DirectBackend(sqlite_dsn) as backend:
+            server = create_server(cfg, backend=backend)
+
+            # Reject ambiguous entry-level partition_by on multi-table entry
+            err_out = _extract_text(
+                await server.call_tool(
+                    "save_learning",
+                    {
+                        "entry_type": "gotcha",
+                        "domain": "commerce",
+                        "title": "Ambiguous Rule",
+                        "content": "Filter orders by order_date.",
+                        "tables": ["orders", "products"],
+                        "partition_by": ["order_date"],
+                    },
+                )
+            )
+            assert "**Error:**" in err_out
+            assert "table_rules" in err_out
+
+            # Accept per-table scoped table_rules
+            ok_out = _extract_text(
+                await server.call_tool(
+                    "save_learning",
+                    {
+                        "entry_type": "gotcha",
+                        "domain": "commerce",
+                        "title": "Orders And Products",
+                        "content": "Filter orders by order_date; products is a small dimension.",
+                        "tables": ["orders", "products"],
+                        "table_rules": {"orders": {"partition_by": ["order_date"]}},
+                    },
+                )
+            )
+            assert "Saved active learning" in ok_out
+
+            # Querying products must NOT emit a false-positive warning for order_date
+            prod_out = _extract_text(
+                await server.call_tool("run_query", {"sql": "SELECT sku FROM products"})
+            )
+            assert "order_date" not in prod_out
+
+            # Querying orders without filter MUST warn on order_date
+            ord_out = _extract_text(
+                await server.call_tool("run_query", {"sql": "SELECT amount FROM orders"})
+            )
+            assert "order_date" in ord_out
+
+            # get_table_schema surfaces per-table rule only on orders, not products
+            ord_schema = _extract_text(
+                await server.call_tool("get_table_schema", {"table_name": "orders"})
+            )
+            assert "Partitioned by:** `order_date`" in ord_schema
+
+            prod_schema = _extract_text(
+                await server.call_tool("get_table_schema", {"table_name": "products"})
+            )
+            assert "Partitioned by:" not in prod_schema
+
+        # Also verify propose_learning accepts table_rules in approval mode
+        cfg_appr = Config(knowledge_dir=str(tmp_path / "k_appr"), require_approval=True)
+        server_appr = create_server(cfg_appr)
+        prop_err = _extract_text(
+            await server_appr.call_tool(
+                "propose_learning",
+                {
+                    "entry_type": "gotcha",
+                    "domain": "commerce",
+                    "title": "Ambiguous Staged Rule",
+                    "content": "Bad.",
+                    "tables": ["orders", "products"],
+                    "required_filters": ["order_date"],
+                },
+            )
+        )
+        assert "**Error:**" in prop_err
+        prop_ok = _extract_text(
+            await server_appr.call_tool(
+                "propose_learning",
+                {
+                    "entry_type": "gotcha",
+                    "domain": "commerce",
+                    "title": "Scoped Staged Rule",
+                    "content": "Good.",
+                    "tables": ["orders", "products"],
+                    "table_rules": {"orders": {"required_filters": ["order_date"]}},
+                },
+            )
+        )
+        assert "Learning staged" in prop_ok
+
+    @pytest.mark.asyncio
+    async def test_get_table_schema_includes_rule_only_entries(self, tmp_path):
+        kdir = tmp_path / "k_rule_only"
+        store = KnowledgeStore(str(kdir))
+        store.save_active(
+            "term_mapping",
+            "commerce",
+            "Orders Overview",
+            "General orders note.",
+            tables=["sales.orders"],
+        )
+        rule_only_path = kdir / "domains" / "commerce" / "2026-03-01_rule_only.md"
+        rule_only_path.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: commerce\n"
+            "status: active\n"
+            "tables: []\n"
+            "table_rules:\n"
+            "  sales.orders:\n"
+            "    required_filters:\n"
+            "      - tenant_id\n"
+            "---\n"
+            "# Orders Tenant Rule\n\n"
+            "Always filter sales.orders by tenant_id.\n"
+        )
+
+        server = create_server(Config(knowledge_dir=str(kdir)))
+        schema_out = _extract_text(
+            await server.call_tool("get_table_schema", {"table_name": "sales.orders"})
+        )
+        assert "Orders Tenant Rule" in schema_out
+        assert "Required filters:** `tenant_id`" in schema_out
+
+    @pytest.mark.asyncio
+    async def test_get_table_schema_uses_resolved_qualified_name_for_table_rules(self, tmp_path):
+        from sqlkeeper.backends.base import ColumnInfo, TableInfo
+
+        kdir = tmp_path / "k_qualified"
+        store = KnowledgeStore(str(kdir))
+        store.save_active(
+            "gotcha",
+            "commerce",
+            "Cross-schema Orders Rules",
+            "Different schemas have different filters.",
+            tables=["sales.orders", "finance.orders"],
+            table_rules={
+                "sales.orders": {"required_filters": ["tenant_id"]},
+                "finance.orders": {"required_filters": ["ledger_code"]},
+            },
+        )
+
+        mock_backend = AsyncMock()
+        mock_backend.get_table_schema.return_value = TableInfo(
+            name="orders",
+            schema="sales",
+            columns=[ColumnInfo(name="order_id", data_type="BIGINT")],
+        )
+
+        server = create_server(Config(knowledge_dir=str(kdir)), backend=mock_backend)
+        schema_out = _extract_text(
+            await server.call_tool("get_table_schema", {"table_name": "orders"})
+        )
+        assert "Required filters:** `tenant_id`" in schema_out
+        assert "ledger_code" not in schema_out
+
 
 class TestLiveAndKnowledgeOnlyDegradation:
     @pytest.mark.asyncio

@@ -247,3 +247,138 @@ class TestGuardrailMetadataAndSearchRanking:
     def test_search_empty(self, store):
         assert store.search("nonexistent") == []
         assert store.search("   ") == []
+
+    def test_multi_table_entry_level_guardrails_rejected(self, store):
+        with pytest.raises(ValueError, match="table_rules"):
+            store.save_active(
+                entry_type="gotcha",
+                domain="infra",
+                title="Beszel Stats",
+                content="Filter system_stats by created_at and stat_type.",
+                tables=["raw_beszel.system_stats", "raw_beszel.systems"],
+                required_filters=["created_at", "stat_type"],
+            )
+
+        with pytest.raises(ValueError, match="table_rules"):
+            store.propose(
+                entry_type="gotcha",
+                domain="infra",
+                title="Kuma Heartbeats",
+                content="Filter heartbeats by recorded_at.",
+                tables=["raw_kuma.heartbeats", "raw_kuma.monitors"],
+                partition_by=["recorded_at"],
+            )
+
+    def test_per_table_rules_roundtrip_and_no_false_positive_on_sibling_table(self, store):
+        staged = store.propose(
+            entry_type="gotcha",
+            domain="infra",
+            title="Beszel Stats Guardrails",
+            content="Filter system_stats by created_at and stat_type.",
+            tables=["raw_beszel.system_stats", "raw_beszel.systems"],
+            table_rules={
+                "raw_beszel.system_stats": {
+                    "partition_by": ["created_at"],
+                    "required_filters": ["stat_type"],
+                }
+            },
+        )
+        store.approve(staged)
+
+        entries = store.get(domain="infra")
+        assert len(entries) == 1
+        assert entries[0].table_rules == {
+            "raw_beszel.system_stats": {
+                "partition_by": ["created_at"],
+                "required_filters": ["stat_type"],
+            }
+        }
+
+        rules = store.get_table_rules()
+        # Querying sibling table raw_beszel.systems must NOT warn
+        a_systems = extract_assumptions(
+            "SELECT name FROM raw_beszel.systems",
+            knowledge_tables=store.get_known_tables(),
+            table_rules=rules,
+        )
+        assert a_systems.warnings == []
+
+        # Querying raw_beszel.system_stats without filters MUST warn on both columns
+        a_stats = extract_assumptions(
+            "SELECT * FROM raw_beszel.system_stats",
+            knowledge_tables=store.get_known_tables(),
+            table_rules=rules,
+        )
+        assert any("created_at" in w for w in a_stats.warnings)
+        assert any("stat_type" in w for w in a_stats.warnings)
+
+    def test_table_rules_validation_rejects_unknown_keys(self, store):
+        with pytest.raises(ValueError, match="Unsupported key"):
+            store.save_active(
+                entry_type="gotcha",
+                domain="infra",
+                title="Bad Rule Key",
+                content="Oops.",
+                table_rules={"raw_beszel.system_stats": {"bad_key": ["created_at"]}},
+            )
+
+    def test_table_rules_rejects_ambiguous_unqualified_key_across_schemas(self, store):
+        with pytest.raises(ValueError, match="Ambiguous table_rules key 'orders'"):
+            store.save_active(
+                entry_type="gotcha",
+                domain="commerce",
+                title="Cross-schema Orders",
+                content="Orders notes.",
+                tables=["sales.orders", "finance.orders"],
+                table_rules={"orders": {"required_filters": ["tenant_id"]}},
+            )
+
+        # Unqualified tables=["orders"] combined with multi-schema table_rules must not allow entry-level guardrails
+        with pytest.raises(ValueError, match="table_rules"):
+            store.save_active(
+                entry_type="gotcha",
+                domain="commerce",
+                title="Unqualified Plus Multi-Schema Rules",
+                content="Orders notes.",
+                tables=["orders"],
+                required_filters=["tenant_id"],
+                table_rules={
+                    "sales.orders": {"partition_by": ["order_date"]},
+                    "finance.orders": {"partition_by": ["posted_at"]},
+                },
+            )
+
+    @pytest.mark.parametrize("bad_top_level", [False, 0, [], ""])
+    def test_table_rules_strict_validation_rejects_falsy_malformed_top_level(
+        self, store, bad_top_level
+    ):
+        with pytest.raises(ValueError, match="table_rules must be a mapping"):
+            store.save_active(
+                entry_type="gotcha",
+                domain="commerce",
+                title="Malformed Top Level",
+                content="Bad top-level table_rules.",
+                tables=["sales.orders"],
+                table_rules=bad_top_level,  # type: ignore[arg-type]
+            )
+
+    @pytest.mark.parametrize(
+        "bad_cfg",
+        [
+            {"required_filters": 123},
+            {"required_filters": {"col": "tenant_id"}},
+            {"partition_by": [1, 2]},
+            {"partition_by": ""},
+            {},
+        ],
+    )
+    def test_table_rules_strict_validation_rejects_malformed_values(self, store, bad_cfg):
+        with pytest.raises(ValueError):
+            store.save_active(
+                entry_type="gotcha",
+                domain="commerce",
+                title="Malformed Rule Value",
+                content="Bad rule value.",
+                tables=["sales.orders"],
+                table_rules={"sales.orders": bad_cfg},
+            )
