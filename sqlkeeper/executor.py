@@ -195,9 +195,9 @@ def _detect_learnings(
     """Detect undocumented tables or join patterns worth capturing in knowledge."""
     learnings: list[dict[str, Any]] = []
 
-    for table in validation.tables_referenced:
-        if is_system_table(table):
-            continue
+    user_tables = [t for t in validation.tables_referenced if not is_system_table(t)]
+
+    for table in user_tables:
         if not any(table_matches(table, kt) for kt in knowledge_tables):
             learnings.append(
                 {
@@ -210,7 +210,7 @@ def _detect_learnings(
                 }
             )
 
-    if assumptions.join_logic:
+    if assumptions.join_logic and user_tables:
         learnings.append(
             {
                 "type": "join_pattern",
@@ -218,7 +218,7 @@ def _detect_learnings(
                     f"Join pattern detected: {'; '.join(assumptions.join_logic)}. "
                     "Consider documenting this join if commonly used."
                 ),
-                "tables": list(validation.tables_referenced),
+                "tables": user_tables,
             }
         )
 

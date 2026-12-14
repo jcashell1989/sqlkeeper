@@ -88,12 +88,17 @@ _SYSTEM_SCHEMA_PREFIXES: tuple[str, ...] = (
     "_timescaledb_",
 )
 
-_SYSTEM_UNQUALIFIED_TABLES: frozenset[str] = frozenset(
+_SQLITE_SYSTEM_TABLES: frozenset[str] = frozenset(
     {
         "sqlite_master",
         "sqlite_schema",
         "sqlite_temp_master",
         "sqlite_temp_schema",
+    }
+)
+
+_SYSTEM_UNQUALIFIED_TABLES: frozenset[str] = _SQLITE_SYSTEM_TABLES | frozenset(
+    {
         "duckdb_tables",
         "duckdb_columns",
         "duckdb_schemas",
@@ -128,13 +133,9 @@ def is_system_table(table: str) -> bool:
     if len(parts) >= 2:
         if any(is_system_schema(p) for p in parts[:-1]):
             return True
-        return parts[-1] in _SYSTEM_UNQUALIFIED_TABLES
+        return parts[-2] in ("main", "temp") and parts[-1] in _SQLITE_SYSTEM_TABLES
     rel = parts[0]
-    return (
-        rel in _SYSTEM_UNQUALIFIED_TABLES
-        or rel.startswith(_SYSTEM_UNQUALIFIED_PREFIXES)
-        or is_system_schema(rel)
-    )
+    return rel in _SYSTEM_UNQUALIFIED_TABLES or rel.startswith(_SYSTEM_UNQUALIFIED_PREFIXES)
 
 
 @dataclass

@@ -92,28 +92,41 @@ class TestCheckQueryOffline:
             "SELECT tablename FROM pg_tables",
             "SELECT name FROM sqlite_master",
             "SELECT name FROM sqlite_schema",
+            "SELECT name FROM main.sqlite_master",
+            (
+                "SELECT c.relname FROM pg_class c "
+                "JOIN pg_namespace n ON c.relnamespace = n.oid"
+            ),
         ]
         for sql in catalog_queries:
             res = check_query(sql, cfg, knowledge_tables=["sales.orders"])
             assert res.error is None
             assert res.assumptions is not None
             assert res.assumptions.unknowns == [], f"Unknowns leaked for {sql}"
-            assert not any(
-                s["type"] == "term_mapping" for s in res.suggested_learnings
-            ), f"Spurious term_mapping learning for {sql}: {res.suggested_learnings}"
+            assert res.suggested_learnings == [], (
+                f"Spurious learning suggestion for {sql}: {res.suggested_learnings}"
+            )
 
-    def test_user_schema_pg_prefixed_table_still_suggests_learning(self):
+    def test_user_tables_and_user_joins_still_suggest_learnings(self):
         cfg = Config(dialect="postgres")
-        res = check_query(
-            "SELECT * FROM analytics.pg_metrics",
+        for sql, table_name in [
+            ("SELECT * FROM analytics.pg_metrics", "analytics.pg_metrics"),
+            ("SELECT * FROM analytics.duckdb_tables", "analytics.duckdb_tables"),
+            ("SELECT * FROM metadata", "metadata"),
+        ]:
+            res = check_query(sql, cfg, knowledge_tables=["sales.orders"])
+            assert res.error is None
+            assert any(
+                s["type"] == "term_mapping" and table_name in s["suggestion"]
+                for s in res.suggested_learnings
+            ), f"Missing learning suggestion for {sql}"
+
+        join_res = check_query(
+            "SELECT o.id, c.name FROM sales.orders o JOIN sales.customers c ON o.customer_id = c.id",
             cfg,
-            knowledge_tables=["sales.orders"],
+            knowledge_tables=["sales.orders", "sales.customers"],
         )
-        assert res.error is None
-        assert any(
-            s["type"] == "term_mapping" and "analytics.pg_metrics" in s["suggestion"]
-            for s in res.suggested_learnings
-        )
+        assert any(s["type"] == "join_pattern" for s in join_res.suggested_learnings)
 
 
 class TestExecuteQuery:

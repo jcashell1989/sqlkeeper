@@ -161,14 +161,21 @@ class TestExtractAssumptions:
             result = extract_assumptions(sql, knowledge_tables=["sales.orders"], dialect="postgres")
             assert result.unknowns == [], f"Unexpected unknowns for {sql}: {result.unknowns}"
 
-    def test_user_schema_pg_prefixed_table_still_flagged_as_unknown(self):
-        result = extract_assumptions(
-            "SELECT * FROM analytics.pg_metrics",
-            knowledge_tables=["sales.orders"],
-            dialect="postgres",
-        )
-        assert len(result.unknowns) == 1
-        assert "analytics.pg_metrics" in result.unknowns[0]
+    def test_user_tables_overlapping_system_names_still_flagged_as_unknown(self):
+        user_queries = [
+            ("SELECT * FROM analytics.pg_metrics", "analytics.pg_metrics"),
+            ("SELECT * FROM analytics.duckdb_tables", "analytics.duckdb_tables"),
+            ("SELECT * FROM metadata", "metadata"),
+            ("SELECT * FROM system", "system"),
+        ]
+        for sql, expected_table in user_queries:
+            result = extract_assumptions(
+                sql,
+                knowledge_tables=["sales.orders"],
+                dialect="postgres",
+            )
+            assert len(result.unknowns) == 1, f"Expected unknown for {sql}: {result.unknowns}"
+            assert expected_table in result.unknowns[0]
 
 
 class TestFormatAssumptions:
