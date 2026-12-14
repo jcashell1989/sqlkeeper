@@ -193,3 +193,242 @@ class TestFormatAssumptions:
         text = format_assumptions_block(assumptions)
         assert "Warning" in text
         assert "order_date" in text
+
+
+class TestScopedFilterRules:
+    def test_filter_on_other_table_does_not_silence_required_filter_warning(self):
+        rules = [TableRule(table="orders", required_filters=["tenant_id"])]
+        sql = """
+        SELECT *
+        FROM orders o JOIN customers c ON o.customer_id = c.id
+        WHERE c.tenant_id = 7
+        """
+        res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
+        assert len(res.warnings) == 1
+        assert "orders" in res.warnings[0]
+        assert "tenant_id" in res.warnings[0]
+        assert len(res.filter_violations) == 1
+        assert res.filter_violations[0].table == "orders"
+        assert res.filter_violations[0].alias == "o"
+        assert res.filter_violations[0].column == "tenant_id"
+
+    def test_filter_on_target_alias_passes_for_both_partition_and_required(self):
+        rules = [
+            TableRule(
+                table="orders",
+                partition_by=["order_date"],
+                required_filters=["tenant_id"],
+            )
+        ]
+        sql = """
+        SELECT *
+        FROM orders o JOIN customers c ON o.customer_id = c.id
+        WHERE o.tenant_id = 7 AND o.order_date >= '2026-01-01'
+        """
+        res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
+        assert res.warnings == []
+        assert res.filter_violations == []
+
+    def test_partition_filter_on_other_table_still_warns(self):
+        rules = [TableRule(table="orders", partition_by=["order_date"])]
+        sql = """
+        SELECT *
+        FROM orders o JOIN shipments s ON o.id = s.order_id
+        WHERE s.order_date = '2026-03-01'
+        """
+        res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
+        assert len(res.warnings) == 1
+        assert "orders" in res.warnings[0]
+        assert "order_date" in res.warnings[0]
+
+    def test_ambiguous_unqualified_column_in_join_warns(self):
+        rules = [TableRule(table="orders", required_filters=["tenant_id"])]
+        sql = """
+        SELECT *
+        FROM orders o JOIN customers c ON o.customer_id = c.id
+        WHERE tenant_id = 7
+        """
+        res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
+        assert len(res.warnings) == 1
+        assert "ambiguous" in res.warnings[0].lower()
+        assert "o.tenant_id" in res.warnings[0]
+
+    def test_ambiguous_same_table_name_across_schemas_requires_schema_qualifier(self):
+        rules = [
+            TableRule(table="sales.orders", required_filters=["tenant_id"]),
+            TableRule(table="finance.orders", required_filters=["tenant_id"]),
+        ]
+        ambiguous_sql = """
+        SELECT *
+        FROM sales.orders
+        JOIN finance.orders ON sales.orders.id = finance.orders.id
+        WHERE orders.tenant_id = 7
+        """
+        res_ambig = extract_assumptions(ambiguous_sql, table_rules=rules, dialect="postgres")
+        assert len(res_ambig.warnings) == 2
+
+        qualified_sql = """
+        SELECT *
+        FROM sales.orders
+        JOIN finance.orders ON sales.orders.id = finance.orders.id
+        WHERE sales.orders.tenant_id = 7 AND finance.orders.tenant_id = 7
+        """
+        res_ok = extract_assumptions(qualified_sql, table_rules=rules, dialect="postgres")
+        assert res_ok.warnings == []
+
+    def test_self_join_checks_each_table_reference_independently(self):
+        rules = [TableRule(table="orders", required_filters=["tenant_id"])]
+        only_one = """
+        SELECT *
+        FROM orders o1
+        JOIN orders o2 ON o1.parent_id = o2.id
+        WHERE o1.tenant_id = 7
+        """
+        res_one = extract_assumptions(only_one, table_rules=rules, dialect="postgres")
+        assert len(res_one.warnings) == 1
+        assert "o2" in res_one.warnings[0]
+
+        both = """
+        SELECT *
+        FROM orders o1
+        JOIN orders o2 ON o1.parent_id = o2.id
+        WHERE o1.tenant_id = 7 AND o2.tenant_id = 7
+        """
+        res_both = extract_assumptions(both, table_rules=rules, dialect="postgres")
+        assert res_both.warnings == []
+
+    def test_cte_filtering_inside_outside_and_multi_use(self):
+        rules = [TableRule(table="orders", required_filters=["tenant_id"])]
+
+        # Filtered inside CTE -> passes
+        inside = """
+        WITH recent AS (
+            SELECT * FROM orders WHERE tenant_id = 7
+        )
+        SELECT * FROM recent
+        """
+        assert extract_assumptions(inside, table_rules=rules, dialect="postgres").warnings == []
+
+        # Filtered in sole outer consumer via pass-through projection -> passes
+        outside_ok = """
+        WITH recent AS (
+            SELECT id, tenant_id AS tid FROM orders
+        )
+        SELECT * FROM recent WHERE tid = 7
+        """
+        assert extract_assumptions(outside_ok, table_rules=rules, dialect="postgres").warnings == []
+
+        # Outer filter on customer.tenant_id instead of orders.tenant_id inside CTE -> warns
+        wrong_lineage = """
+        WITH joined AS (
+            SELECT o.id, c.tenant_id
+            FROM orders o JOIN customers c ON o.customer_id = c.id
+        )
+        SELECT * FROM joined WHERE tenant_id = 7
+        """
+        res_wrong = extract_assumptions(wrong_lineage, table_rules=rules, dialect="postgres")
+        assert len(res_wrong.warnings) == 1
+        assert "orders" in res_wrong.warnings[0]
+
+        # CTE used twice, only one consumer filters -> warns
+        partial_multi = """
+        WITH all_orders AS (SELECT * FROM orders)
+        SELECT *
+        FROM all_orders a1
+        JOIN all_orders a2 ON a1.id = a2.id
+        WHERE a1.tenant_id = 7
+        """
+        res_partial = extract_assumptions(partial_multi, table_rules=rules, dialect="postgres")
+        assert len(res_partial.warnings) == 1
+
+        # CTE with LIMIT blocks outer pushdown -> warns
+        with_limit = """
+        WITH sample_orders AS (SELECT * FROM orders LIMIT 100)
+        SELECT * FROM sample_orders WHERE tenant_id = 7
+        """
+        res_limit = extract_assumptions(with_limit, table_rules=rules, dialect="postgres")
+        assert len(res_limit.warnings) == 1
+
+    def test_nested_subqueries_derived_tables_and_union(self):
+        rules = [TableRule(table="orders", required_filters=["tenant_id"])]
+
+        # Inner subquery filter must NOT silence outer orders reference
+        inner_only = """
+        SELECT * FROM orders o_outer
+        WHERE o_outer.customer_id IN (
+            SELECT o_inner.customer_id FROM orders o_inner WHERE o_inner.tenant_id = 7
+        )
+        """
+        res_inner = extract_assumptions(inner_only, table_rules=rules, dialect="postgres")
+        assert len(res_inner.warnings) == 1
+        assert "o_outer" in res_inner.warnings[0]
+
+        # Unfiltered nested subquery warns even when outer table is filtered
+        unfiltered_sub = """
+        SELECT * FROM customers c
+        WHERE c.tenant_id = 7
+          AND c.id IN (SELECT o.customer_id FROM orders o)
+        """
+        res_sub = extract_assumptions(unfiltered_sub, table_rules=rules, dialect="postgres")
+        assert len(res_sub.warnings) == 1
+        assert "orders" in res_sub.warnings[0]
+
+        # Derived table filtered by outer consumer passes
+        derived_ok = "SELECT * FROM (SELECT * FROM orders) sub WHERE sub.tenant_id = 7"
+        assert extract_assumptions(derived_ok, table_rules=rules, dialect="postgres").warnings == []
+
+        # Correlated EXISTS referencing outer alias passes
+        corr_ok = """
+        SELECT * FROM orders o
+        WHERE EXISTS (SELECT 1 FROM tenants t WHERE t.id = o.tenant_id AND t.active = true)
+        """
+        assert extract_assumptions(corr_ok, table_rules=rules, dialect="postgres").warnings == []
+
+        # UNION ALL with one unfiltered branch warns
+        union_bad = """
+        SELECT * FROM orders WHERE tenant_id = 7
+        UNION ALL
+        SELECT * FROM orders
+        """
+        res_union = extract_assumptions(union_bad, table_rules=rules, dialect="postgres")
+        assert len(res_union.warnings) == 1
+
+        union_ok = """
+        SELECT * FROM orders WHERE tenant_id = 7
+        UNION ALL
+        SELECT * FROM orders WHERE tenant_id = 8
+        """
+        assert extract_assumptions(union_ok, table_rules=rules, dialect="postgres").warnings == []
+
+    def test_join_on_semantics_and_cross_table_equality(self):
+        rules = [TableRule(table="orders", required_filters=["tenant_id"])]
+
+        # Explicit literal filter in INNER JOIN ON passes
+        inner_on = """
+        SELECT * FROM customers c
+        JOIN orders o ON c.id = o.customer_id AND o.tenant_id = 7
+        """
+        assert extract_assumptions(inner_on, table_rules=rules, dialect="postgres").warnings == []
+
+        # Explicit filter in LEFT JOIN ON for the right (joined) table passes
+        left_right = """
+        SELECT * FROM customers c
+        LEFT JOIN orders o ON c.id = o.customer_id AND o.tenant_id = 7
+        """
+        assert extract_assumptions(left_right, table_rules=rules, dialect="postgres").warnings == []
+
+        # Filter in LEFT JOIN ON for the left (preserved) table does NOT filter scanned rows -> warns
+        left_preserved = """
+        SELECT * FROM orders o
+        LEFT JOIN customers c ON o.customer_id = c.id AND o.tenant_id = 7
+        """
+        res_lp = extract_assumptions(left_preserved, table_rules=rules, dialect="postgres")
+        assert len(res_lp.warnings) == 1
+
+        # Bare cross-table column equality ON o.tenant_id = c.tenant_id is not a tenant filter -> warns
+        bare_eq = """
+        SELECT * FROM orders o
+        JOIN customers c ON o.tenant_id = c.tenant_id
+        """
+        res_eq = extract_assumptions(bare_eq, table_rules=rules, dialect="postgres")
+        assert len(res_eq.warnings) == 1
