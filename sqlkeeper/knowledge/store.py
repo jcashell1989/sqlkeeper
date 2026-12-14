@@ -6,12 +6,21 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
 from sqlkeeper.assumptions import TableRule, rules_from_entries
 from sqlkeeper.validator import normalize_table_name, table_matches
+
+EntryType = Literal[
+    "term_mapping",
+    "join_pattern",
+    "query_template",
+    "gotcha",
+    "column_semantic",
+    "domain_catalog",
+]
 
 VALID_ENTRY_TYPES: frozenset[str] = frozenset(
     {
