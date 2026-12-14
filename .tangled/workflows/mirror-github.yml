@@ -30,6 +30,13 @@ steps:
         exit 1
       fi
 
+      UID_NUM="$(id -u)"
+      GID_NUM="$(id -g)"
+      mkdir -p /etc /root
+      if ! grep -q "^[^:]*:[^:]*:${UID_NUM}:" /etc/passwd 2>/dev/null; then
+        echo "root:x:${UID_NUM}:${GID_NUM}:root:/root:/bin/sh" >> /etc/passwd
+      fi
+
       TMPDIR="$(mktemp -d)"
       trap 'rm -rf "$TMPDIR"' EXIT
 
