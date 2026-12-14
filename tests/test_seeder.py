@@ -271,6 +271,83 @@ class TestSeedIdempotencyAndGuardrails:
         a2 = extract_assumptions("SELECT * FROM commerce.dim_customers", table_rules=rules)
         assert any("tenant_id" in w for w in a2.warnings)
 
+    def test_dbt_seed_deduplicates_manifest_and_unqualified_yaml_and_sources(self, tmp_path):
+        dbt_dir = tmp_path / "dbt_project"
+        (dbt_dir / "target").mkdir(parents=True)
+        (dbt_dir / "models" / "staging").mkdir(parents=True)
+        knowledge_dir = tmp_path / "knowledge"
+
+        manifest = {
+            "nodes": {
+                "model.homelab.stg_forgejo_repositories": {
+                    "resource_type": "model",
+                    "schema": "staging",
+                    "name": "stg_forgejo_repositories",
+                    "fqn": ["homelab", "staging", "stg_forgejo_repositories"],
+                    "description": "Cleaned Forgejo repos",
+                    "config": {"materialized": "view"},
+                    "columns": {
+                        "repository_id": {"name": "repository_id", "data_type": "bigint"},
+                    },
+                }
+            },
+            "sources": {
+                "source.homelab.raw_forgejo.repositories": {
+                    "resource_type": "source",
+                    "source_name": "raw_forgejo",
+                    "schema": "raw_forgejo",
+                    "name": "repositories",
+                    "fqn": ["homelab", "staging", "raw_forgejo", "repositories"],
+                    "description": "Raw Forgejo repositories",
+                }
+            },
+        }
+        (dbt_dir / "target" / "manifest.json").write_text(json.dumps(manifest))
+
+        # Model YAML omits config.schema (configured in dbt_project.yml)
+        (dbt_dir / "models" / "staging" / "_staging.yml").write_text(
+            """
+            version: 2
+            models:
+              - name: stg_forgejo_repositories
+                meta:
+                  required_filters: [is_archived]
+                columns:
+                  - name: repository_id
+                    description: Repo primary key
+            """
+        )
+        # Source YAML lives under models/staging/
+        (dbt_dir / "models" / "staging" / "_sources.yml").write_text(
+            """
+            version: 2
+            sources:
+              - name: raw_forgejo
+                schema: raw_forgejo
+                tables:
+                  - name: repositories
+                    description: Raw Forgejo repositories
+            """
+        )
+
+        count = seed_from_dbt(str(dbt_dir), str(knowledge_dir))
+        assert count == 2
+
+        store = KnowledgeStore(str(knowledge_dir))
+        by_domain = {e.domain: e for e in store.get()}
+        assert set(by_domain) == {"staging", "raw_forgejo"}
+        assert by_domain["staging"].tables == ["staging.stg_forgejo_repositories"]
+        assert by_domain["raw_forgejo"].tables == ["raw_forgejo.repositories"]
+
+        # YAML metadata (required_filters) merged onto the qualified manifest table
+        rules = store.get_table_rules()
+        assumptions = extract_assumptions(
+            "SELECT * FROM staging.stg_forgejo_repositories",
+            knowledge_tables=store.get_known_tables(),
+            table_rules=rules,
+        )
+        assert any("is_archived" in w for w in assumptions.warnings)
+
     def test_sqlmesh_seed_enriches_existing_catalog_idempotently(self, tmp_path):
         schema_dir = tmp_path / "schema" / "sales"
         sqlmesh_dir = tmp_path / "sqlmesh" / "models" / "sales"

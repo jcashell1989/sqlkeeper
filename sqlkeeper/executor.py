@@ -30,13 +30,26 @@ _SYSTEM_SCHEMAS: frozenset[str] = frozenset(
         "information_schema",
         "system",
         "pg_catalog",
+        "pg_toast",
         "metadata",
         "jmx",
         "sys",
         "sqlite_master",
         "sqlite_temp_master",
+        "timescaledb_information",
+        "timescaledb_experimental",
     }
 )
+
+_SYSTEM_SCHEMA_PREFIXES: tuple[str, ...] = (
+    "pg_temp_",
+    "pg_toast_temp_",
+    "_timescaledb_",
+)
+
+
+def _is_system_schema(part: str) -> bool:
+    return part in _SYSTEM_SCHEMAS or part.startswith(_SYSTEM_SCHEMA_PREFIXES)
 
 
 @dataclass
@@ -132,8 +145,12 @@ async def execute_query(
         config.max_limit,
     )
     validation = checked.validation
-    if validation and validation.has_limit and validation.limit_value is not None:
-        fetch_max = min(validation.limit_value, config.max_limit)
+    if validation and validation.has_limit:
+        if validation.limit_value is not None:
+            fetch_max = min(validation.limit_value, config.max_limit)
+        else:
+            # Non-numeric outer limit (e.g. Postgres `LIMIT ALL`) is clamped to max_limit by inject_limit.
+            fetch_max = config.max_limit
     else:
         fetch_max = effective_limit
 
@@ -205,7 +222,7 @@ def _detect_learnings(
 
     for table in validation.tables_referenced:
         table_parts = [p.lower() for p in table.split(".")]
-        if any(part in _SYSTEM_SCHEMAS for part in table_parts):
+        if any(_is_system_schema(part) for part in table_parts):
             continue
         if not any(table_matches(table, kt) for kt in knowledge_tables):
             learnings.append(
@@ -236,10 +253,19 @@ def _detect_learnings(
 
 def _format_db_error(error: str) -> str:
     """Surface database errors cleanly."""
-    if "TABLE_NOT_FOUND" in error or ("Table" in error and "does not exist" in error):
-        return f"Table not found. {error}"
-    if "COLUMN_NOT_FOUND" in error or "no such column" in error.lower():
+    lower = error.lower()
+    if (
+        "column_not_found" in lower
+        or "no such column" in lower
+        or ("column" in lower and "does not exist" in lower)
+    ):
         return f"Column not found. {error}"
-    if "PERMISSION_DENIED" in error or "permission denied" in error.lower():
+    if (
+        "table_not_found" in lower
+        or ("table" in lower and "does not exist" in lower)
+        or ("relation" in lower and "does not exist" in lower)
+    ):
+        return f"Table not found. {error}"
+    if "permission_denied" in lower or "permission denied" in lower:
         return f"Permission denied. {error}"
     return error

@@ -34,8 +34,22 @@ _SYSTEM_SCHEMAS: frozenset[str] = frozenset(
         "performance_schema",
         "sqlite_temp_master",
         "temp",
+        "timescaledb_information",
+        "timescaledb_experimental",
     }
 )
+
+_SYSTEM_SCHEMA_PREFIXES: tuple[str, ...] = (
+    "pg_temp_",
+    "pg_toast_temp_",
+    "_timescaledb_",
+)
+
+
+def _is_system_schema(schema: str) -> bool:
+    """Return True for built-in database or TimescaleDB internal/extension schemas."""
+    lowered = schema.lower()
+    return lowered in _SYSTEM_SCHEMAS or lowered.startswith(_SYSTEM_SCHEMA_PREFIXES)
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -340,7 +354,7 @@ class DirectBackend(ExecutionBackend):
             schemas = [""]
 
         for schema in schemas:
-            if schema and schema.lower() in _SYSTEM_SCHEMAS:
+            if schema and _is_system_schema(schema):
                 continue
 
             schema_arg = schema or None
