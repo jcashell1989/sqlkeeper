@@ -344,8 +344,10 @@ class DirectBackend(ExecutionBackend):
                     )
             if self.read_only:
                 engine_url_str = engine.url.render_as_string(hide_password=False)
+                # For a pre-built injected Engine, self.connect_args were NOT passed to
+                # create_engine(); inspect only the engine's own URL to classify memory vs file.
                 is_memory_sqlite = engine_scheme == "sqlite" and _is_in_memory_sqlite_dsn(
-                    engine_url_str, self.connect_args
+                    engine_url_str, None
                 )
                 self._attach_readonly_listeners(
                     engine, engine_scheme, is_memory_sqlite=is_memory_sqlite
@@ -604,6 +606,7 @@ class DirectBackend(ExecutionBackend):
         # StaticPool shares a single underlying DBAPI connection across threads (e.g.
         # sqlite:///:memory:). Serialize executions across ALL backends sharing the same
         # pool/engine so concurrent progress handlers cannot overwrite or clear each other.
+        is_injected_engine = not self._owns_engine and isinstance(engine, Engine)
         engine_url_str = (
             engine.url.render_as_string(hide_password=False)
             if isinstance(engine, Engine)
@@ -611,7 +614,9 @@ class DirectBackend(ExecutionBackend):
         )
         use_shared_lock = scheme == "sqlite" and (
             isinstance(getattr(engine, "pool", None), StaticPool)
-            or _is_in_memory_sqlite_dsn(engine_url_str, self.connect_args)
+            or _is_in_memory_sqlite_dsn(
+                engine_url_str, None if is_injected_engine else self.connect_args
+            )
         )
         exec_guard = _get_sqlite_shared_lock(engine) if use_shared_lock else nullcontext()
 

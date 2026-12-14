@@ -671,9 +671,19 @@ def _extract_correlated_exists_filters(
     expr = child_scope.expression
     if not isinstance(expr, exp.Select):
         return {}, set()
-    # An ungrouped aggregate query (e.g. `EXISTS (SELECT COUNT(*) WHERE o.tenant = 1)`)
-    # ALWAYS returns 1 row regardless of the WHERE predicate -> never filters the outer query!
-    if expr.args.get("group") is None and expr.find(exp.AggFunc) is not None:
+    # An aggregate or grouping-set query that can emit a grand-total row even when zero
+    # input rows match WHERE (e.g. `SELECT COUNT(*)`, `GROUP BY ()`, `GROUPING SETS (())`,
+    # `ROLLUP`, `CUBE`) never guarantees filtering of the outer query!
+    group = expr.args.get("group")
+    if group is not None and (
+        group.args.get("grouping_sets")
+        or group.args.get("cube")
+        or group.args.get("rollup")
+        or not group.expressions
+        or any(isinstance(g, exp.Tuple) and not g.expressions for g in group.expressions)
+    ):
+        return {}, set()
+    if expr.find(exp.AggFunc) is not None and group is None:
         return {}, set()
     where = expr.args.get("where")
     if where is None:
@@ -714,6 +724,15 @@ def _extract_correlated_exists_filters(
                 return {}
             left_anc = _resolve_ancestor_cols(node.this)
             right_anc = _resolve_ancestor_cols(node.expression)
+            # Reject comparisons against correlated scalar subqueries (e.g. `o.tenant = (SELECT o.tenant)`)
+            if left_anc and _expr_has_correlated_subquery(
+                node.expression, ancestor_scope, left_anc
+            ):
+                left_anc = set()
+            if right_anc and _expr_has_correlated_subquery(
+                node.this, ancestor_scope, right_anc
+            ):
+                right_anc = set()
             # Reject self-comparisons like `EXISTS (SELECT 1 WHERE o.tenant = o.tenant)`
             self_cmp = left_anc & right_anc
             candidates = (left_anc | right_anc) - self_cmp
@@ -723,6 +742,17 @@ def _extract_correlated_exists_filters(
             target_anc = _resolve_ancestor_cols(node.this)
             low_e = node.args.get("low")
             high_e = node.args.get("high")
+            if target_anc and (
+                (
+                    isinstance(low_e, exp.Expression)
+                    and _expr_has_correlated_subquery(low_e, ancestor_scope, target_anc)
+                )
+                or (
+                    isinstance(high_e, exp.Expression)
+                    and _expr_has_correlated_subquery(high_e, ancestor_scope, target_anc)
+                )
+            ):
+                return {}
             bound_anc = (
                 (_resolve_ancestor_cols(low_e) if isinstance(low_e, exp.Expression) else set())
                 | (_resolve_ancestor_cols(high_e) if isinstance(high_e, exp.Expression) else set())
@@ -738,6 +768,10 @@ def _extract_correlated_exists_filters(
                 return {}
             taut: set[tuple[str, str]] = set()
             for item in node.expressions or []:
+                if target_anc and _expr_has_correlated_subquery(
+                    item, ancestor_scope, target_anc
+                ):
+                    return {}
                 taut.update(target_anc & _resolve_ancestor_cols(item))
             candidates = target_anc - taut
         else:
@@ -1052,14 +1086,23 @@ def _all_union_branches_same_single_table_star(union_scope: Scope) -> bool:
     return canonical_table is not None
 
 
-def _is_setop_by_name(expr: exp.Expression) -> bool:
-    """Return True if any set operation in the union chain aligns columns BY NAME (DuckDB)."""
-    cur: exp.Expression | None = expr
-    while isinstance(cur, exp.SetOperation):
-        if cur.args.get("by_name"):
-            return True
-        cur = cur.this
-    return False
+def _setop_alignment_mode(expr: exp.Expression) -> str:
+    """Classify a set-operation chain as ``'by_name'``, ``'positional'``, or ``'mixed'``."""
+    modes: set[bool] = set()
+    stack: list[exp.Expression] = [expr]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, exp.SetOperation):
+            modes.add(bool(cur.args.get("by_name")))
+            if isinstance(cur.this, exp.SetOperation):
+                stack.append(cur.this)
+            if isinstance(cur.expression, exp.SetOperation):
+                stack.append(cur.expression)
+    if modes == {True}:
+        return "by_name"
+    if modes == {False}:
+        return "positional"
+    return "mixed"
 
 
 def _resolve_union_branch_output_names(
@@ -1073,9 +1116,14 @@ def _resolve_union_branch_output_names(
         branch_scope, source_key, col_name_lower
     )
     union_alias_cols = _explicit_alias_columns(union_scope.expression.parent)
+    alignment = _setop_alignment_mode(union_scope.expression)
 
-    # DuckDB `UNION [ALL] BY NAME` aligns columns by output column name rather than ordinal.
-    if _is_setop_by_name(union_scope.expression):
+    # Mixed BY NAME + positional set-operation chains have dialect-specific alignment -> stay safe
+    if alignment == "mixed":
+        return [], []
+
+    # Pure DuckDB `UNION [ALL] BY NAME` aligns columns by output column name rather than ordinal.
+    if alignment == "by_name":
         if union_alias_cols:
             # Explicit positional alias list over BY NAME union has uncertain alignment
             return [], []

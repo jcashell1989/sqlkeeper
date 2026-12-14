@@ -515,7 +515,20 @@ class TestDirectBackendReadOnlySessions:
         finally:
             injected.dispose()
 
-        # 3. Conflicting backend scheme between DSN and injected engine is rejected
+        # 3. Injected engine created without `uri=true` in its own URL must NOT be misclassified
+        #    as in-memory just because DirectBackend received `connect_args={"uri": True}`.
+        file_like_engine = create_engine("sqlite:///file:memdb?mode=memory")
+        try:
+            DirectBackend(
+                engine=file_like_engine,
+                connect_args={"uri": True},
+                read_only=True,
+            )
+            assert len(list(file_like_engine.pool.dispatch.checkout.listeners)) >= 1
+        finally:
+            file_like_engine.dispose()
+
+        # 4. Conflicting backend scheme between DSN and injected engine is rejected
         sqlite_mem = create_engine("sqlite:///:memory:")
         try:
             with pytest.raises(ValueError, match="Conflicting DSN scheme"):

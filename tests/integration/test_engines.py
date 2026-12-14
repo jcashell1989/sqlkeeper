@@ -342,7 +342,12 @@ class TestTrinoIntegration:
                             await cleanup.execute(f"DROP SCHEMA IF EXISTS {sch}", max_rows=10)
                         except Exception as exc:
                             cleanup_errors.append(f"DROP SCHEMA {sch}: {exc}")
-            if cleanup_errors and primary_exc is None:
-                raise AssertionError(
-                    "Trino integration test cleanup failed: " + "; ".join(cleanup_errors)
+            if cleanup_errors:
+                cleanup_msg = "Trino integration test cleanup failed: " + "; ".join(
+                    cleanup_errors
                 )
+                if primary_exc is not None:
+                    if hasattr(primary_exc, "add_note"):
+                        primary_exc.add_note(cleanup_msg)
+                else:
+                    raise AssertionError(cleanup_msg)

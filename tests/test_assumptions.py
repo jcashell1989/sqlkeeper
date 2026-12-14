@@ -448,7 +448,9 @@ class TestScopedFilterRules:
             "SELECT * FROM orders WHERE (tenant = 1 OR TRUE) = TRUE",
             "SELECT * FROM orders o WHERE o.tenant = (SELECT o.tenant)",
             "SELECT * FROM orders o WHERE EXISTS (SELECT 1 WHERE o.tenant = o.tenant)",
+            "SELECT * FROM orders o WHERE EXISTS (SELECT 1 WHERE o.tenant = (SELECT o.tenant))",
             "SELECT * FROM orders o WHERE EXISTS (SELECT COUNT(*) WHERE o.tenant = 1)",
+            "SELECT * FROM orders o WHERE EXISTS (SELECT COUNT(*) WHERE o.tenant = 1 GROUP BY ())",
         ):
             res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
             assert len(res.filter_violations) == 1, f"Expected violation for: {sql}"
@@ -553,6 +555,25 @@ class TestScopedFilterRules:
                 union_by_name_right, table_rules=rules, dialect="duckdb"
             ).filter_violations
             == []
+        )
+
+        # Mixed UNION ALL BY NAME + positional UNION ALL must NOT propagate BY NAME alignment
+        mixed_union = """
+        SELECT * FROM (
+            SELECT 0 AS tenant, 0 AS id
+            UNION ALL BY NAME
+            SELECT 0 AS tenant, 0 AS id
+            UNION ALL
+            SELECT id, tenant FROM orders
+        ) u WHERE tenant = 1
+        """
+        assert (
+            len(
+                extract_assumptions(
+                    mixed_union, table_rules=rules, dialect="duckdb"
+                ).filter_violations
+            )
+            == 1
         )
 
         # DuckDB SELECT * REPLACE / EXCLUDE / RENAME
