@@ -454,3 +454,232 @@ class TestMcpProxyPassthroughOnServer:
             assert "analytics" in out
             q_out = _extract_text(await server.call_tool("run_query", {"sql": "SELECT 1"}))
             assert "**1 rows**" in q_out
+
+
+class TestCleanTruncationAndCatalogSubsections:
+    @pytest.mark.asyncio
+    async def test_get_knowledge_truncates_on_clean_line_boundary_and_supports_full(self, tmp_path):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        rows = [
+            f"| `col_{i:02d}` | `text` | Description for column number {i:02d} in staging catalog |"
+            for i in range(30)
+        ]
+        body = (
+            "## dbt Models (2)\n\n"
+            "### `staging.stg_monitors`\n"
+            "Monitors staging view.\n\n"
+            "| Column | Type | Description |\n"
+            "|--------|------|-------------|\n"
+            + "\n".join(rows)
+        )
+        store.save_active(
+            "domain_catalog",
+            "staging",
+            "Staging Domain",
+            body,
+            tables=["staging.stg_monitors", "staging.stg_heartbeats"],
+        )
+
+        server = create_server(Config(knowledge_dir=kdir))
+
+        truncated_out = _extract_text(
+            await server.call_tool("get_knowledge", {"topic": "staging"})
+        )
+        assert "truncated:" in truncated_out
+        assert "omitted" in truncated_out
+        assert 'full=True' in truncated_out
+        # Every rendered Markdown table row must be complete (no mid-row slice)
+        for line in truncated_out.splitlines():
+            if line.lstrip().startswith("|"):
+                assert line.rstrip().endswith("|"), f"Broken mid-row Markdown table line: {line!r}"
+
+        # full=True returns the entire body with no truncation notice
+        full_out = _extract_text(
+            await server.call_tool("get_knowledge", {"topic": "staging", "full": True})
+        )
+        assert "truncated:" not in full_out
+        assert "`col_29`" in full_out
+
+    @pytest.mark.asyncio
+    async def test_get_table_schema_extracts_matching_domain_catalog_subsection(self, tmp_path):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        # Put a large unrelated first table (> 800 chars) before the target table
+        filler_rows = "\n".join(
+            f"| `alpha_col_{i:02d}` | `bigint` | Filler description for alpha column {i:02d} |"
+            for i in range(20)
+        )
+        body = (
+            "## dbt Models (2)\n\n"
+            "### `staging.stg_alpha`\n"
+            "Unrelated alpha model.\n\n"
+            "| Column | Type | Description |\n"
+            "|--------|------|-------------|\n"
+            f"{filler_rows}\n\n"
+            "### `staging.stg_target`\n"
+            "Target model tribal context that must not be crowded out.\n\n"
+            "| Column | Type | Description |\n"
+            "|--------|------|-------------|\n"
+            "| `target_id` | `bigint` | Primary key for target |\n"
+            "| `status` | `text` | Current lifecycle status |\n"
+        )
+        store.save_active(
+            "domain_catalog",
+            "staging",
+            "Staging Domain",
+            body,
+            tables=["staging.stg_alpha", "staging.stg_target"],
+        )
+
+        server = create_server(Config(knowledge_dir=kdir))
+        schema_out = _extract_text(
+            await server.call_tool("get_table_schema", {"table_name": "staging.stg_target"})
+        )
+        assert "Target model tribal context that must not be crowded out." in schema_out
+        assert "`target_id`" in schema_out
+        assert "stg_alpha" not in schema_out
+        assert "alpha_col_00" not in schema_out
+        assert "truncated:" not in schema_out
+
+    @pytest.mark.asyncio
+    async def test_get_table_schema_truncates_long_entry_cleanly_with_notice(self, tmp_path):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        long_rows = "\n".join(
+            f"| `metric_{i:02d}` | `double` | Detailed metric explanation line {i:02d} |"
+            for i in range(25)
+        )
+        body = (
+            "Detailed table notes.\n\n"
+            "| Column | Type | Description |\n"
+            "|--------|------|-------------|\n"
+            f"{long_rows}"
+        )
+        store.save_active(
+            "column_semantic",
+            "analytics",
+            "Metrics Columns",
+            body,
+            tables=["analytics.metrics"],
+        )
+
+        server = create_server(Config(knowledge_dir=kdir))
+        schema_out = _extract_text(
+            await server.call_tool("get_table_schema", {"table_name": "analytics.metrics"})
+        )
+        assert "truncated:" in schema_out
+        assert "omitted" in schema_out
+        for line in schema_out.splitlines():
+            if line.lstrip().startswith("|"):
+                assert line.rstrip().endswith("|"), f"Broken mid-row Markdown table line: {line!r}"
+
+    def test_truncate_markdown_edge_cases(self):
+        from sqlkeeper.mcp_server import _truncate_markdown
+
+        # 1. Oversized first Markdown table row is omitted rather than sliced mid-row
+        huge_header = "| " + " | ".join(f"col_{i:03d}" for i in range(100)) + " |"
+        huge_table = f"{huge_header}\n|---|---|\n| 1 | 2 |"
+        res_huge = _truncate_markdown(huge_table, 120)
+        assert "| col_000" not in res_huge
+        assert "3 more lines" in res_huge
+        assert f"{len(huge_table)} chars omitted" in res_huge
+
+        # 2. Tilde and 4-backtick fences are closed with matching fence markers
+        tilde_doc = "Intro\n~~~sql\n" + "\n".join(f"SELECT {i};" for i in range(40)) + "\n~~~"
+        res_tilde = _truncate_markdown(tilde_doc, 100)
+        assert "\n~~~\n\n*... (truncated:" in res_tilde
+
+        four_bt_doc = "Intro\n````markdown\n" + "\n".join(f"line {i}" for i in range(40)) + "\n````"
+        res_four_bt = _truncate_markdown(four_bt_doc, 100)
+        assert "\n````\n\n*... (truncated:" in res_four_bt
+
+        # 3. Oversized single-line prose cuts on a word boundary with exact char count
+        prose = " ".join(f"word{i:02d}" for i in range(40))
+        res_prose = _truncate_markdown(prose, 50)
+        prefix = res_prose.split("...\n\n")[0]
+        assert len(prefix) <= 50
+        expected_omitted = len(prose) - len(prefix)
+        assert f"{expected_omitted} chars omitted" in res_prose
+
+        # 4. Lone table header (including single-column or no outer pipes) does not survive
+        single_col = "| Column |\n|--------|\n| " + ("x" * 100) + " |"
+        res_single = _truncate_markdown(single_col, 25)
+        assert "| Column |" not in res_single
+        assert "3 more lines" in res_single
+
+        no_outer_pipe = "ColA | ColB\n--- | ---\n" + ("a" * 80) + " | " + ("b" * 80)
+        res_nopipe = _truncate_markdown(no_outer_pipe, 25)
+        assert "ColA | ColB" not in res_nopipe
+        assert "3 more lines" in res_nopipe
+
+    @pytest.mark.asyncio
+    async def test_catalog_subsection_ignores_fenced_headings_and_merges_repeated_sections(
+        self, tmp_path
+    ):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        body = (
+            "<!-- sqlkeeper:section:schema:start -->\n"
+            "## Schema Tables\n\n"
+            "### `sales.orders`\n"
+            "Schema DDL note.\n"
+            "```markdown\n"
+            "### Example Heading Inside Fence\n"
+            "```\n"
+            "Always exclude cancelled orders.\n"
+            "<!-- sqlkeeper:section:schema:end -->\n\n"
+            "<!-- sqlkeeper:section:dbt:start -->\n"
+            "## dbt Models\n\n"
+            "### `sales.orders`\n"
+            "dbt model description for orders.\n"
+            "~~~\n"
+            "### Another Fenced Heading\n"
+            "~~~\n"
+            "Partitioned by order_date.\n"
+            "<!-- sqlkeeper:section:dbt:end -->\n\n"
+            "### `sales.other`\n"
+            "Unrelated table.\n"
+        )
+        store.save_active(
+            "domain_catalog",
+            "sales",
+            "Sales Domain",
+            body,
+            tables=["sales.orders", "sales.other"],
+        )
+
+        server = create_server(Config(knowledge_dir=kdir))
+        schema_out = _extract_text(
+            await server.call_tool("get_table_schema", {"table_name": "sales.orders"})
+        )
+        assert "Always exclude cancelled orders." in schema_out
+        assert "dbt model description for orders." in schema_out
+        assert "Partitioned by order_date." in schema_out
+        assert "sales.other" not in schema_out
+
+    @pytest.mark.asyncio
+    async def test_get_knowledge_exact_title_prioritized_beyond_ten_entries(self, tmp_path):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        for i in range(12):
+            store.save_active(
+                "gotcha",
+                "sales",
+                f"Orders Note {i:02d}",
+                f"Note {i:02d} about sales.orders.",
+                tables=["sales.orders"],
+            )
+        store.save_active(
+            "gotcha",
+            "sales",
+            "sales.orders",
+            "Target full entry body text.",
+            tables=["other.unrelated"],
+        )
+
+        server = create_server(Config(knowledge_dir=kdir))
+        out = _extract_text(
+            await server.call_tool("get_knowledge", {"topic": "sales.orders", "full": True})
+        )
+        assert "Target full entry body text." in out
