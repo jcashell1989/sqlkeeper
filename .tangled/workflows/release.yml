@@ -1,0 +1,56 @@
+when:
+  - event: ["push"]
+    tag: ["v*"]
+
+engine: "nixery"
+
+dependencies:
+  nixpkgs:
+    - python3
+    - uv
+    - ruff
+    - git
+
+steps:
+  - name: "Verify release tag matches package version"
+    command: |
+      set -euo pipefail
+      TAG="$(git describe --tags --exact-match HEAD)"
+      python3 scripts/verify_release_tag.py "$TAG"
+
+  - name: "Install dependencies (including DuckDB)"
+    command: |
+      uv sync --frozen --extra duckdb
+
+  - name: "Lint and run test suite"
+    command: |
+      ruff check .
+      uv run pytest -rs
+
+  - name: "Build and validate distribution artifacts"
+    command: |
+      set -euo pipefail
+      rm -rf dist
+      uv build
+      uvx twine check dist/*
+
+  - name: "Smoke-test wheel in clean environment outside checkout"
+    command: |
+      set -euo pipefail
+      WHEEL="$(ls -1 "$(pwd)"/dist/sqlkeeper-*.whl | head -n 1)"
+      TMPDIR="$(mktemp -d)"
+      trap 'rm -rf "$TMPDIR"' EXIT
+      cd "$TMPDIR"
+      python3 -c "import sqlite3; c=sqlite3.connect('demo.db'); c.execute('CREATE TABLE orders (id INT, total REAL)'); c.execute('INSERT INTO orders VALUES (1, 42.5)'); c.commit(); c.close()"
+      uvx --from "$WHEEL" sqlkeeper --dialect postgres check "SELECT * FROM sales.orders" --json
+      uvx --from "$WHEEL" sqlkeeper --dsn "sqlite:///$TMPDIR/demo.db" query "SELECT id, total FROM orders"
+
+  - name: "Publish distribution to PyPI"
+    command: |
+      set +x
+      set -euo pipefail
+      if [ -z "${UV_PUBLISH_TOKEN:-}" ]; then
+        echo "Error: UV_PUBLISH_TOKEN secret is not configured in Tangled Spindle." >&2
+        exit 1
+      fi
+      uv publish dist/*
