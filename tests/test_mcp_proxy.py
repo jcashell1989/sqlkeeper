@@ -5,9 +5,11 @@ from __future__ import annotations
 import sys
 import textwrap
 from contextlib import asynccontextmanager
+from typing import Annotated
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic import Field
 
 from sqlkeeper.assumptions import TableRule, extract_assumptions
 from sqlkeeper.backends import BackendError, create_backend
@@ -307,3 +309,128 @@ class TestMcpProxyHttpAndFallback:
                 assert [c.name for c in schema.columns] == ["event_id"]
 
             assert client_closed is True
+
+    @pytest.mark.asyncio
+    async def test_real_local_streamable_http_server_discovery_forwarding_errors_and_cleanup(
+        self,
+    ):
+        import asyncio
+        import json
+        import socket
+
+        import uvicorn
+        from mcp.server.mcpserver import MCPServer
+
+        upstream = MCPServer("local-http-upstream")
+        received_calls: list[tuple[str, dict]] = []
+
+        @upstream.tool()
+        def execute_query(query: str) -> str:
+            """Execute read-only SQL."""
+            received_calls.append(("execute_query", {"query": query}))
+            if "information_schema.tables" in query.lower():
+                return json.dumps([{"table_schema": "sales", "table_name": "orders"}])
+            if "broken_sql" in query.lower():
+                raise ValueError("upstream syntax failure")
+            return json.dumps({"columns": ["val"], "rows": [[99]]})
+
+        @upstream.tool()
+        def list_catalogs(
+            pattern: Annotated[str, Field(description="Glob filter for catalog names")],
+            include_system: bool = False,
+            max_results: Annotated[int, Field(ge=1, le=50)] = 10,
+        ) -> str:
+            """List available catalogs matching a pattern."""
+            args = {
+                "pattern": pattern,
+                "include_system": include_system,
+                "max_results": max_results,
+            }
+            received_calls.append(("list_catalogs", args))
+            return json.dumps({"matched": [f"{pattern}_cat"], "args": args})
+
+        @upstream.tool()
+        def failing_meta(reason: str) -> str:
+            """Always fails to test upstream error propagation."""
+            raise RuntimeError(f"boom: {reason}")
+
+        @upstream.tool()
+        def drop_table(table_name: str) -> str:
+            """Dangerous unlisted tool."""
+            return f"dropped {table_name}"
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.listen(5)
+
+        app = upstream.streamable_http_app(streamable_http_path="/mcp")
+        uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        uv_server = uvicorn.Server(uv_cfg)
+        server_task = asyncio.create_task(uv_server.serve(sockets=[sock]))
+
+        try:
+            for _ in range(100):
+                if uv_server.started:
+                    break
+                await asyncio.sleep(0.05)
+            assert uv_server.started, "Local Streamable HTTP MCP server failed to start"
+
+            backend = McpProxyBackend(
+                BackendConfig(
+                    type="mcp_proxy",
+                    url=f"http://127.0.0.1:{port}/mcp",
+                    preset="mcp-trino",
+                    passthrough_tools=["list_catalogs", "failing_meta"],
+                )
+            )
+            async with backend:
+                assert backend.is_connected is True
+                assert backend.resolved_query_tool == ("execute_query", "query")
+
+                # Discovery preserves allowlisted tools and hides unlisted drop_table
+                pt_tools = {t.name: t for t in backend.get_passthrough_tools()}
+                assert set(pt_tools.keys()) == {"list_catalogs", "failing_meta"}
+                assert "drop_table" not in pt_tools
+
+                # Upstream input schema preserved with required fields and constraints
+                cat_schema = pt_tools["list_catalogs"].input_schema
+                assert "pattern" in cat_schema.get("required", [])
+                assert cat_schema["properties"]["max_results"]["minimum"] == 1
+                assert cat_schema["properties"]["max_results"]["maximum"] == 50
+
+                # Argument forwarding over Streamable HTTP
+                pt_out = await backend.call_passthrough_tool(
+                    "list_catalogs",
+                    {"pattern": "prod", "include_system": True, "max_results": 5},
+                )
+                parsed = json.loads(pt_out)
+                assert parsed["matched"] == ["prod_cat"]
+                assert parsed["args"] == {
+                    "pattern": "prod",
+                    "include_system": True,
+                    "max_results": 5,
+                }
+
+                # Query execution + INFORMATION_SCHEMA discovery over Streamable HTTP
+                exec_res = await backend.execute("SELECT 99 AS val", max_rows=10)
+                assert exec_res.columns == ["val"]
+                assert exec_res.rows == [[99]]
+
+                tables = await backend.list_tables()
+                assert [t.full_name for t in tables] == ["sales.orders"]
+
+                # Upstream tool errors propagate as BackendError
+                with pytest.raises(BackendError):
+                    await backend.call_passthrough_tool("failing_meta", {"reason": "test"})
+
+                with pytest.raises(BackendError):
+                    await backend.execute("SELECT broken_sql", max_rows=10)
+
+            # Session cleanup
+            assert backend.is_connected is False
+            assert backend.upstream_tool_names == []
+        finally:
+            uv_server.should_exit = True
+            await asyncio.wait_for(server_task, timeout=10.0)
+            sock.close()

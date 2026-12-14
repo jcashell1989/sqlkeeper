@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -9,6 +10,9 @@ from typing import Annotated, Any
 
 from loguru import logger
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.tools.base import Tool as ServerTool
+from mcp.server.mcpserver.utilities.func_metadata import func_metadata
+from mcp.types import Tool as MCPTool
 from pydantic import Field
 
 from sqlkeeper.backends import (
@@ -105,7 +109,7 @@ def create_server(
                 continue
             if tool_name in state["registered_passthrough"]:
                 continue
-            _register_passthrough_tool(mcp, tool_name, _get_backend)
+            _register_passthrough_tool(mcp, upstream_tool, _get_backend)
             state["registered_passthrough"].add(tool_name)
 
     async def _get_backend() -> ExecutionBackend | None:
@@ -832,25 +836,70 @@ def create_server(
     return mcp
 
 
+class _PassthroughServerTool(ServerTool):
+    """MCPServer Tool that preserves an upstream tool's JSON Schema and native argument shape."""
+
+    async def run(
+        self,
+        arguments: dict[str, Any],
+        context: Any = None,
+        convert_result: bool = False,
+    ) -> Any:
+        raw_args = dict(arguments or {})
+        props = self.parameters.get("properties") if isinstance(self.parameters, dict) else {}
+        if (
+            isinstance(props, dict)
+            and "arguments" not in props
+            and set(raw_args.keys()) == {"arguments"}
+            and isinstance(raw_args["arguments"], dict)
+        ):
+            result: Any = (
+                f"**Error:** Passthrough tool '{self.name}' now exposes its upstream input schema "
+                "and accepts its native top-level parameters directly instead of the legacy "
+                '`{"arguments": {...}}` wrapper. Pass the upstream tool\'s parameters at the top level.'
+            )
+        else:
+            result = await self.fn(raw_args)
+        if convert_result:
+            return self.fn_metadata.convert_result(result)
+        return result
+
+
 def _register_passthrough_tool(
     mcp: MCPServer,
-    upstream_tool_name: str,
+    upstream_tool: MCPTool,
     get_backend_fn: Any,
 ) -> None:
-    async def _passthrough(arguments: dict[str, Any] | None = None) -> str:
+    upstream_tool_name = upstream_tool.name
+    upstream_schema = getattr(upstream_tool, "input_schema", None)
+    if not isinstance(upstream_schema, dict) or not upstream_schema:
+        upstream_schema = {"type": "object", "properties": {}}
+    else:
+        upstream_schema = copy.deepcopy(upstream_schema)
+
+    async def _passthrough(arguments: dict[str, Any]) -> str:
         active = await get_backend_fn()
         if not isinstance(active, McpProxyBackend):
             return f"**Error:** Passthrough tool '{upstream_tool_name}' requires an McpProxyBackend."
         try:
-            return await active.call_passthrough_tool(upstream_tool_name, arguments or {})
+            return await active.call_passthrough_tool(upstream_tool_name, arguments)
         except (BackendAuthError, BackendError) as exc:
             return f"**Error:** {exc}"
 
-    mcp.add_tool(
-        _passthrough,
+    tool = _PassthroughServerTool(
+        fn=_passthrough,
         name=upstream_tool_name,
-        description=f"Allowlisted upstream MCP read-only tool '{upstream_tool_name}'.",
+        title=getattr(upstream_tool, "title", None),
+        description=(
+            upstream_tool.description
+            or f"Allowlisted upstream MCP read-only tool '{upstream_tool_name}'."
+        ),
+        parameters=upstream_schema,
+        fn_metadata=func_metadata(_passthrough, structured_output=False),
+        is_async=True,
+        annotations=getattr(upstream_tool, "annotations", None),
     )
+    mcp._tool_manager._tools[upstream_tool_name] = tool
 
 
 _MD_SUBSECTION_RE = re.compile(r"^###\s+`?([^`]+?)`?\s*$")
