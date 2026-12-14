@@ -25,6 +25,10 @@ class PassthroughConflictError(BackendError):
     """Raised when passthrough_tools exposes the upstream SQL execution tool."""
 
 
+class BackendTimeoutError(BackendError):
+    """Raised when a query exceeds the configured execution timeout and is cancelled."""
+
+
 @dataclass
 class ColumnInfo:
     name: str

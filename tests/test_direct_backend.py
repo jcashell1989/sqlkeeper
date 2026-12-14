@@ -549,3 +549,161 @@ class TestDirectBackendReadOnlySessions:
         with pytest.raises(BackendError, match="Failed to enable PostgreSQL read-only session"):
             _apply_postgres_readonly(failing_conn)
         failing_conn.rollback.assert_called_once()
+
+
+class TestDirectBackendQueryTimeouts:
+    @pytest.mark.asyncio
+    async def test_sqlite_slow_query_cancelled_without_affecting_unrelated_or_subsequent_queries(
+        self, sqlite_db
+    ):
+        import asyncio
+        import time
+
+        from sqlkeeper.backends import BackendTimeoutError
+
+        slow_sql = (
+            "WITH RECURSIVE cnt(x) AS ("
+            "SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000"
+            ") SELECT count(*) FROM cnt"
+        )
+
+        async with DirectBackend(sqlite_db, query_timeout_seconds=0.15) as backend:
+            t0 = time.monotonic()
+            # Run a slow query and an unrelated fast query concurrently
+            slow_task = asyncio.create_task(backend.execute(slow_sql, max_rows=10))
+            fast_task = asyncio.create_task(
+                backend.execute("SELECT count(*) FROM orders", max_rows=10)
+            )
+
+            fast_res = await fast_task
+            assert fast_res.rows == [[5]]
+
+            with pytest.raises(BackendTimeoutError, match="timed out.*SQLite"):
+                await slow_task
+
+            elapsed = time.monotonic() - t0
+            assert elapsed < 3.0, f"Slow SQLite query was not cancelled promptly ({elapsed:.2f}s)"
+
+            # Subsequent query on the same backend succeeds cleanly
+            after = await backend.execute("SELECT order_id FROM orders ORDER BY order_id", max_rows=2)
+            assert after.rows == [[101], [102]]
+
+    @pytest.mark.asyncio
+    async def test_duckdb_slow_query_cancelled_and_subsequent_query_succeeds(self):
+        import asyncio
+        import time
+
+        pytest.importorskip("duckdb")
+        from sqlkeeper.backends import BackendTimeoutError
+
+        slow_sql = "SELECT count(*) FROM range(50000000) t1, range(50000000) t2"
+
+        async with DirectBackend("duckdb:///:memory:", query_timeout_seconds=0.15) as backend:
+            t0 = time.monotonic()
+            slow_task = asyncio.create_task(backend.execute(slow_sql, max_rows=10))
+            fast_task = asyncio.create_task(backend.execute("SELECT 42 AS answer", max_rows=10))
+
+            fast_res = await fast_task
+            assert fast_res.rows == [[42]]
+
+            with pytest.raises(BackendTimeoutError, match="timed out.*DuckDB"):
+                await slow_task
+
+            assert time.monotonic() - t0 < 3.0
+
+            after = await backend.execute("SELECT 99 AS ok", max_rows=10)
+            assert after.rows == [[99]]
+
+    @pytest.mark.asyncio
+    async def test_postgres_sets_local_statement_timeout_and_maps_cancel_error(self):
+        from sqlkeeper.backends import BackendTimeoutError
+
+        executed_sql: list[str] = []
+
+        mock_conn = MagicMock()
+
+        def _fake_execute(stmt):
+            sql_text = str(stmt)
+            executed_sql.append(sql_text)
+            if "pg_sleep" in sql_text:
+                raise RuntimeError("canceling statement due to statement timeout (SQLSTATE 57014)")
+            res = MagicMock()
+            res.returns_rows = True
+            res.keys.return_value = ["ok"]
+            res.fetchmany.return_value = [(1,)]
+            return res
+
+        mock_conn.execute.side_effect = _fake_execute
+        mock_conn.__enter__.return_value = mock_conn
+        mock_conn.__exit__.return_value = None
+
+        mock_engine = MagicMock()
+        mock_engine.connect.return_value = mock_conn
+
+        backend = DirectBackend(
+            dsn="postgresql+psycopg://u:p@localhost/db",
+            engine=mock_engine,
+            query_timeout_seconds=0.25,
+        )
+        with pytest.raises(BackendTimeoutError, match="timed out.*PostgreSQL"):
+            await backend.execute("SELECT pg_sleep(10)", max_rows=10)
+
+        assert any("SET LOCAL statement_timeout = 250" in s for s in executed_sql)
+
+        # Subsequent query succeeds
+        ok = await backend.execute("SELECT 1 AS ok", max_rows=10)
+        assert ok.rows == [[1]]
+
+    def test_trino_dbapi_cursor_cancelled_on_timeout_and_next_query_succeeds(self):
+        import threading
+        import time
+
+        from sqlkeeper.backends import BackendTimeoutError
+
+        cancelled_event = threading.Event()
+        cancel_calls = 0
+
+        class FakeTrinoCursor:
+            description = (("val",),)
+
+            def execute(self, sql):
+                if "SLOW" in sql:
+                    # Wait until cancel() fires
+                    cancelled_event.wait(timeout=5.0)
+                    raise RuntimeError("Query was cancelled")
+                self._rows = [(7,)]
+
+            def fetchmany(self, n):
+                return self._rows[:n]
+
+            def cancel(self):
+                nonlocal cancel_calls
+                cancel_calls += 1
+                cancelled_event.set()
+
+            def close(self):
+                pass
+
+        class FakeTrinoConn:
+            def cursor(self):
+                return FakeTrinoCursor()
+
+        backend = DirectBackend(
+            dsn="trino://user@localhost:8080/iceberg",
+            engine=MagicMock(),
+            query_timeout_seconds=0.1,
+        )
+        t0 = time.monotonic()
+        with pytest.raises(BackendTimeoutError, match="timed out.*Trino"):
+            backend._execute_trino_dbapi_with_timeout(
+                FakeTrinoConn(), "SELECT SLOW", max_rows=10, timeout=0.1
+            )
+        assert cancel_calls == 1
+        assert time.monotonic() - t0 < 2.0
+
+        cols, rows, trunc = backend._execute_trino_dbapi_with_timeout(
+            FakeTrinoConn(), "SELECT 7", max_rows=10, timeout=2.0
+        )
+        assert cols == ["val"]
+        assert rows == [[7]]
+        assert trunc is False

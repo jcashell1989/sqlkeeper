@@ -53,6 +53,9 @@ require_approval: false
 | `SQLKEEPER_KNOWLEDGE_DIR` | `<repo root>/.sqlkeeper` | Directory storing git-backed markdown knowledge files. |
 | `SQLKEEPER_DEFAULT_LIMIT` | `100` | Outer `LIMIT` injected when a query omits one. |
 | `SQLKEEPER_MAX_LIMIT` | `10000` | Hard ceiling for outer `LIMIT` clamping. |
+| `SQLKEEPER_QUERY_TIMEOUT` | `30` | Direct query execution timeout in seconds (`0` disables timeout). |
+| `SQLKEEPER_READ_ONLY` | `true` | Enable database-level read-only sessions in `DirectBackend` where supported. |
+| `SQLKEEPER_FILTER_ENFORCEMENT` | `warn` | Knowledge filter rule policy: `warn` (default) or `block`. |
 | `SQLKEEPER_REQUIRE_APPROVAL` | `false` | Stage agent learnings in `_staging/` for human CLI/git review. |
 | `SQLKEEPER_CATALOG` | none | Default catalog name for multi-catalog engines (e.g., Trino). |
 | `SQLKEEPER_BACKEND` | auto-detected | `direct` or `mcp_proxy`. |

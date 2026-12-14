@@ -290,3 +290,17 @@ class TestLegacyTrinoFallback:
 
         monkeypatch.setenv("SQLKEEPER_READ_ONLY", "true")
         assert load_config(str(cfg_file)).backend.read_only is True
+
+    def test_query_timeout_defaults_yaml_env_and_validation(self, tmp_path, monkeypatch):
+        assert Config().query_timeout_seconds == 30.0
+        assert Config(query_timeout_seconds=0).query_timeout_seconds is None
+
+        cfg_file = tmp_path / "sqlkeeper.yaml"
+        cfg_file.write_text(yaml.safe_dump({"query_timeout_seconds": 12.5}))
+        assert load_config(str(cfg_file)).query_timeout_seconds == 12.5
+
+        monkeypatch.setenv("SQLKEEPER_QUERY_TIMEOUT", "5")
+        assert load_config(str(cfg_file)).query_timeout_seconds == 5.0
+
+        with pytest.raises(ValueError, match="query_timeout_seconds"):
+            Config(query_timeout_seconds=-1)

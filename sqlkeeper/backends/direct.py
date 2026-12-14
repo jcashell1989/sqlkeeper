@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -11,13 +12,14 @@ from urllib.parse import parse_qs, unquote, urlparse
 import anyio
 from loguru import logger
 from sqlalchemy import create_engine, event, inspect, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import StaticPool
 
 from sqlkeeper.backends.base import (
     BackendAuthError,
     BackendError,
     BackendExecutionResult,
+    BackendTimeoutError,
     ColumnInfo,
     ExecutionBackend,
     TableInfo,
@@ -176,6 +178,22 @@ def _is_auth_failure(exc: Exception) -> bool:
     )
 
 
+def _is_timeout_failure(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    cls_name = type(exc).__name__.lower()
+    return (
+        "statement timeout" in msg
+        or "canceling statement due to statement timeout" in msg
+        or "57014" in msg
+        or "querycanceled" in cls_name
+        or "interruptexception" in cls_name
+        or "exceeded maximum time" in msg
+        or "query was canceled" in msg
+        or "query was cancelled" in msg
+        or ("interrupted" in msg and "sqlite" in cls_name + msg)
+    )
+
+
 class DirectBackend(ExecutionBackend):
     """Direct SQL execution backend supporting SQLite, native DuckDB, and SQLAlchemy 2.0.
 
@@ -194,17 +212,27 @@ class DirectBackend(ExecutionBackend):
         cache_ttl_seconds: float = 300.0,
         engine: Engine | None = None,
         read_only: bool = True,
+        query_timeout_seconds: float | None = 30.0,
     ):
         if not dsn and engine is None:
             raise BackendError(
                 "No database DSN configured. Provide a DSN (e.g. sqlite:///app.db, "
                 "duckdb:///analytics.duckdb, postgresql://...) or configure an MCP proxy backend."
             )
+        if query_timeout_seconds is not None:
+            query_timeout_seconds = float(query_timeout_seconds)
+            if query_timeout_seconds < 0:
+                raise ValueError(
+                    f"query_timeout_seconds must be non-negative, got {query_timeout_seconds}"
+                )
+            if query_timeout_seconds == 0:
+                query_timeout_seconds = None
         self.dsn = dsn
         self.catalog = catalog or _infer_catalog_from_dsn(dsn)
         self.connect_args = dict(connect_args or {})
         self.cache_ttl_seconds = cache_ttl_seconds
         self.read_only = bool(read_only)
+        self.query_timeout_seconds = query_timeout_seconds
 
         self._lock = threading.Lock()
         self._engine: Engine | None = engine
@@ -266,6 +294,14 @@ class DirectBackend(ExecutionBackend):
             else:
                 kwargs["pool_pre_ping"] = True
 
+            if scheme in ("trino", "presto") and self.query_timeout_seconds is not None:
+                sess_props = dict(c_args.get("session_properties") or {})
+                sess_props.setdefault(
+                    "query_max_execution_time",
+                    f"{max(1, math.ceil(self.query_timeout_seconds))}s",
+                )
+                c_args["session_properties"] = sess_props
+
             if c_args:
                 kwargs["connect_args"] = c_args
 
@@ -321,11 +357,34 @@ class DirectBackend(ExecutionBackend):
             return self._execute_duckdb(sql, max_rows, start)
         return self._execute_sqlalchemy(sql, max_rows, start)
 
+    def _effective_scheme(self) -> str:
+        if self.dsn and "://" in self.dsn:
+            return self.dsn.split("://", 1)[0].split("+", 1)[0].lower()
+        if self._engine is not None and getattr(self._engine, "dialect", None) is not None:
+            return str(getattr(self._engine.dialect, "name", "")).lower()
+        return ""
+
     def _execute_duckdb(
         self, sql: str, max_rows: int, start: float
     ) -> BackendExecutionResult:
         conn = self._get_duckdb_conn()
         cur = conn.cursor()
+        timeout = self.query_timeout_seconds
+        timed_out = threading.Event()
+        timer: threading.Timer | None = None
+        if timeout is not None and hasattr(cur, "interrupt"):
+
+            def _cancel_duckdb() -> None:
+                timed_out.set()
+                try:
+                    cur.interrupt()
+                except Exception:
+                    pass
+
+            timer = threading.Timer(timeout, _cancel_duckdb)
+            timer.daemon = True
+            timer.start()
+
         try:
             cur.execute(sql)
             if cur.description:
@@ -338,10 +397,18 @@ class DirectBackend(ExecutionBackend):
                 rows = []
                 truncated = False
         except Exception as exc:
+            if timed_out.is_set() or _is_timeout_failure(exc):
+                raise BackendTimeoutError(
+                    f"Query timed out after {timeout:g}s and was cancelled by DuckDB."
+                    if timeout is not None
+                    else f"DuckDB query timed out: {exc}"
+                ) from exc
             if _is_auth_failure(exc):
                 raise BackendAuthError(str(exc)) from exc
             raise BackendError(f"DuckDB query failed: {exc}") from exc
         finally:
+            if timer is not None:
+                timer.cancel()
             try:
                 cur.close()
             except Exception:
@@ -356,23 +423,150 @@ class DirectBackend(ExecutionBackend):
             execution_time_ms=elapsed_ms,
         )
 
+    def _execute_trino_dbapi_with_timeout(
+        self,
+        raw_conn: Any,
+        sql: str,
+        max_rows: int,
+        timeout: float,
+    ) -> tuple[list[str], list[list[Any]], bool]:
+        cur = raw_conn.cursor()
+        timed_out = threading.Event()
+
+        def _cancel_trino() -> None:
+            timed_out.set()
+            try:
+                cur.cancel()
+            except Exception:
+                pass
+
+        timer = threading.Timer(timeout, _cancel_trino)
+        timer.daemon = True
+        timer.start()
+        try:
+            cur.execute(sql)
+            if cur.description:
+                columns = [desc[0] for desc in cur.description]
+                fetched = cur.fetchmany(max_rows + 1)
+                truncated = len(fetched) > max_rows
+                rows = [list(r) for r in fetched[:max_rows]]
+            else:
+                columns = []
+                rows = []
+                truncated = False
+            if timed_out.is_set():
+                raise BackendTimeoutError(
+                    f"Query timed out after {timeout:g}s and was cancelled on Trino."
+                )
+            return columns, rows, truncated
+        except BackendTimeoutError:
+            raise
+        except Exception as exc:
+            if timed_out.is_set() or _is_timeout_failure(exc):
+                raise BackendTimeoutError(
+                    f"Query timed out after {timeout:g}s and was cancelled on Trino."
+                ) from exc
+            raise
+        finally:
+            timer.cancel()
+            try:
+                cur.close()
+            except Exception:
+                pass
+
     def _execute_sqlalchemy(
         self, sql: str, max_rows: int, start: float
     ) -> BackendExecutionResult:
         engine = self._get_engine()
+        scheme = self._effective_scheme()
+        timeout = self.query_timeout_seconds
+        sqlite_timed_out = False
+        raw_sqlite_conn: Any = None
+
         try:
             with engine.connect() as conn:
-                result = conn.execute(text(sql))
-                if result.returns_rows:
-                    columns = list(result.keys())
-                    fetched = result.fetchmany(max_rows + 1)
-                    truncated = len(fetched) > max_rows
-                    rows = [list(r) for r in fetched[:max_rows]]
-                else:
-                    columns = []
-                    rows = []
-                    truncated = False
+                if timeout is not None and scheme == "sqlite":
+                    raw_conn = getattr(
+                        getattr(conn, "connection", None), "dbapi_connection", None
+                    )
+                    if raw_conn is not None and hasattr(raw_conn, "set_progress_handler"):
+                        raw_sqlite_conn = raw_conn
+                        deadline = time.monotonic() + timeout
+
+                        def _sqlite_progress() -> int:
+                            nonlocal sqlite_timed_out
+                            if time.monotonic() >= deadline:
+                                sqlite_timed_out = True
+                                return 1
+                            return 0
+
+                        raw_sqlite_conn.set_progress_handler(_sqlite_progress, 1000)
+
+                elif timeout is not None and scheme in ("postgres", "postgresql"):
+                    timeout_ms = max(1, round(timeout * 1000))
+                    conn.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
+
+                elif (
+                    timeout is not None
+                    and scheme in ("trino", "presto")
+                    and isinstance(conn, Connection)
+                ):
+                    raw_conn = getattr(
+                        getattr(conn, "connection", None), "dbapi_connection", None
+                    )
+                    if raw_conn is not None and callable(getattr(raw_conn, "cursor", None)):
+                        probe_cur = raw_conn.cursor()
+                        has_cancel = callable(getattr(probe_cur, "cancel", None))
+                        try:
+                            probe_cur.close()
+                        except Exception:
+                            pass
+                        if has_cancel:
+                            columns, rows, truncated = self._execute_trino_dbapi_with_timeout(
+                                raw_conn, sql, max_rows, timeout
+                            )
+                            elapsed_ms = int((time.monotonic() - start) * 1000)
+                            return BackendExecutionResult(
+                                columns=columns,
+                                rows=rows,
+                                row_count=len(rows),
+                                truncated=truncated,
+                                execution_time_ms=elapsed_ms,
+                            )
+
+                try:
+                    result = conn.execute(text(sql))
+                    if result.returns_rows:
+                        columns = list(result.keys())
+                        fetched = result.fetchmany(max_rows + 1)
+                        truncated = len(fetched) > max_rows
+                        rows = [list(r) for r in fetched[:max_rows]]
+                    else:
+                        columns = []
+                        rows = []
+                        truncated = False
+                finally:
+                    if raw_sqlite_conn is not None:
+                        try:
+                            raw_sqlite_conn.set_progress_handler(None, 0)
+                        except Exception:
+                            pass
+        except BackendTimeoutError:
+            raise
         except Exception as exc:
+            if sqlite_timed_out or (timeout is not None and _is_timeout_failure(exc)):
+                engine_label = {
+                    "sqlite": "SQLite",
+                    "postgres": "PostgreSQL",
+                    "postgresql": "PostgreSQL",
+                    "trino": "Trino",
+                    "presto": "Presto",
+                }.get(scheme, "the database")
+                raise BackendTimeoutError(
+                    f"Query timed out after {timeout:g}s and was cancelled by {engine_label}."
+                    if timeout is not None
+                    else f"Query timed out: {exc}"
+                ) from exc
             if _is_auth_failure(exc):
                 raise BackendAuthError(str(exc)) from exc
             raise BackendError(f"Query execution failed: {exc}") from exc

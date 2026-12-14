@@ -19,6 +19,15 @@ In addition to `sqlglot` AST validation, `DirectBackend` enables database-level 
 - **Unsupported drivers (Trino, Snowflake, BigQuery, MySQL, etc.):** Do not have automatic driver-level session enforcement in `DirectBackend`; they rely on `sqlglot` AST validation plus least-privilege database roles.
 - **Database permissions & fail-closed behavior:** Always grant `sqlkeeper` a read-only database user/role as defense-in-depth (mandatory for engines without session read-only enforcement). On supported engines, if a requested read-only protection cannot be enabled or verified, `DirectBackend` fails closed with a `BackendError` instead of silently falling back to a writable session.
 
+### Query Timeouts & Cancellation
+
+`DirectBackend` enforces a configurable execution timeout (default **`30` seconds** via `query_timeout_seconds` in `sqlkeeper.yaml` or `SQLKEEPER_QUERY_TIMEOUT`; set to `0` to disable) and cancels database work when the timeout expires:
+
+- **SQLite:** Installs a per-connection progress handler (`set_progress_handler`) that interrupts the running SQLite VM when the deadline passes and resets cleanly in `finally`, leaving other connections and subsequent queries unaffected.
+- **DuckDB:** Runs each query on an isolated child cursor (`conn.cursor()`) and calls `cursor.interrupt()` from a timer when the timeout expires without interrupting concurrent cursors.
+- **PostgreSQL:** Executes transaction-scoped `SET LOCAL statement_timeout = <ms>` before each query so PostgreSQL cancels slow queries server-side (`57014`) and automatically resets at transaction end.
+- **Trino:** Configures the `query_max_execution_time` session property and cancels the running Trino cursor via `cursor.cancel()` on timeout, stopping server-side execution without affecting unrelated queries.
+
 ### SQLite (Zero Extras)
 
 ```yaml
