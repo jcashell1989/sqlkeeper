@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -281,7 +282,18 @@ def create_server(
                     lines.append(
                         f"- **Required filters:** {', '.join(f'`{f}`' for f in r_flt)}"
                     )
-                lines.append(entry.body[:600])
+                body_to_render = entry.body
+                if entry.entry_type == "domain_catalog":
+                    subsection = _extract_table_subsection(entry.body, table_name)
+                    if subsection is not None:
+                        body_to_render = subsection
+                lines.append(
+                    _truncate_markdown(
+                        body_to_render,
+                        600,
+                        inspect_hint=f'call `get_knowledge("{entry.title}", full=True)` for full entry',
+                    )
+                )
                 lines.append("")
 
         return "\n".join(lines).rstrip()
@@ -380,8 +392,11 @@ def create_server(
         return "\n".join(lines)
 
     @mcp.tool()
-    async def get_knowledge(topic: str) -> str:
-        """Search accumulated tribal knowledge about tables, joins, gotchas, and terms."""
+    async def get_knowledge(topic: str, full: bool = False) -> str:
+        """Search accumulated tribal knowledge about tables, joins, gotchas, and terms.
+
+        Pass ``full=True`` to return full entry bodies without truncation.
+        """
         results = store.search(topic)
         if not results:
             return (
@@ -421,8 +436,21 @@ def create_server(
                         rule_parts.append(f"`{rule_tbl}` ({'; '.join(details)})")
                 if rule_parts:
                     lines.append(f"Table rules: {', '.join(rule_parts)}")
-            lines.append(f"\n{entry.body[:800]}")
+            if full:
+                rendered_body = entry.body.rstrip()
+            else:
+                hint = (
+                    f'call `get_knowledge("{entry.title}", full=True)` or '
+                    '`get_table_schema("<table_name>")` for full details'
+                    if entry.entry_type == "domain_catalog"
+                    else f'call `get_knowledge("{entry.title}", full=True)` for full details'
+                )
+                rendered_body = _truncate_markdown(entry.body, 800, inspect_hint=hint)
+            lines.append(f"\n{rendered_body}")
             lines.append("")
+
+        if len(results) > 10:
+            lines.append(f"*... ({len(results) - 10} more matching entries not shown)*")
 
         return "\n".join(lines).rstrip()
 
@@ -598,6 +626,130 @@ def _register_passthrough_tool(
         name=upstream_tool_name,
         description=f"Allowlisted upstream MCP read-only tool '{upstream_tool_name}'.",
     )
+
+
+_MD_SUBSECTION_RE = re.compile(r"^###\s+`?([^`]+?)`?\s*$")
+_MD_HEADING_STOP_RE = re.compile(r"^#{1,3}\s+")
+_MD_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+
+def _extract_table_subsection(body: str, table_name: str) -> str | None:
+    """Extract only the ``### `<table>` `` subsection(s) matching ``table_name`` from a catalog."""
+    lines = body.splitlines()
+    sections: list[str] = []
+    capturing = False
+    current: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        sub_match = _MD_SUBSECTION_RE.match(stripped)
+        if sub_match:
+            if capturing and current:
+                sections.append("\n".join(current).rstrip())
+                current = []
+            heading_table = sub_match.group(1).strip()
+            capturing = table_matches(table_name, heading_table)
+            if capturing:
+                current.append(line)
+            continue
+
+        if capturing:
+            if (
+                _MD_HEADING_STOP_RE.match(stripped)
+                or stripped.startswith("<!-- sqlkeeper:section:")
+            ):
+                if current:
+                    sections.append("\n".join(current).rstrip())
+                    current = []
+                capturing = False
+                continue
+            current.append(line)
+
+    if capturing and current:
+        sections.append("\n".join(current).rstrip())
+
+    if not sections:
+        return None
+    return "\n\n".join(s for s in sections if s).strip()
+
+
+def _truncate_markdown(
+    body: str,
+    max_chars: int,
+    *,
+    inspect_hint: str | None = None,
+) -> str:
+    """Truncate Markdown on a clean line boundary without splitting table rows."""
+    text = body.rstrip()
+    if len(text) <= max_chars:
+        return text
+
+    lines = text.splitlines()
+    kept: list[str] = []
+    total_chars = 0
+
+    for line in lines:
+        addition = len(line) + (1 if kept else 0)
+        if kept and total_chars + addition > max_chars:
+            break
+        if not kept and len(line) > max_chars:
+            cut = line[:max_chars]
+            last_space = cut.rfind(" ")
+            if last_space > max_chars // 2:
+                cut = cut[:last_space]
+            cut = cut.rstrip()
+            omitted_chars = max(len(text) - len(cut), 1)
+            omitted_lines = max(len(lines) - 1, 0)
+            hint_part = f" — {inspect_hint}" if inspect_hint else ""
+            if omitted_lines > 0:
+                unit = "line" if omitted_lines == 1 else "lines"
+                stats = f"{omitted_lines} more {unit}, {omitted_chars} chars omitted"
+            else:
+                stats = f"{omitted_chars} chars omitted"
+            return f"{cut}...\n\n*... (truncated: {stats}{hint_part})*"
+        kept.append(line)
+        total_chars += addition
+
+    # Trim dangling blank lines, header-only Markdown tables, or empty trailing headings
+    while len(kept) > 1:
+        last = kept[-1].strip()
+        if not last:
+            kept.pop()
+            continue
+        # Don't leave a Markdown table separator row with no data rows underneath
+        if _MD_TABLE_SEP_RE.match(last) and len(kept) >= 2 and kept[-2].strip().startswith("|"):
+            kept.pop()
+            kept.pop()
+            continue
+        # Don't leave a lone table header whose separator row was truncated
+        next_idx = len(kept)
+        if (
+            last.startswith("|")
+            and next_idx < len(lines)
+            and _MD_TABLE_SEP_RE.match(lines[next_idx].strip())
+        ):
+            kept.pop()
+            continue
+        # Don't leave a dangling heading right at the cut point
+        if last.startswith("#"):
+            kept.pop()
+            continue
+        break
+
+    kept_count = len(kept)
+    omitted_lines = max(len(lines) - kept_count, 1)
+    kept_text = "\n".join(kept).rstrip()
+    omitted_chars = max(len(text) - len(kept_text), 1)
+
+    # Close any open fenced code block so output remains valid Markdown
+    fence_count = sum(1 for line in kept if line.strip().startswith("```"))
+    if fence_count % 2 == 1:
+        kept_text = f"{kept_text}\n```"
+
+    unit = "line" if omitted_lines == 1 else "lines"
+    hint_part = f" — {inspect_hint}" if inspect_hint else ""
+    notice = f"*... (truncated: {omitted_lines} more {unit}, {omitted_chars} chars omitted{hint_part})*"
+    return f"{kept_text}\n\n{notice}"
 
 
 def _format_cell(value: Any) -> str:
