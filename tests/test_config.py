@@ -278,3 +278,15 @@ class TestLegacyTrinoFallback:
 
         with pytest.raises(ValueError, match="filter_enforcement"):
             Config(filter_enforcement="invalid")
+
+    def test_backend_read_only_default_yaml_and_env(self, tmp_path, monkeypatch):
+        assert Config().backend.read_only is True
+
+        cfg_file = tmp_path / "sqlkeeper.yaml"
+        cfg_file.write_text(
+            yaml.safe_dump({"backend": {"dsn": "sqlite:///demo.db", "read_only": False}})
+        )
+        assert load_config(str(cfg_file)).backend.read_only is False
+
+        monkeypatch.setenv("SQLKEEPER_READ_ONLY", "true")
+        assert load_config(str(cfg_file)).backend.read_only is True

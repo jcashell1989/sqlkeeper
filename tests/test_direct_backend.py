@@ -398,3 +398,154 @@ class TestDirectBackendSQLAlchemyMocked:
             explicit = await backend.get_table_schema("timescaledb_information.hypertables")
             assert explicit is not None
             assert explicit.full_name == "timescaledb_information.hypertables"
+
+
+class TestDirectBackendReadOnlySessions:
+    @pytest.mark.asyncio
+    async def test_file_backed_sqlite_rejects_writes_on_fresh_and_reused_connections(
+        self, sqlite_db
+    ):
+        from sqlalchemy import text
+        from sqlalchemy.exc import OperationalError
+
+        async with DirectBackend(sqlite_db) as backend:
+            # Reads and schema inspection work normally
+            res = await backend.execute("SELECT count(*) FROM orders", max_rows=10)
+            assert res.rows == [[5]]
+            tables = await backend.list_tables()
+            assert any(t.name == "orders" for t in tables)
+            schema = await backend.get_table_schema("orders")
+            assert schema is not None
+
+            engine = backend._get_engine()
+
+            # Direct write on a fresh protected connection must fail
+            with pytest.raises((OperationalError, BackendError)), engine.begin() as conn:
+                conn.execute(text("INSERT INTO customers VALUES (99, 'x@example.com', 'us')"))
+
+            # Even if a caller resets PRAGMA query_only on a connection before returning it
+            # to the pool, the next checkout re-enforces read-only protection.
+            with engine.connect() as conn:
+                conn.execute(text("PRAGMA query_only = OFF"))
+            with pytest.raises((OperationalError, BackendError)), engine.begin() as conn:
+                conn.execute(text("DELETE FROM customers WHERE customer_id = 1"))
+
+            # Verify no rows were mutated
+            after = await backend.execute("SELECT count(*) FROM customers", max_rows=10)
+            assert after.rows == [[2]]
+
+    @pytest.mark.asyncio
+    async def test_file_backed_sqlite_readonly_opt_out_and_fail_closed(self, sqlite_db):
+        from sqlkeeper.backends.direct import _apply_sqlite_readonly
+
+        # Explicit opt-out allows writes
+        async with DirectBackend(sqlite_db, read_only=False) as backend:
+            await backend.execute(
+                "INSERT INTO customers VALUES (50, 'optout@example.com', 'us')", max_rows=10
+            )
+
+        # If verification fails, _apply_sqlite_readonly fails closed with BackendError
+        bad_cursor = MagicMock()
+        bad_cursor.fetchone.return_value = (0,)
+        bad_conn = MagicMock()
+        bad_conn.cursor.return_value = bad_cursor
+        with pytest.raises(BackendError, match="Failed to verify SQLite read-only session"):
+            _apply_sqlite_readonly(bad_conn)
+
+    def test_duckdb_dsn_defaults_file_backed_to_readonly_and_memory_to_writable(self):
+        from sqlkeeper.backends.direct import _parse_duckdb_dsn
+
+        assert _parse_duckdb_dsn("duckdb:///warehouse.duckdb") == ("warehouse.duckdb", True)
+        assert _parse_duckdb_dsn("duckdb:///warehouse.duckdb?read_only=false") == (
+            "warehouse.duckdb",
+            False,
+        )
+        assert _parse_duckdb_dsn("duckdb:///warehouse.duckdb", default_read_only=False) == (
+            "warehouse.duckdb",
+            False,
+        )
+        assert _parse_duckdb_dsn("duckdb:///:memory:") == (":memory:", False)
+
+    @pytest.mark.asyncio
+    async def test_file_backed_duckdb_real_readonly_protection(self, tmp_path):
+        duckdb = pytest.importorskip("duckdb")
+        db_file = tmp_path / "ro_test.duckdb"
+        setup = duckdb.connect(str(db_file))
+        setup.execute("CREATE TABLE items (id INTEGER, name VARCHAR)")
+        setup.execute("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")
+        setup.close()
+
+        async with DirectBackend(f"duckdb:///{db_file}") as backend:
+            res = await backend.execute("SELECT * FROM items ORDER BY id", max_rows=10)
+            assert res.rows == [[1, "alpha"], [2, "beta"]]
+            schema = await backend.get_table_schema("items")
+            assert schema is not None
+            assert [c.name for c in schema.columns] == ["id", "name"]
+
+            # Direct write through the protected DuckDB session must fail
+            with pytest.raises(BackendError):
+                await backend.execute("INSERT INTO items VALUES (3, 'gamma')", max_rows=10)
+
+    def test_postgres_readonly_listeners_apply_on_connect_and_checkout_and_fail_closed(self):
+        from sqlalchemy import create_engine
+
+        from sqlkeeper.backends.direct import _apply_postgres_readonly
+
+        executed: list[str] = []
+
+        class FakePgCursor:
+            def execute(self, sql):
+                executed.append(sql)
+
+            def close(self):
+                pass
+
+        class FakePgConn:
+            autocommit = False
+
+            def __init__(self):
+                self.commits = 0
+                self.rollbacks = 0
+
+            def cursor(self):
+                return FakePgCursor()
+
+            def commit(self):
+                self.commits += 1
+
+            def rollback(self):
+                self.rollbacks += 1
+
+        pg_conn = FakePgConn()
+        _apply_postgres_readonly(pg_conn)
+        assert executed == ["SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"]
+        assert pg_conn.commits == 1
+
+        # Verify listeners attach for both connect and checkout on a postgres engine pool
+        dummy_engine = create_engine("sqlite:///:memory:")
+        backend = DirectBackend(dsn="postgresql+psycopg://u:p@localhost/db", engine=dummy_engine)
+        backend._attach_readonly_listeners(dummy_engine, "postgresql", is_memory_sqlite=False)
+        connect_listeners = list(dummy_engine.pool.dispatch.connect.listeners)
+        checkout_listeners = list(dummy_engine.pool.dispatch.checkout.listeners)
+        assert len(connect_listeners) >= 1
+        assert len(checkout_listeners) >= 1
+        # Invoke both listeners to confirm fresh & reused connections apply read-only mode
+        connect_listeners[-1](pg_conn, None)
+        checkout_listeners[-1](pg_conn, None, None)
+        assert executed == [
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+        ]
+        assert pg_conn.commits == 3
+        dummy_engine.dispose()
+
+        # Verify fail-closed behavior when server/driver rejects SET SESSION CHARACTERISTICS
+        failing_cursor = MagicMock()
+        failing_cursor.execute.side_effect = RuntimeError("permission denied")
+        failing_conn = MagicMock()
+        failing_conn.autocommit = False
+        failing_conn.cursor.return_value = failing_cursor
+        with pytest.raises(BackendError, match="Failed to enable PostgreSQL read-only session"):
+            _apply_postgres_readonly(failing_conn)
+        failing_conn.rollback.assert_called_once()

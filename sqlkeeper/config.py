@@ -124,6 +124,7 @@ class BackendConfig:
     # DirectBackend settings
     dsn: str = ""
     connect_args: dict[str, Any] = field(default_factory=dict)
+    read_only: bool = True
     # McpProxyBackend settings (stdio or Streamable HTTP)
     command: str = ""
     args: list[str] = field(default_factory=list)
@@ -142,6 +143,8 @@ class BackendConfig:
             self.args = _parse_str_list(self.args)
         if isinstance(self.passthrough_tools, str):
             self.passthrough_tools = _parse_str_list(self.passthrough_tools)
+        if not isinstance(self.read_only, bool):
+            self.read_only = _parse_bool(self.read_only)
         self.env = {str(k): _expand_env_vars(str(v)) for k, v in (self.env or {}).items()}
         self.headers = {
             str(k): _expand_env_vars(str(v)) for k, v in (self.headers or {}).items()
@@ -180,6 +183,7 @@ class BackendConfig:
             "type",
             "dsn",
             "connect_args",
+            "read_only",
             "command",
             "args",
             "env",
@@ -400,6 +404,7 @@ def load_config(config_path: str | None = None) -> Config:
     backend_env_map = {
         "SQLKEEPER_BACKEND": "type",
         "SQLKEEPER_DSN": "dsn",
+        "SQLKEEPER_READ_ONLY": "read_only",
         "SQLKEEPER_MCP_COMMAND": "command",
         "SQLKEEPER_MCP_ARGS": "args",
         "SQLKEEPER_MCP_URL": "url",
@@ -415,6 +420,8 @@ def load_config(config_path: str | None = None) -> Config:
         if val is not None:
             if bkey in ("args", "passthrough_tools"):
                 backend_data[bkey] = _parse_str_list(val)
+            elif bkey == "read_only":
+                backend_data[bkey] = _parse_bool(val)
             else:
                 backend_data[bkey] = val
 

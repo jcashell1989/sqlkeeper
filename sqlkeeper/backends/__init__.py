@@ -32,6 +32,7 @@ def create_backend(config: Config) -> ExecutionBackend | None:
             dsn=dsn,
             catalog=config.catalog,
             connect_args=config.backend.connect_args,
+            read_only=config.backend.read_only,
         )
     if backend_type == "mcp_proxy":
         from sqlkeeper.backends.mcp_proxy import McpProxyBackend
