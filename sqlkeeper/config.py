@@ -125,6 +125,7 @@ class BackendConfig:
     dsn: str = ""
     connect_args: dict[str, Any] = field(default_factory=dict)
     read_only: bool = True
+    query_timeout_seconds: float | None = None
     # McpProxyBackend settings (stdio or Streamable HTTP)
     command: str = ""
     args: list[str] = field(default_factory=list)
@@ -184,6 +185,7 @@ class BackendConfig:
             "dsn",
             "connect_args",
             "read_only",
+            "query_timeout_seconds",
             "command",
             "args",
             "env",
@@ -221,6 +223,7 @@ class Config:
     knowledge_dir: str = ""
     default_limit: int = 100
     max_limit: int = 10000
+    query_timeout_seconds: float | None = 30.0
     require_approval: bool = False
     filter_enforcement: str = "warn"  # "warn" (default) or "block"
     partition_filter_enforcement: str = ""  # optional override: "warn" or "block"
@@ -298,6 +301,23 @@ class Config:
     def __post_init__(self) -> None:
         if isinstance(self.backend, dict):
             self.backend = BackendConfig.from_dict(self.backend)
+
+        # Normalize query_timeout_seconds (backend override takes precedence when set)
+        timeout = (
+            self.backend.query_timeout_seconds
+            if self.backend.query_timeout_seconds is not None
+            else self.query_timeout_seconds
+        )
+        if timeout is not None:
+            timeout = float(timeout)
+            if timeout < 0:
+                raise ValueError(
+                    f"query_timeout_seconds must be non-negative (0 disables timeout), got {timeout}"
+                )
+            if timeout == 0:
+                timeout = None
+        self.query_timeout_seconds = timeout
+        self.backend.query_timeout_seconds = timeout
 
         self.filter_enforcement = _normalize_filter_enforcement(
             self.filter_enforcement or "warn",
@@ -379,6 +399,8 @@ def load_config(config_path: str | None = None) -> Config:
         "SQLKEEPER_KNOWLEDGE_DIR": "knowledge_dir",
         "SQLKEEPER_DEFAULT_LIMIT": "default_limit",
         "SQLKEEPER_MAX_LIMIT": "max_limit",
+        "SQLKEEPER_QUERY_TIMEOUT": "query_timeout_seconds",
+        "SQLKEEPER_QUERY_TIMEOUT_SECONDS": "query_timeout_seconds",
         "SQLKEEPER_REQUIRE_APPROVAL": "require_approval",
         "SQLKEEPER_FILTER_ENFORCEMENT": "filter_enforcement",
         "SQLKEEPER_PARTITION_FILTER_ENFORCEMENT": "partition_filter_enforcement",
@@ -395,6 +417,8 @@ def load_config(config_path: str | None = None) -> Config:
         if val is not None:
             if config_key in ("default_limit", "max_limit", "trino_port"):
                 data[config_key] = int(val)
+            elif config_key == "query_timeout_seconds":
+                data[config_key] = float(val)
             elif config_key == "require_approval":
                 data[config_key] = _parse_bool(val)
             else:

@@ -8,6 +8,7 @@ from sqlkeeper.backends.base import (
     BackendAuthError,
     BackendError,
     BackendExecutionResult,
+    BackendTimeoutError,
     ColumnInfo,
     ExecutionBackend,
     PassthroughConflictError,
@@ -33,6 +34,7 @@ def create_backend(config: Config) -> ExecutionBackend | None:
             catalog=config.catalog,
             connect_args=config.backend.connect_args,
             read_only=config.backend.read_only,
+            query_timeout_seconds=config.query_timeout_seconds,
         )
     if backend_type == "mcp_proxy":
         from sqlkeeper.backends.mcp_proxy import McpProxyBackend
@@ -45,6 +47,7 @@ __all__ = [
     "BackendAuthError",
     "BackendError",
     "BackendExecutionResult",
+    "BackendTimeoutError",
     "ColumnInfo",
     "DirectBackend",
     "ExecutionBackend",
