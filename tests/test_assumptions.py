@@ -146,6 +146,30 @@ class TestExtractAssumptions:
         result = extract_assumptions("NOT VALID SQL !!!")
         assert isinstance(result.warnings, list)
 
+    def test_suppresses_system_catalog_tables_from_unknowns(self):
+        queries = [
+            "SELECT table_name FROM information_schema.tables",
+            "SELECT hypertable_name FROM timescaledb_information.hypertables",
+            "SELECT * FROM _timescaledb_catalog.hypertable",
+            "SELECT relname FROM pg_catalog.pg_class",
+            "SELECT relname FROM pg_stat_user_tables",
+            "SELECT viewname FROM pg_views",
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+            "SELECT name FROM sqlite_schema WHERE type = 'table'",
+        ]
+        for sql in queries:
+            result = extract_assumptions(sql, knowledge_tables=["sales.orders"], dialect="postgres")
+            assert result.unknowns == [], f"Unexpected unknowns for {sql}: {result.unknowns}"
+
+    def test_user_schema_pg_prefixed_table_still_flagged_as_unknown(self):
+        result = extract_assumptions(
+            "SELECT * FROM analytics.pg_metrics",
+            knowledge_tables=["sales.orders"],
+            dialect="postgres",
+        )
+        assert len(result.unknowns) == 1
+        assert "analytics.pg_metrics" in result.unknowns[0]
+
 
 class TestFormatAssumptions:
     def test_formats_basic(self):

@@ -18,38 +18,13 @@ from sqlkeeper.backends.base import BackendAuthError, BackendError, ExecutionBac
 from sqlkeeper.validator import (
     ValidationResult,
     inject_limit,
+    is_system_table,
     table_matches,
     validate,
 )
 
 if TYPE_CHECKING:
     from sqlkeeper.config import Config
-
-_SYSTEM_SCHEMAS: frozenset[str] = frozenset(
-    {
-        "information_schema",
-        "system",
-        "pg_catalog",
-        "pg_toast",
-        "metadata",
-        "jmx",
-        "sys",
-        "sqlite_master",
-        "sqlite_temp_master",
-        "timescaledb_information",
-        "timescaledb_experimental",
-    }
-)
-
-_SYSTEM_SCHEMA_PREFIXES: tuple[str, ...] = (
-    "pg_temp_",
-    "pg_toast_temp_",
-    "_timescaledb_",
-)
-
-
-def _is_system_schema(part: str) -> bool:
-    return part in _SYSTEM_SCHEMAS or part.startswith(_SYSTEM_SCHEMA_PREFIXES)
 
 
 @dataclass
@@ -221,8 +196,7 @@ def _detect_learnings(
     learnings: list[dict[str, Any]] = []
 
     for table in validation.tables_referenced:
-        table_parts = [p.lower() for p in table.split(".")]
-        if any(_is_system_schema(part) for part in table_parts):
+        if is_system_table(table):
             continue
         if not any(table_matches(table, kt) for kt in knowledge_tables):
             learnings.append(

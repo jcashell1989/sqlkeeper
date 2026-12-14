@@ -66,6 +66,76 @@ _EXPLAIN_OPTION_PREFIX_RE = re.compile(
 
 _ANALYZE_WORD_RE = re.compile(r"\bANALY[ZS]E\b", re.IGNORECASE)
 
+_SYSTEM_SCHEMAS: frozenset[str] = frozenset(
+    {
+        "information_schema",
+        "system",
+        "pg_catalog",
+        "pg_toast",
+        "metadata",
+        "jmx",
+        "sys",
+        "mysql",
+        "performance_schema",
+        "timescaledb_information",
+        "timescaledb_experimental",
+    }
+)
+
+_SYSTEM_SCHEMA_PREFIXES: tuple[str, ...] = (
+    "pg_temp_",
+    "pg_toast_temp_",
+    "_timescaledb_",
+)
+
+_SYSTEM_UNQUALIFIED_TABLES: frozenset[str] = frozenset(
+    {
+        "sqlite_master",
+        "sqlite_schema",
+        "sqlite_temp_master",
+        "sqlite_temp_schema",
+        "duckdb_tables",
+        "duckdb_columns",
+        "duckdb_schemas",
+        "duckdb_views",
+        "duckdb_databases",
+    }
+)
+
+_SYSTEM_UNQUALIFIED_PREFIXES: tuple[str, ...] = ("pg_",)
+
+
+def is_system_schema(part: str) -> bool:
+    """Return True if ``part`` names a built-in database or extension system schema."""
+    lowered = part.strip().strip('"`[]').lower()
+    if not lowered:
+        return False
+    return lowered in _SYSTEM_SCHEMAS or lowered.startswith(_SYSTEM_SCHEMA_PREFIXES)
+
+
+def is_system_table(table: str) -> bool:
+    """Return True if ``table`` refers to a built-in system catalog table or view.
+
+    Matches both schema-qualified catalog tables (e.g. ``information_schema.tables``,
+    ``pg_catalog.pg_class``, ``timescaledb_information.hypertables``,
+    ``_timescaledb_catalog.hypertable``) and unqualified system relations
+    (e.g. ``pg_stat_user_tables``, ``pg_views``, ``sqlite_master``, ``sqlite_schema``).
+    """
+    norm = normalize_table_name(table)
+    if not norm:
+        return False
+    parts = norm.split(".")
+    if len(parts) >= 2:
+        if any(is_system_schema(p) for p in parts[:-1]):
+            return True
+        return parts[-1] in _SYSTEM_UNQUALIFIED_TABLES
+    rel = parts[0]
+    return (
+        rel in _SYSTEM_UNQUALIFIED_TABLES
+        or rel.startswith(_SYSTEM_UNQUALIFIED_PREFIXES)
+        or is_system_schema(rel)
+    )
+
 
 @dataclass
 class ValidationResult:

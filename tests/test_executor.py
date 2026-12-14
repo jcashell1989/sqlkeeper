@@ -81,6 +81,40 @@ class TestCheckQueryOffline:
         assert res.error is None
         assert res.suggested_learnings == []
 
+    def test_system_catalog_queries_suppress_unknowns_and_learning_suggestions(self):
+        cfg = Config(dialect="postgres")
+        catalog_queries = [
+            "SELECT table_name FROM information_schema.tables",
+            "SELECT hypertable_name FROM timescaledb_information.hypertables",
+            "SELECT * FROM _timescaledb_catalog.hypertable",
+            "SELECT relname FROM pg_stat_user_tables",
+            "SELECT viewname FROM pg_views",
+            "SELECT tablename FROM pg_tables",
+            "SELECT name FROM sqlite_master",
+            "SELECT name FROM sqlite_schema",
+        ]
+        for sql in catalog_queries:
+            res = check_query(sql, cfg, knowledge_tables=["sales.orders"])
+            assert res.error is None
+            assert res.assumptions is not None
+            assert res.assumptions.unknowns == [], f"Unknowns leaked for {sql}"
+            assert not any(
+                s["type"] == "term_mapping" for s in res.suggested_learnings
+            ), f"Spurious term_mapping learning for {sql}: {res.suggested_learnings}"
+
+    def test_user_schema_pg_prefixed_table_still_suggests_learning(self):
+        cfg = Config(dialect="postgres")
+        res = check_query(
+            "SELECT * FROM analytics.pg_metrics",
+            cfg,
+            knowledge_tables=["sales.orders"],
+        )
+        assert res.error is None
+        assert any(
+            s["type"] == "term_mapping" and "analytics.pg_metrics" in s["suggestion"]
+            for s in res.suggested_learnings
+        )
+
 
 class TestExecuteQuery:
     @pytest.mark.asyncio
