@@ -5,9 +5,11 @@ from __future__ import annotations
 import sqlite3
 import sys
 import textwrap
+from typing import Annotated
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import Field
 
 from sqlkeeper.backends import BackendError, DirectBackend
 from sqlkeeper.config import BackendConfig, Config
@@ -674,6 +676,119 @@ class TestMcpProxyPassthroughOnServer:
         err_text = stderr_file.read_text()
         assert "Passthrough configuration conflict" in err_text
         assert "read_query" in err_text
+
+    @pytest.mark.asyncio
+    async def test_passthrough_preserves_upstream_schema_and_forwards_native_args_over_http(
+        self, tmp_path
+    ):
+        import asyncio
+        import json
+        import socket
+
+        import uvicorn
+        from mcp.server.mcpserver import MCPServer
+
+        upstream = MCPServer("upstream-http-schema")
+
+        @upstream.tool()
+        def execute_query(query: str) -> str:
+            return json.dumps({"columns": ["ok"], "rows": [[1]]})
+
+        @upstream.tool()
+        def list_schemas(
+            catalog: Annotated[str, Field(description="Target catalog name")],
+            limit: Annotated[int, Field(ge=1, le=200)] = 25,
+        ) -> str:
+            """List schemas inside a catalog."""
+            return json.dumps({"catalog": catalog, "limit": limit})
+
+        @upstream.tool()
+        def failing_tool(code: str) -> str:
+            raise ValueError(f"upstream error {code}")
+
+        @upstream.tool()
+        def drop_everything(confirm: bool = False) -> str:
+            return f"dropped={confirm}"
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.listen(5)
+
+        app = upstream.streamable_http_app(streamable_http_path="/mcp")
+        uv_server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        )
+        server_task = asyncio.create_task(uv_server.serve(sockets=[sock]))
+
+        try:
+            for _ in range(100):
+                if uv_server.started:
+                    break
+                await asyncio.sleep(0.05)
+            assert uv_server.started
+
+            cfg = Config(
+                dialect="trino",
+                knowledge_dir=str(tmp_path / "k_http"),
+                backend=BackendConfig(
+                    type="mcp_proxy",
+                    url=f"http://127.0.0.1:{port}/mcp",
+                    preset="mcp-trino",
+                    passthrough_tools=["list_schemas", "failing_tool"],
+                ),
+            )
+            server = create_server(cfg)
+
+            async with server.settings.lifespan(server):
+                tools = {t.name: t for t in await server.list_tools()}
+
+                # Built-in tools preserved, unlisted/SQL tools hidden
+                assert {"discover_tables", "get_table_schema", "run_query", "get_knowledge"} <= set(
+                    tools
+                )
+                assert "list_schemas" in tools
+                assert "failing_tool" in tools
+                assert "drop_everything" not in tools
+                assert "execute_query" not in tools
+
+                # Upstream JSON Schema preserved directly (no generic `arguments` wrapper)
+                ls_schema = tools["list_schemas"].input_schema
+                assert "arguments" not in ls_schema.get("properties", {})
+                assert "catalog" in ls_schema["properties"]
+                assert "catalog" in ls_schema.get("required", [])
+                assert ls_schema["properties"]["limit"]["minimum"] == 1
+                assert ls_schema["properties"]["limit"]["maximum"] == 200
+                assert "List schemas inside a catalog" in (tools["list_schemas"].description or "")
+
+                # Original top-level argument shape forwarded directly
+                out = _extract_text(
+                    await server.call_tool("list_schemas", {"catalog": "iceberg", "limit": 15})
+                )
+                assert json.loads(out) == {"catalog": "iceberg", "limit": 15}
+
+                # Legacy `{"arguments": {...}}` wrapper produces a clear migration explanation
+                legacy_out = _extract_text(
+                    await server.call_tool(
+                        "list_schemas", {"arguments": {"catalog": "iceberg"}}
+                    )
+                )
+                assert "**Error:**" in legacy_out
+                assert "native top-level parameters" in legacy_out
+
+                # Upstream errors surfaced cleanly as tool error text
+                err_out = _extract_text(
+                    await server.call_tool("failing_tool", {"code": "E42"})
+                )
+                assert "**Error:**" in err_out
+
+                # Built-in run_query still works over Streamable HTTP
+                q_out = _extract_text(await server.call_tool("run_query", {"sql": "SELECT 1"}))
+                assert "**1 rows**" in q_out
+        finally:
+            uv_server.should_exit = True
+            await asyncio.wait_for(server_task, timeout=10.0)
+            sock.close()
 
 
 class TestCleanTruncationAndCatalogSubsections:
