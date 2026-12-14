@@ -26,7 +26,7 @@ SQLKeeper stores the catalog and your team's notes as Markdown in `.sqlkeeper/`.
 
 You can try SQLKeeper without a database. You'll need [uv](https://docs.astral.sh/uv/), Git, Python 3.10+, and a client that supports the Model Context Protocol (MCP).
 
-Configure your client to run SQLKeeper from your project directory. Keep `mcp<2` in the example until SQLKeeper [supports version 2 of the MCP Python SDK](https://tangled.org/julian.levhicks.com/sqlkeeper/issues/18).
+Configure your client to run SQLKeeper from your project directory.
 
 ```json
 {
@@ -34,7 +34,6 @@ Configure your client to run SQLKeeper from your project directory. Keep `mcp<2`
     "sqlkeeper": {
       "command": "uvx",
       "args": [
-        "--with", "mcp<2",
         "--from", "git+https://tangled.org/julian.levhicks.com/sqlkeeper.git",
         "sqlkeeper", "serve"
       ]

@@ -1,4 +1,4 @@
-"""MCP server exposing tribal knowledge and SQL guardrail tools via FastMCP."""
+"""MCP server exposing tribal knowledge and SQL guardrail tools via MCPServer."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 from loguru import logger
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from sqlkeeper.backends import (
@@ -65,8 +65,8 @@ def create_server(
     config: Config | None = None,
     *,
     backend: ExecutionBackend | None = None,
-) -> FastMCP:
-    """Create and wire a FastMCP server instance for the given ``Config``."""
+) -> MCPServer:
+    """Create and wire an MCPServer instance for the given ``Config``."""
     cfg = config or load_config()
     store = KnowledgeStore(cfg.knowledge_dir)
 
@@ -94,7 +94,7 @@ def create_server(
             raise
 
     @asynccontextmanager
-    async def lifespan(_app: FastMCP) -> AsyncIterator[dict[str, Any]]:
+    async def lifespan(_app: MCPServer) -> AsyncIterator[dict[str, Any]]:
         active_backend = state["backend"]
         if active_backend is None and cfg.is_backend_configured:
             try:
@@ -123,7 +123,7 @@ def create_server(
                     logger.debug("Error closing backend on shutdown: {}", exc)
                 state["backend"] = None
 
-    mcp = FastMCP("sqlkeeper", instructions=_build_instructions(cfg), lifespan=lifespan)
+    mcp = MCPServer("sqlkeeper", instructions=_build_instructions(cfg), lifespan=lifespan)
 
     @mcp.tool()
     async def discover_tables(question: str = "*") -> str:
@@ -806,7 +806,7 @@ def create_server(
 
 
 def _register_passthrough_tool(
-    mcp: FastMCP,
+    mcp: MCPServer,
     upstream_tool_name: str,
     get_backend_fn: Any,
 ) -> None:

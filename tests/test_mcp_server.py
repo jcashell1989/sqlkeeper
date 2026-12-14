@@ -1,4 +1,4 @@
-"""Tests for FastMCP server wiring, tool gating, graceful degradation, and proxy passthrough."""
+"""Tests for MCPServer wiring, tool gating, graceful degradation, and proxy passthrough."""
 
 from __future__ import annotations
 
@@ -16,8 +16,13 @@ from sqlkeeper.mcp_server import create_server
 
 
 def _extract_text(call_tool_result) -> str:
-    """Extract text from FastMCP.call_tool() return value."""
-    content = call_tool_result[0] if isinstance(call_tool_result, tuple) else call_tool_result
+    """Extract text from MCPServer.call_tool() return value."""
+    if hasattr(call_tool_result, "content"):
+        content = call_tool_result.content
+    elif isinstance(call_tool_result, tuple):
+        content = call_tool_result[0]
+    else:
+        content = call_tool_result
     return "\n".join(getattr(c, "text", str(c)) for c in content)
 
 
@@ -301,7 +306,7 @@ class TestToolGatingByApprovalMode:
             Config(knowledge_dir=str(tmp_path / "k_save"), require_approval=False)
         )
         save_tools = {t.name: t for t in await save_server.list_tools()}
-        save_entry_type = save_tools["save_learning"].inputSchema["properties"]["entry_type"]
+        save_entry_type = save_tools["save_learning"].input_schema["properties"]["entry_type"]
         assert set(save_entry_type["enum"]) == VALID_ENTRY_TYPES
         assert "term_mapping" in save_entry_type.get("description", "")
         assert "gotcha" in (save_tools["save_learning"].description or "")
@@ -311,7 +316,7 @@ class TestToolGatingByApprovalMode:
             Config(knowledge_dir=str(tmp_path / "k_prop"), require_approval=True)
         )
         prop_tools = {t.name: t for t in await prop_server.list_tools()}
-        prop_entry_type = prop_tools["propose_learning"].inputSchema["properties"]["entry_type"]
+        prop_entry_type = prop_tools["propose_learning"].input_schema["properties"]["entry_type"]
         assert set(prop_entry_type["enum"]) == VALID_ENTRY_TYPES
         assert "join_pattern" in prop_entry_type.get("description", "")
         assert "query_template" in (prop_tools["propose_learning"].description or "")
@@ -432,9 +437,9 @@ class TestMcpProxyPassthroughOnServer:
             textwrap.dedent(
                 """
                 import json
-                from mcp.server.fastmcp import FastMCP
+                from mcp.server.mcpserver import MCPServer
 
-                mcp = FastMCP("upstream")
+                mcp = MCPServer("upstream")
 
                 @mcp.tool()
                 def read_query(query: str) -> str:
