@@ -284,7 +284,7 @@ def create_server(
                     )
                 body_to_render = entry.body
                 if entry.entry_type == "domain_catalog":
-                    subsection = _extract_table_subsection(entry.body, table_name)
+                    subsection = _extract_table_subsection(entry.body, target_table)
                     if subsection is not None:
                         body_to_render = subsection
                 lines.append(
@@ -403,6 +403,12 @@ def create_server(
                 f"No knowledge found for '{topic}'. "
                 "Try `discover_tables` or `get_table_schema` instead."
             )
+
+        topic_lower = topic.strip().lower()
+        exact_title = [e for e in results if e.title.strip().lower() == topic_lower]
+        if exact_title:
+            others = [e for e in results if e not in exact_title]
+            results = [*exact_title, *others]
 
         lines = [f"Found {len(results)} knowledge entries for '{topic}':\n"]
         for entry in results[:10]:
@@ -630,7 +636,43 @@ def _register_passthrough_tool(
 
 _MD_SUBSECTION_RE = re.compile(r"^###\s+`?([^`]+?)`?\s*$")
 _MD_HEADING_STOP_RE = re.compile(r"^#{1,3}\s+")
-_MD_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+_MD_TABLE_SEP_RE = re.compile(
+    r"^(?:\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?|:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?)$"
+)
+_MD_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _update_fence_state(
+    line: str, open_fence: tuple[str, int] | None
+) -> tuple[str, int] | None:
+    """Track CommonMark fenced code blocks (backticks and tildes of length >= 3)."""
+    match = _MD_FENCE_RE.match(line)
+    if not match:
+        return open_fence
+    marker, rest = match.group(1), match.group(2)
+    fence_char, fence_len = marker[0], len(marker)
+    if open_fence is None:
+        # Backtick info strings cannot contain backticks per CommonMark
+        if fence_char == "`" and "`" in rest:
+            return None
+        return (fence_char, fence_len)
+    open_char, open_len = open_fence
+    if fence_char == open_char and fence_len >= open_len and not rest.strip():
+        return None
+    return open_fence
+
+
+def _is_markdown_table_row(line: str, next_line: str | None = None) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("|") or _MD_TABLE_SEP_RE.match(stripped):
+        return True
+    return bool(
+        "|" in stripped
+        and next_line is not None
+        and _MD_TABLE_SEP_RE.match(next_line.strip())
+    )
 
 
 def _extract_table_subsection(body: str, table_name: str) -> str | None:
@@ -639,22 +681,26 @@ def _extract_table_subsection(body: str, table_name: str) -> str | None:
     sections: list[str] = []
     capturing = False
     current: list[str] = []
+    open_fence: tuple[str, int] | None = None
 
     for line in lines:
         stripped = line.strip()
-        sub_match = _MD_SUBSECTION_RE.match(stripped)
-        if sub_match:
-            if capturing and current:
-                sections.append("\n".join(current).rstrip())
-                current = []
-            heading_table = sub_match.group(1).strip()
-            capturing = table_matches(table_name, heading_table)
-            if capturing:
-                current.append(line)
-            continue
+        next_fence = _update_fence_state(line, open_fence)
+        in_fence = open_fence is not None or next_fence is not None
 
-        if capturing:
-            if (
+        if open_fence is None and next_fence is None:
+            sub_match = _MD_SUBSECTION_RE.match(stripped)
+            if sub_match:
+                if capturing and current:
+                    sections.append("\n".join(current).rstrip())
+                    current = []
+                heading_table = sub_match.group(1).strip()
+                capturing = table_matches(table_name, heading_table)
+                if capturing:
+                    current.append(line)
+                continue
+
+            if capturing and (
                 _MD_HEADING_STOP_RE.match(stripped)
                 or stripped.startswith("<!-- sqlkeeper:section:")
             ):
@@ -663,7 +709,12 @@ def _extract_table_subsection(body: str, table_name: str) -> str | None:
                     current = []
                 capturing = False
                 continue
+
+        if capturing:
             current.append(line)
+
+        if in_fence:
+            open_fence = next_fence
 
     if capturing and current:
         sections.append("\n".join(current).rstrip())
@@ -671,6 +722,20 @@ def _extract_table_subsection(body: str, table_name: str) -> str | None:
     if not sections:
         return None
     return "\n\n".join(s for s in sections if s).strip()
+
+
+def _format_truncation_notice(
+    omitted_lines: int,
+    omitted_chars: int,
+    inspect_hint: str | None,
+) -> str:
+    hint_part = f" — {inspect_hint}" if inspect_hint else ""
+    if omitted_lines > 0:
+        unit = "line" if omitted_lines == 1 else "lines"
+        stats = f"{omitted_lines} more {unit}, {omitted_chars} chars omitted"
+    else:
+        stats = f"{omitted_chars} chars omitted"
+    return f"*... (truncated: {stats}{hint_part})*"
 
 
 def _truncate_markdown(
@@ -688,11 +753,15 @@ def _truncate_markdown(
     kept: list[str] = []
     total_chars = 0
 
-    for line in lines:
+    for idx, line in enumerate(lines):
         addition = len(line) + (1 if kept else 0)
         if kept and total_chars + addition > max_chars:
             break
         if not kept and len(line) > max_chars:
+            next_line = lines[idx + 1] if idx + 1 < len(lines) else None
+            if _is_markdown_table_row(line, next_line):
+                # Never slice a Markdown table row mid-row; omit it and report full omission
+                return _format_truncation_notice(len(lines), len(text), inspect_hint)
             cut = line[:max_chars]
             last_space = cut.rfind(" ")
             if last_space > max_chars // 2:
@@ -700,55 +769,58 @@ def _truncate_markdown(
             cut = cut.rstrip()
             omitted_chars = max(len(text) - len(cut), 1)
             omitted_lines = max(len(lines) - 1, 0)
-            hint_part = f" — {inspect_hint}" if inspect_hint else ""
-            if omitted_lines > 0:
-                unit = "line" if omitted_lines == 1 else "lines"
-                stats = f"{omitted_lines} more {unit}, {omitted_chars} chars omitted"
-            else:
-                stats = f"{omitted_chars} chars omitted"
-            return f"{cut}...\n\n*... (truncated: {stats}{hint_part})*"
+            notice = _format_truncation_notice(omitted_lines, omitted_chars, inspect_hint)
+            return f"{cut}...\n\n{notice}"
         kept.append(line)
         total_chars += addition
 
     # Trim dangling blank lines, header-only Markdown tables, or empty trailing headings
-    while len(kept) > 1:
+    while kept:
         last = kept[-1].strip()
         if not last:
             kept.pop()
             continue
         # Don't leave a Markdown table separator row with no data rows underneath
-        if _MD_TABLE_SEP_RE.match(last) and len(kept) >= 2 and kept[-2].strip().startswith("|"):
+        if (
+            _MD_TABLE_SEP_RE.match(last)
+            and len(kept) >= 2
+            and _is_markdown_table_row(kept[-2], kept[-1])
+        ):
             kept.pop()
             kept.pop()
             continue
         # Don't leave a lone table header whose separator row was truncated
         next_idx = len(kept)
         if (
-            last.startswith("|")
-            and next_idx < len(lines)
+            next_idx < len(lines)
             and _MD_TABLE_SEP_RE.match(lines[next_idx].strip())
+            and _is_markdown_table_row(kept[-1], lines[next_idx])
         ):
             kept.pop()
             continue
-        # Don't leave a dangling heading right at the cut point
-        if last.startswith("#"):
+        # Don't leave a dangling heading right at the cut point (unless it's the only line)
+        if len(kept) > 1 and last.startswith("#"):
             kept.pop()
             continue
         break
 
     kept_count = len(kept)
     omitted_lines = max(len(lines) - kept_count, 1)
+    if not kept:
+        return _format_truncation_notice(len(lines), len(text), inspect_hint)
+
     kept_text = "\n".join(kept).rstrip()
     omitted_chars = max(len(text) - len(kept_text), 1)
 
-    # Close any open fenced code block so output remains valid Markdown
-    fence_count = sum(1 for line in kept if line.strip().startswith("```"))
-    if fence_count % 2 == 1:
-        kept_text = f"{kept_text}\n```"
+    # Close any open fenced code block (backticks or tildes of any length >= 3)
+    open_fence: tuple[str, int] | None = None
+    for line in kept:
+        open_fence = _update_fence_state(line, open_fence)
+    if open_fence is not None:
+        fence_char, fence_len = open_fence
+        kept_text = f"{kept_text}\n{fence_char * fence_len}"
 
-    unit = "line" if omitted_lines == 1 else "lines"
-    hint_part = f" — {inspect_hint}" if inspect_hint else ""
-    notice = f"*... (truncated: {omitted_lines} more {unit}, {omitted_chars} chars omitted{hint_part})*"
+    notice = _format_truncation_notice(omitted_lines, omitted_chars, inspect_hint)
     return f"{kept_text}\n\n{notice}"
 
 
