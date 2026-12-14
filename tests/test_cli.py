@@ -332,3 +332,55 @@ class TestCliSeedValidateAndQuery:
         get_k = runner.invoke(cli, ["--config", str(cfg_path), "get-knowledge", "Keep Me"])
         assert get_k.exit_code == 0
         assert "Keep Me" in get_k.output
+
+    def test_knowledge_seed_from_db_cli_dry_run_filters_and_error(self, tmp_path):
+        dsn = _make_sqlite_db(tmp_path)
+        kdir = tmp_path / "k_live"
+        cfg_path = tmp_path / "cfg.yaml"
+        cfg_path.write_text(yaml.safe_dump({"knowledge_dir": str(kdir)}))
+        runner = CliRunner()
+
+        # Missing backend fails cleanly with exit 1
+        no_backend = runner.invoke(
+            cli, ["--config", str(cfg_path), "knowledge", "seed", "--from-db"]
+        )
+        assert no_backend.exit_code == 1
+        assert "No backend configured" in no_backend.output
+
+        # Dry-run previews without writing files
+        dry_res = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(cfg_path),
+                "--dsn",
+                dsn,
+                "knowledge",
+                "seed",
+                "--from-db",
+                "--include",
+                "ord*",
+                "--dry-run",
+            ],
+        )
+        assert dry_res.exit_code == 0, dry_res.output
+        assert "Dry run" in dry_res.output
+        assert "1 tables" in dry_res.output
+        assert not (kdir / "domains" / "default.md").exists()
+
+        # Real seed writes catalog
+        live_res = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(cfg_path),
+                "--dsn",
+                dsn,
+                "knowledge",
+                "seed",
+                "--from-db",
+            ],
+        )
+        assert live_res.exit_code == 0, live_res.output
+        assert "1 tables" in live_res.output
+        assert (kdir / "domains" / "default.md").exists()

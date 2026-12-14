@@ -46,16 +46,25 @@ Unfiltered scans read the entire table history.
 - `partition_by` and `required_filters` (or per-table `table_rules` in `domain_catalog` files) feed directly into SQL guardrail warnings.
 - Search uses tokenized relevance scoring across table identifiers (trailing-segment matching), titles, domains, columns, and body, searching **active entries only** (`_staging/` and `deprecated` entries are excluded).
 
-## Idempotent Seeding (DDL, dbt, SQLMesh)
+## Idempotent Seeding (DDL, dbt, SQLMesh, and Live Database)
 
-Seed domain catalogs from existing schema sources without duplicating sections on re-runs:
+Seed domain catalogs from existing schema sources or directly from your configured database / MCP proxy backend without overwriting human-authored notes or frontmatter rules:
 
 ```bash
+# Local schema / dbt / SQLMesh files
 sqlkeeper knowledge seed \
   --schema-dir ./schema \
   --dbt-dir ./dbt_project \
   --sqlmesh-dir ./sqlmesh/models
+
+# Live database or upstream MCP backend introspection
+sqlkeeper --dsn postgresql://... knowledge seed --from-db \
+  --schema sales --schema billing \
+  --include "fct_*" --exclude "*_tmp" \
+  --dry-run
 ```
+
+- **Live backend (`--from-db`):** Introspects schemas, tables, columns, and comments through the configured `DirectBackend` or `McpProxyBackend`. Supports repeatable `--schema`, `--include`, and `--exclude` filters plus `--dry-run` preview mode, degrades gracefully on partial metadata (e.g. missing comments), and preserves human-authored notes and frontmatter guardrail rules on re-runs.
 
 - **Multi-dialect DDL (`--schema-dir`):** Parses `CREATE TABLE` statements via `sqlglot` (Spark/Hive `PARTITIONED BY`, Trino/Iceberg `WITH (partitioning = ARRAY[…])`, Postgres `PARTITION BY RANGE`, BigQuery `PARTITION BY` + `OPTIONS(description=…)`, Snowflake `CLUSTER BY`), populating column catalogs and `table_rules` frontmatter automatically.
 - **dbt (`--dbt-dir`):** Reads `target/manifest.json` and/or `models/**/*.yml` for model/source descriptions, columns, tags, `partition_by`, and `meta.required_filters`.

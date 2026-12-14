@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sqlglot
 import yaml
@@ -14,11 +17,200 @@ from loguru import logger
 from sqlglot import exp
 
 from sqlkeeper.knowledge.store import _sanitize_domain
-from sqlkeeper.validator import extract_tables, format_table_expr
+from sqlkeeper.validator import extract_tables, format_table_expr, is_system_table
+
+if TYPE_CHECKING:
+    from sqlkeeper.backends.base import ExecutionBackend, TableInfo
 
 _SECTION_START_TMPL = "<!-- sqlkeeper:section:{name}:start -->"
 _SECTION_END_TMPL = "<!-- sqlkeeper:section:{name}:end -->"
 _TRANSFORM_COL_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:,.*)?\)$")
+
+
+@dataclass
+class DomainSeedSummary:
+    """Summary of a single domain catalog created or updated by live DB seeding."""
+
+    domain: str
+    filepath: Path
+    tables: list[str] = field(default_factory=list)
+    created: bool = True
+
+
+@dataclass
+class SeedFromDbResult:
+    """Aggregate result of ``seed_from_backend``."""
+
+    domains: list[DomainSeedSummary] = field(default_factory=list)
+    tables_seeded: int = 0
+    tables_skipped: int = 0
+    dry_run: bool = False
+
+
+def _matches_any_pattern(candidates: list[str], patterns: Sequence[str]) -> bool:
+    for pat in patterns:
+        pat_low = pat.strip().lower()
+        if not pat_low:
+            continue
+        if any(fnmatch.fnmatchcase(c, pat_low) for c in candidates):
+            return True
+    return False
+
+
+def _table_seed_identifier(info: TableInfo) -> str:
+    """Choose the cleanest canonical table identifier for a live-introspected TableInfo."""
+    cat = (info.catalog or "").strip()
+    if cat and cat.lower() not in ("memory", "main", "temp"):
+        return info.qualified_name
+    return info.full_name or info.name
+
+
+async def seed_from_backend(
+    backend: ExecutionBackend,
+    knowledge_dir: str,
+    *,
+    schemas: Sequence[str] | None = None,
+    include: Sequence[str] | None = None,
+    exclude: Sequence[str] | None = None,
+    dry_run: bool = False,
+) -> SeedFromDbResult:
+    """Introspect a live ExecutionBackend and idempotently seed domain catalogs.
+
+    Works with both ``DirectBackend`` and ``McpProxyBackend``, gracefully handles
+    partial metadata (missing comments or column lists), and never overwrites
+    human-authored markdown notes or frontmatter rules.
+    """
+    knowledge_path = Path(knowledge_dir) / "domains"
+    if not dry_run:
+        knowledge_path.mkdir(parents=True, exist_ok=True)
+
+    all_tables = await backend.list_tables()
+    schema_filters = {s.strip().lower() for s in (schemas or []) if s.strip()}
+    include_patterns = [p for p in (include or []) if p.strip()]
+    exclude_patterns = [p for p in (exclude or []) if p.strip()]
+
+    selected: list[TableInfo] = []
+    for tbl in all_tables:
+        if is_system_table(tbl.full_name) or is_system_table(tbl.name):
+            continue
+
+        if schema_filters:
+            tbl_schema = (tbl.schema or "").strip().lower()
+            cat_schema = (
+                f"{tbl.catalog.strip().lower()}.{tbl_schema}"
+                if tbl.catalog and tbl_schema
+                else tbl_schema
+            )
+            effective_schema = tbl_schema or "default"
+            if (
+                tbl_schema not in schema_filters
+                and cat_schema not in schema_filters
+                and effective_schema not in schema_filters
+            ):
+                continue
+
+        match_candidates = list(
+            dict.fromkeys(
+                c.lower()
+                for c in (tbl.name, tbl.full_name, tbl.qualified_name)
+                if c
+            )
+        )
+        if include_patterns and not _matches_any_pattern(match_candidates, include_patterns):
+            continue
+        if exclude_patterns and _matches_any_pattern(match_candidates, exclude_patterns):
+            continue
+
+        selected.append(tbl)
+
+    skipped = len(all_tables) - len(selected)
+    domains: dict[str, list[dict[str, Any]]] = {}
+
+    for tbl in selected:
+        lookup_name = tbl.qualified_name or tbl.full_name or tbl.name
+        detail: TableInfo | None = None
+        try:
+            detail = await backend.get_table_schema(lookup_name)
+        except Exception as exc:
+            logger.warning(
+                "Partial metadata fallback for '{}': get_table_schema failed ({})",
+                lookup_name,
+                exc,
+            )
+
+        effective = detail or tbl
+        table_id = _table_seed_identifier(effective)
+        domain = _safe_domain_name(effective.schema) if effective.schema else "default"
+        columns_data = [
+            {
+                "name": col.name,
+                "type": col.data_type or "unknown",
+                "comment": col.comment or "",
+                "nullable": col.nullable,
+            }
+            for col in (effective.columns or [])
+            if getattr(col, "name", "")
+        ]
+        partition_by = [
+            col.name
+            for col in (effective.columns or [])
+            if getattr(col, "is_partition", False) and getattr(col, "name", "")
+        ]
+        domains.setdefault(domain, []).append(
+            {
+                "table": table_id,
+                "comment": effective.comment or tbl.comment or "",
+                "columns": columns_data,
+                "partition_by": partition_by,
+                "required_filters": [],
+            }
+        )
+
+    result = SeedFromDbResult(
+        tables_seeded=len(selected),
+        tables_skipped=skipped,
+        dry_run=dry_run,
+    )
+
+    for domain in sorted(domains):
+        deduped = _dedupe_by_key(domains[domain], "table")
+        table_names = [t["table"] for t in deduped]
+        filepath = knowledge_path / f"{domain}.md"
+        existed = filepath.exists()
+
+        if not dry_run:
+            _upsert_domain_catalog(
+                knowledge_path,
+                domain,
+                section_name="database",
+                section_markdown=_render_database_section(deduped),
+                tables=table_names,
+                columns_by_table={
+                    t["table"]: [c["name"] for c in t.get("columns", [])]
+                    for t in deduped
+                    if t.get("columns")
+                },
+                table_rules=_build_table_rules(deduped),
+                confidence="high",
+            )
+
+        result.domains.append(
+            DomainSeedSummary(
+                domain=domain,
+                filepath=filepath,
+                tables=table_names,
+                created=not existed,
+            )
+        )
+
+    logger.info(
+        "{} {} tables across {} domains from live backend ({} skipped)",
+        "Would seed" if dry_run else "Seeded",
+        result.tables_seeded,
+        len(result.domains),
+        result.tables_skipped,
+    )
+    return result
 
 
 def seed_from_schema(
@@ -728,11 +920,19 @@ def _upsert_domain_catalog(
             merged_cols[tbl] = list(dict.fromkeys(cols))
 
     existing_rules = existing_fm.get("table_rules")
-    merged_rules: dict[str, dict[str, list[str]]] = (
-        dict(existing_rules) if isinstance(existing_rules, dict) else {}
-    )
+    merged_rules: dict[str, dict[str, list[str]]] = {}
+    if isinstance(existing_rules, dict):
+        for tbl, rule_cfg in existing_rules.items():
+            if isinstance(rule_cfg, dict):
+                merged_rules[str(tbl)] = {
+                    str(k): _as_list(v) for k, v in rule_cfg.items() if _as_list(v)
+                }
     for tbl, rule_cfg in table_rules.items():
-        merged_rules[tbl] = rule_cfg
+        current = merged_rules.setdefault(tbl, {})
+        for rule_key, cols in rule_cfg.items():
+            combined = list(dict.fromkeys([*current.get(rule_key, []), *cols]))
+            if combined:
+                current[rule_key] = combined
 
     frontmatter: dict[str, Any] = {
         "type": "domain_catalog",
@@ -747,6 +947,11 @@ def _upsert_domain_catalog(
         frontmatter["columns"] = merged_cols
     if merged_rules:
         frontmatter["table_rules"] = merged_rules
+    # Preserve any additional human-authored frontmatter fields (e.g. partition_by,
+    # required_filters, tags, owner) without clobbering them on re-seed.
+    for key, val in existing_fm.items():
+        if key not in frontmatter and val is not None:
+            frontmatter[key] = val
 
     # Replace existing managed section or append cleanly
     pattern = re.compile(
@@ -779,6 +984,34 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
             except yaml.YAMLError:
                 pass
     return {}, text
+
+
+def _render_database_section(tables: list[dict[str, Any]]) -> str:
+    lines = [
+        f"## Database Tables ({len(tables)})",
+        "\n*Seeded from live database backend.*",
+        "",
+    ]
+    for table in tables:
+        lines.append(f"### `{table['table']}`")
+        if table.get("comment"):
+            lines.append(table["comment"])
+        parts = table.get("partition_by") or []
+        if parts:
+            lines.append(
+                "\n**Partition columns:** " + ", ".join(f"`{p}`" for p in parts)
+            )
+        if table.get("columns"):
+            lines.append("\n| Column | Type | Description |")
+            lines.append("|--------|------|-------------|")
+            for col in table["columns"]:
+                col_desc = str(col.get("comment") or "").replace("|", "\\|")
+                col_type = str(col.get("type") or "unknown").replace("|", "\\|")
+                lines.append(f"| `{col['name']}` | `{col_type}` | {col_desc} |")
+        else:
+            lines.append("\n*No column metadata returned by backend.*")
+        lines.append("")
+    return "\n".join(lines).rstrip()
 
 
 def _render_schema_section(tables: list[dict[str, Any]], source: str) -> str:
