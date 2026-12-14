@@ -97,17 +97,100 @@ _SQLITE_SYSTEM_TABLES: frozenset[str] = frozenset(
     }
 )
 
-_SYSTEM_UNQUALIFIED_TABLES: frozenset[str] = _SQLITE_SYSTEM_TABLES | frozenset(
+_PG_SYSTEM_TABLES: frozenset[str] = frozenset(
     {
-        "duckdb_tables",
-        "duckdb_columns",
-        "duckdb_schemas",
-        "duckdb_views",
-        "duckdb_databases",
+        "pg_am",
+        "pg_attrdef",
+        "pg_attribute",
+        "pg_available_extensions",
+        "pg_cast",
+        "pg_class",
+        "pg_collation",
+        "pg_constraint",
+        "pg_conversion",
+        "pg_database",
+        "pg_depend",
+        "pg_description",
+        "pg_enum",
+        "pg_extension",
+        "pg_foreign_server",
+        "pg_foreign_table",
+        "pg_index",
+        "pg_indexes",
+        "pg_inherits",
+        "pg_language",
+        "pg_largeobject",
+        "pg_locks",
+        "pg_matviews",
+        "pg_namespace",
+        "pg_operator",
+        "pg_partitioned_table",
+        "pg_policies",
+        "pg_prepared_statements",
+        "pg_prepared_xacts",
+        "pg_proc",
+        "pg_publication",
+        "pg_publication_tables",
+        "pg_replication_slots",
+        "pg_rewrite",
+        "pg_roles",
+        "pg_rules",
+        "pg_sequences",
+        "pg_settings",
+        "pg_shadow",
+        "pg_stat_activity",
+        "pg_stat_all_indexes",
+        "pg_stat_all_tables",
+        "pg_stat_archiver",
+        "pg_stat_bgwriter",
+        "pg_stat_database",
+        "pg_stat_database_conflicts",
+        "pg_stat_io",
+        "pg_stat_progress_vacuum",
+        "pg_stat_replication",
+        "pg_stat_slru",
+        "pg_stat_statements",
+        "pg_stat_subscription",
+        "pg_stat_sys_indexes",
+        "pg_stat_sys_tables",
+        "pg_stat_user_functions",
+        "pg_stat_user_indexes",
+        "pg_stat_user_tables",
+        "pg_stat_wal",
+        "pg_statio_all_indexes",
+        "pg_statio_all_sequences",
+        "pg_statio_all_tables",
+        "pg_statio_sys_indexes",
+        "pg_statio_sys_sequences",
+        "pg_statio_sys_tables",
+        "pg_statio_user_indexes",
+        "pg_statio_user_sequences",
+        "pg_statio_user_tables",
+        "pg_stats",
+        "pg_stats_ext",
+        "pg_tables",
+        "pg_tablespace",
+        "pg_timezone_names",
+        "pg_trigger",
+        "pg_type",
+        "pg_user",
+        "pg_views",
     }
 )
 
-_SYSTEM_UNQUALIFIED_PREFIXES: tuple[str, ...] = ("pg_",)
+_SYSTEM_UNQUALIFIED_TABLES: frozenset[str] = (
+    _SQLITE_SYSTEM_TABLES
+    | _PG_SYSTEM_TABLES
+    | frozenset(
+        {
+            "duckdb_tables",
+            "duckdb_columns",
+            "duckdb_schemas",
+            "duckdb_views",
+            "duckdb_databases",
+        }
+    )
+)
 
 
 def is_system_schema(part: str) -> bool:
@@ -123,7 +206,7 @@ def is_system_table(table: str) -> bool:
 
     Matches both schema-qualified catalog tables (e.g. ``information_schema.tables``,
     ``pg_catalog.pg_class``, ``timescaledb_information.hypertables``,
-    ``_timescaledb_catalog.hypertable``) and unqualified system relations
+    ``_timescaledb_catalog.hypertable``) and known unqualified system relations
     (e.g. ``pg_stat_user_tables``, ``pg_views``, ``sqlite_master``, ``sqlite_schema``).
     """
     norm = normalize_table_name(table)
@@ -134,8 +217,7 @@ def is_system_table(table: str) -> bool:
         if any(is_system_schema(p) for p in parts[:-1]):
             return True
         return parts[-2] in ("main", "temp") and parts[-1] in _SQLITE_SYSTEM_TABLES
-    rel = parts[0]
-    return rel in _SYSTEM_UNQUALIFIED_TABLES or rel.startswith(_SYSTEM_UNQUALIFIED_PREFIXES)
+    return parts[0] in _SYSTEM_UNQUALIFIED_TABLES
 
 
 @dataclass

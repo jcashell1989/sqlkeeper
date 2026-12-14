@@ -164,6 +164,7 @@ class TestExtractAssumptions:
     def test_user_tables_overlapping_system_names_still_flagged_as_unknown(self):
         user_queries = [
             ("SELECT * FROM analytics.pg_metrics", "analytics.pg_metrics"),
+            ("SELECT * FROM pg_metrics", "pg_metrics"),
             ("SELECT * FROM analytics.duckdb_tables", "analytics.duckdb_tables"),
             ("SELECT * FROM metadata", "metadata"),
             ("SELECT * FROM system", "system"),

@@ -111,6 +111,7 @@ class TestCheckQueryOffline:
         cfg = Config(dialect="postgres")
         for sql, table_name in [
             ("SELECT * FROM analytics.pg_metrics", "analytics.pg_metrics"),
+            ("SELECT * FROM pg_metrics", "pg_metrics"),
             ("SELECT * FROM analytics.duckdb_tables", "analytics.duckdb_tables"),
             ("SELECT * FROM metadata", "metadata"),
         ]:
