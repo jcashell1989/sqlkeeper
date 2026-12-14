@@ -60,6 +60,21 @@ def _is_system_schema(schema: str) -> bool:
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _READONLY_ENGINES_LOCK = threading.Lock()
 _READONLY_PROTECTED_ENGINES: weakref.WeakSet[Engine] = weakref.WeakSet()
+_SQLITE_POOL_LOCKS_GUARD = threading.Lock()
+_SQLITE_POOL_LOCKS: weakref.WeakKeyDictionary[Any, threading.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_sqlite_shared_lock(engine: Engine) -> threading.Lock:
+    """Return a shared lock keyed by the engine's pool so all backends sharing a StaticPool serialize."""
+    key = getattr(engine, "pool", None) or engine
+    with _SQLITE_POOL_LOCKS_GUARD:
+        lock = _SQLITE_POOL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SQLITE_POOL_LOCKS[key] = lock
+        return lock
 
 
 def _parse_table_parts(table_name: str) -> tuple[str, str, str]:
@@ -77,12 +92,16 @@ def _parse_table_parts(table_name: str) -> tuple[str, str, str]:
 def _is_in_memory_sqlite_dsn(
     dsn: str, connect_args: dict[str, Any] | None = None
 ) -> bool:
-    """Return True only if SQLAlchemy/SQLite will open an in-memory database for ``dsn``.
+    """Return True only if SQLAlchemy/SQLite will actually open an in-memory database.
 
-    Matches ``sqlite://``, ``sqlite:///``, ``sqlite:///:memory:``, and URI-mode
-    in-memory forms (``uri=true`` with ``mode=memory`` or ``file::memory:``).
-    A disk path like ``sqlite:///orders.db?mode=memory`` WITHOUT ``uri=true`` is
-    opened as a disk file by SQLAlchemy and therefore returns ``False``.
+    Matches ``sqlite://``, ``sqlite:///``, ``sqlite:///:memory:``, and true SQLite URI
+    in-memory targets where ``uri=true`` is enabled AND the filename uses the ``file:``
+    URI prefix with either exact path ``:memory:`` (e.g. ``file::memory:`` /
+    ``file::memory:?cache=shared``) or ``mode=memory`` (e.g. ``file:memdb?mode=memory``).
+
+    Disk targets like ``sqlite:///orders.db?mode=memory``,
+    ``sqlite:///orders.db?uri=true&mode=memory`` (missing ``file:`` prefix), and
+    ``sqlite:///file::memory:backup?uri=true`` return ``False``.
     """
     if not dsn:
         return False
@@ -100,19 +119,28 @@ def _is_in_memory_sqlite_dsn(
     raw_uri_q = url.query.get("uri")
     uri_q = raw_uri_q[0] if isinstance(raw_uri_q, (list, tuple)) else raw_uri_q
     uri_enabled = bool((connect_args or {}).get("uri"))
-    if uri_q is not None:
+    if uri_q is not None and str(uri_q).strip():
         try:
             uri_enabled = uri_enabled or _parse_bool(uri_q)
         except ValueError:
             pass
 
-    if uri_enabled:
+    # SQLite only interprets URI syntax (including mode=memory / :memory:) when BOTH
+    # uri=True is enabled AND the database target begins with the `file:` URI scheme.
+    if uri_enabled and db.lower().startswith("file:"):
+        after_file = db[5:]
+        uri_path, _, embedded_query = after_file.partition("?")
+        if uri_path == ":memory:":
+            return True
+
         raw_mode = url.query.get("mode")
         mode_val = raw_mode[0] if isinstance(raw_mode, (list, tuple)) else raw_mode
         if mode_val is not None and str(mode_val).strip().lower() == "memory":
             return True
-        if db.lower().startswith("file::memory:"):
-            return True
+        if embedded_query:
+            embedded_qs = parse_qs(embedded_query, keep_blank_values=True)
+            if any(v.strip().lower() == "memory" for v in embedded_qs.get("mode", [])):
+                return True
 
     return False
 
@@ -121,14 +149,19 @@ def _parse_duckdb_dsn(dsn: str, *, default_read_only: bool = True) -> tuple[str,
     """Parse duckdb:// DSN into (database_path, read_only).
 
     File-backed DuckDB databases default to ``default_read_only`` (``True``) unless
-    explicitly overridden via ``?read_only=false``. Unrecognized Boolean values for
-    ``read_only`` raise ``BackendError`` rather than silently disabling protection.
-    In-memory DuckDB databases cannot be opened read-only and always return ``False``.
+    explicitly overridden via ``?read_only=false``. Blank, whitespace-only, or
+    unrecognized Boolean values for ``read_only`` raise ``BackendError`` rather than
+    silently disabling protection. In-memory DuckDB databases always return ``False``.
     """
     parsed = urlparse(dsn)
-    qs = parse_qs(parsed.query)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
     if "read_only" in qs:
         raw_ro = qs["read_only"][0]
+        if not str(raw_ro).strip():
+            raise BackendError(
+                f"Invalid DuckDB read_only query parameter: {raw_ro!r}. "
+                "Use true/false, 1/0, yes/no, or on/off."
+            )
         try:
             read_only = _parse_bool(raw_ro)
         except ValueError as exc:
@@ -295,16 +328,28 @@ class DirectBackend(ExecutionBackend):
         self._tables_cache: tuple[float, list[TableInfo]] | None = None
         self._schema_cache: dict[str, tuple[float, TableInfo | None]] = {}
 
-        # Enforce read-only protection on injected real SQLAlchemy Engine instances too
-        if engine is not None and self.read_only and isinstance(engine, Engine):
-            scheme = self._effective_scheme()
-            effective_dsn = self.dsn or str(engine.url)
-            is_memory_sqlite = scheme == "sqlite" and _is_in_memory_sqlite_dsn(
-                effective_dsn, self.connect_args
-            )
-            self._attach_readonly_listeners(
-                engine, scheme, is_memory_sqlite=is_memory_sqlite
-            )
+        # Enforce read-only protection on injected real SQLAlchemy Engine instances too.
+        # Always trust the injected engine's actual dialect & URL rather than a potentially
+        # conflicting `dsn` argument (and reject explicit scheme conflicts).
+        if engine is not None and isinstance(engine, Engine):
+            engine_scheme = engine.url.get_backend_name().lower()
+            if self.dsn and "://" in self.dsn:
+                dsn_scheme = self.dsn.split("://", 1)[0].split("+", 1)[0].lower()
+                norm_engine = "postgresql" if engine_scheme == "postgres" else engine_scheme
+                norm_dsn = "postgresql" if dsn_scheme == "postgres" else dsn_scheme
+                if norm_dsn != norm_engine:
+                    raise ValueError(
+                        f"Conflicting DSN scheme '{dsn_scheme}' and injected engine backend "
+                        f"'{engine_scheme}'."
+                    )
+            if self.read_only:
+                engine_url_str = engine.url.render_as_string(hide_password=False)
+                is_memory_sqlite = engine_scheme == "sqlite" and _is_in_memory_sqlite_dsn(
+                    engine_url_str, self.connect_args
+                )
+                self._attach_readonly_listeners(
+                    engine, engine_scheme, is_memory_sqlite=is_memory_sqlite
+                )
 
     def invalidate_cache(self) -> None:
         """Clear cached table lists and table schemas."""
@@ -430,6 +475,8 @@ class DirectBackend(ExecutionBackend):
         return self._execute_sqlalchemy(sql, max_rows, start)
 
     def _effective_scheme(self) -> str:
+        if self._engine is not None and isinstance(self._engine, Engine):
+            return self._engine.url.get_backend_name().lower()
         if self.dsn and "://" in self.dsn:
             return self.dsn.split("://", 1)[0].split("+", 1)[0].lower()
         if self._engine is not None and getattr(self._engine, "dialect", None) is not None:
@@ -555,13 +602,18 @@ class DirectBackend(ExecutionBackend):
         sqlite_timed_out = False
         raw_sqlite_conn: Any = None
         # StaticPool shares a single underlying DBAPI connection across threads (e.g.
-        # sqlite:///:memory:). Serialize executions on shared SQLite connections so
-        # concurrent progress handlers cannot overwrite or clear each other.
+        # sqlite:///:memory:). Serialize executions across ALL backends sharing the same
+        # pool/engine so concurrent progress handlers cannot overwrite or clear each other.
+        engine_url_str = (
+            engine.url.render_as_string(hide_password=False)
+            if isinstance(engine, Engine)
+            else self.dsn
+        )
         use_shared_lock = scheme == "sqlite" and (
             isinstance(getattr(engine, "pool", None), StaticPool)
-            or _is_in_memory_sqlite_dsn(self.dsn, self.connect_args)
+            or _is_in_memory_sqlite_dsn(engine_url_str, self.connect_args)
         )
-        exec_guard = self._sqlite_shared_lock if use_shared_lock else nullcontext()
+        exec_guard = _get_sqlite_shared_lock(engine) if use_shared_lock else nullcontext()
 
         try:
             with exec_guard, engine.connect() as conn:

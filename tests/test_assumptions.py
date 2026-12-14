@@ -436,16 +436,32 @@ class TestScopedFilterRules:
     def test_rejects_self_comparisons_and_unrestricted_or_disjunctions(self):
         rules = [TableRule(table="orders", required_filters=["tenant"])]
 
-        # Trivial self-comparisons must NOT satisfy required filters
+        # Trivial self-comparisons, mixed IN, correlated subqueries, nested Boolean, and ungrouped EXISTS bypasses
         for sql in (
             "SELECT * FROM orders WHERE tenant = tenant",
             "SELECT * FROM orders WHERE tenant >= tenant",
             "SELECT * FROM orders WHERE COALESCE(tenant, 0) = tenant",
             "SELECT * FROM orders WHERE tenant BETWEEN tenant AND tenant",
             "SELECT * FROM orders WHERE tenant IN (tenant)",
+            "SELECT * FROM orders WHERE tenant IN (tenant, 1)",
+            "SELECT * FROM orders WHERE tenant IN (SELECT tenant)",
+            "SELECT * FROM orders WHERE (tenant = 1 OR TRUE) = TRUE",
+            "SELECT * FROM orders o WHERE o.tenant = (SELECT o.tenant)",
+            "SELECT * FROM orders o WHERE EXISTS (SELECT 1 WHERE o.tenant = o.tenant)",
+            "SELECT * FROM orders o WHERE EXISTS (SELECT COUNT(*) WHERE o.tenant = 1)",
         ):
             res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
             assert len(res.filter_violations) == 1, f"Expected violation for: {sql}"
+
+        # Legitimate equivalent predicates still pass
+        for sql in (
+            "SELECT * FROM orders WHERE tenant IN (1, 2)",
+            "SELECT * FROM orders WHERE tenant IN (SELECT id FROM active_tenants)",
+            "SELECT * FROM orders WHERE (tenant = 1 AND status = 'paid') = TRUE",
+            "SELECT * FROM orders o WHERE EXISTS (SELECT 1 FROM tenants t WHERE t.id = o.tenant)",
+        ):
+            res = extract_assumptions(sql, table_rules=rules, dialect="postgres")
+            assert res.filter_violations == [], f"Unexpected violation for: {sql}"
 
         # Disjunctions where any branch omits the required filter must NOT satisfy it
         for sql in (
@@ -508,6 +524,37 @@ class TestScopedFilterRules:
         """
         assert extract_assumptions(union_correct, table_rules=rules, dialect="postgres").filter_violations == []
 
+        # DuckDB UNION ALL BY NAME aligns by column name, NOT positional ordinal
+        union_by_name_wrong = """
+        SELECT * FROM (
+            SELECT tenant, id FROM dim
+            UNION ALL BY NAME
+            SELECT id, tenant FROM orders
+        ) x WHERE id = 1
+        """
+        assert (
+            len(
+                extract_assumptions(
+                    union_by_name_wrong, table_rules=rules, dialect="duckdb"
+                ).filter_violations
+            )
+            == 1
+        )
+
+        union_by_name_right = """
+        SELECT * FROM (
+            SELECT tenant, id FROM dim
+            UNION ALL BY NAME
+            SELECT id, tenant FROM orders
+        ) x WHERE tenant = 1
+        """
+        assert (
+            extract_assumptions(
+                union_by_name_right, table_rules=rules, dialect="duckdb"
+            ).filter_violations
+            == []
+        )
+
         # DuckDB SELECT * REPLACE / EXCLUDE / RENAME
         duck_replace = """
         WITH x AS (SELECT * REPLACE (0 AS tenant) FROM orders)
@@ -547,3 +594,13 @@ class TestScopedFilterRules:
             extract_assumptions(semi_filtered, table_rules=rules, dialect="duckdb").filter_violations
             == []
         )
+
+        # ANTI JOIN preserves non-matching rows from the LEFT table, so ON does NOT filter left `orders`
+        anti_left_preserved = (
+            "SELECT * FROM orders ANTI JOIN dim ON orders.id = dim.id AND orders.tenant = 1"
+        )
+        res_anti_left = extract_assumptions(
+            anti_left_preserved, table_rules=rules, dialect="duckdb"
+        )
+        assert len(res_anti_left.filter_violations) == 1
+        assert res_anti_left.filter_violations[0].table == "orders"

@@ -228,24 +228,40 @@ class TestTrinoIntegration:
             max_limit=3,
             query_timeout_seconds=30.0,
         )
+        created_schemas: list[str] = []
+        created_tables: list[str] = []
+        primary_exc: BaseException | None = None
         try:
-            # Seed isolated per-run schemas/tables so existing tables in any Trino environment are never touched
+            # Seed isolated per-run schemas/tables, tracking only objects we actually created
             async with DirectBackend(dsn=TRINO_DSN, query_timeout_seconds=30.0) as setup_backend:
-                for ddl in (
-                    f"CREATE SCHEMA warehouse.{sales_schema}",
-                    f"CREATE SCHEMA staging.{analytics_schema}",
+                await setup_backend.execute(f"CREATE SCHEMA warehouse.{sales_schema}", max_rows=10)
+                created_schemas.append(f"warehouse.{sales_schema}")
+                await setup_backend.execute(
+                    f"CREATE SCHEMA staging.{analytics_schema}", max_rows=10
+                )
+                created_schemas.append(f"staging.{analytics_schema}")
+
+                await setup_backend.execute(
                     f"CREATE TABLE {orders_fqn} (order_id BIGINT, customer_id BIGINT, amount DOUBLE)",
-                    (
-                        f"INSERT INTO {orders_fqn} VALUES "
-                        "(1, 10, 50.0), (2, 10, 75.5), (3, 11, 120.0), (4, 12, 30.0), (5, 12, 99.0)"
-                    ),
+                    max_rows=10,
+                )
+                created_tables.append(orders_fqn)
+                await setup_backend.execute(
+                    f"INSERT INTO {orders_fqn} VALUES "
+                    "(1, 10, 50.0), (2, 10, 75.5), (3, 11, 120.0), (4, 12, 30.0), (5, 12, 99.0)",
+                    max_rows=10,
+                )
+
+                await setup_backend.execute(
                     f"CREATE TABLE {events_fqn} (event_id BIGINT, order_id BIGINT, event_type VARCHAR)",
-                    (
-                        f"INSERT INTO {events_fqn} VALUES "
-                        "(100, 1, 'placed'), (101, 2, 'paid'), (102, 3, 'shipped')"
-                    ),
-                ):
-                    await setup_backend.execute(ddl, max_rows=10)
+                    max_rows=10,
+                )
+                created_tables.append(events_fqn)
+                await setup_backend.execute(
+                    f"INSERT INTO {events_fqn} VALUES "
+                    "(100, 1, 'placed'), (101, 2, 'paid'), (102, 3, 'shipped')",
+                    max_rows=10,
+                )
 
             async with DirectBackend(
                 dsn=TRINO_DSN,
@@ -309,15 +325,24 @@ class TestTrinoIntegration:
                 assert "LIMIT 3" in res_clamped.sql_executed.upper()
                 assert res_clamped.row_count == 3
                 assert res_clamped.rows == [[1, 50.0], [2, 75.5], [3, 120.0]]
+        except BaseException as exc:
+            primary_exc = exc
+            raise
         finally:
-            async with DirectBackend(dsn=TRINO_DSN, query_timeout_seconds=30.0) as cleanup:
-                for ddl in (
-                    f"DROP TABLE IF EXISTS {orders_fqn}",
-                    f"DROP TABLE IF EXISTS {events_fqn}",
-                    f"DROP SCHEMA IF EXISTS warehouse.{sales_schema}",
-                    f"DROP SCHEMA IF EXISTS staging.{analytics_schema}",
-                ):
-                    try:
-                        await cleanup.execute(ddl, max_rows=10)
-                    except Exception:
-                        pass
+            cleanup_errors: list[str] = []
+            if created_tables or created_schemas:
+                async with DirectBackend(dsn=TRINO_DSN, query_timeout_seconds=30.0) as cleanup:
+                    for tbl in reversed(created_tables):
+                        try:
+                            await cleanup.execute(f"DROP TABLE IF EXISTS {tbl}", max_rows=10)
+                        except Exception as exc:
+                            cleanup_errors.append(f"DROP TABLE {tbl}: {exc}")
+                    for sch in reversed(created_schemas):
+                        try:
+                            await cleanup.execute(f"DROP SCHEMA IF EXISTS {sch}", max_rows=10)
+                        except Exception as exc:
+                            cleanup_errors.append(f"DROP SCHEMA {sch}: {exc}")
+            if cleanup_errors and primary_exc is None:
+                raise AssertionError(
+                    "Trino integration test cleanup failed: " + "; ".join(cleanup_errors)
+                )
