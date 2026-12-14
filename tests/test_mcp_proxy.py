@@ -20,11 +20,11 @@ _DUMMY_UPSTREAM_SERVER = textwrap.dedent(
     import json
     import os
     import sqlite3
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
-    mcp = FastMCP("dummy-upstream-db")
+    mcp = MCPServer("dummy-upstream-db")
 
-    _conn = sqlite3.connect(":memory:")
+    _conn = sqlite3.connect(":memory:", check_same_thread=False)
     _conn.executescript(
         '''
         CREATE TABLE orders (
@@ -222,7 +222,7 @@ class TestMcpProxyHttpAndFallback:
     async def test_streamable_http_transport_and_info_schema_fallback(self):
         fake_tool = MagicMock()
         fake_tool.name = "execute_query"
-        fake_tool.inputSchema = {"properties": {"query": {"type": "string"}}}
+        fake_tool.input_schema = {"properties": {"query": {"type": "string"}}}
 
         fake_session = AsyncMock()
         fake_session.initialize = AsyncMock()
@@ -233,8 +233,8 @@ class TestMcpProxyHttpAndFallback:
             item.text = payload
             res = MagicMock()
             res.content = [item]
-            res.isError = False
-            res.structuredContent = None
+            res.is_error = False
+            res.structured_content = None
             return res
 
         async def _fake_call_tool(name, args):
@@ -252,18 +252,36 @@ class TestMcpProxyHttpAndFallback:
 
         fake_session.call_tool = AsyncMock(side_effect=_fake_call_tool)
 
+        captured_headers: dict[str, str] | None = None
+        client_closed = False
+
         @asynccontextmanager
-        async def _fake_http_client(url, headers=None):
+        async def _fake_create_http_client(headers=None, **_kwargs):
+            nonlocal captured_headers, client_closed
+            captured_headers = headers
+            yield MagicMock(name="http_client")
+            client_closed = True
+
+        @asynccontextmanager
+        async def _fake_http_client(url, *, http_client=None, **_kwargs):
             assert url == "https://mcp.example.com/mcp"
-            assert headers == {"Authorization": "Bearer secret"}
-            yield (MagicMock(), MagicMock(), lambda: "sess-1")
+            assert http_client is not None
+            assert captured_headers == {"Authorization": "Bearer secret"}
+            yield (MagicMock(), MagicMock())
 
         @asynccontextmanager
         async def _fake_session_ctx(read, write):
             yield fake_session
 
         with (
-            patch("sqlkeeper.backends.mcp_proxy.streamablehttp_client", _fake_http_client),
+            patch(
+                "sqlkeeper.backends.mcp_proxy.create_mcp_http_client",
+                _fake_create_http_client,
+            ),
+            patch(
+                "sqlkeeper.backends.mcp_proxy.streamable_http_client",
+                _fake_http_client,
+            ),
             patch("sqlkeeper.backends.mcp_proxy.ClientSession", _fake_session_ctx),
         ):
             backend = McpProxyBackend(
@@ -287,3 +305,5 @@ class TestMcpProxyHttpAndFallback:
                 assert schema is not None
                 assert schema.full_name == "analytics.events"
                 assert [c.name for c in schema.columns] == ["event_id"]
+
+            assert client_closed is True

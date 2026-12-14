@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 from sqlkeeper.backends.base import (
     BackendAuthError,
@@ -132,7 +132,9 @@ def _is_auth_text(message: str) -> bool:
 
 
 def _tool_properties(tool: Tool) -> dict[str, Any]:
-    schema = getattr(tool, "inputSchema", None) or {}
+    schema = getattr(tool, "input_schema", None)
+    if not isinstance(schema, dict):
+        schema = getattr(tool, "inputSchema", None)
     if isinstance(schema, dict):
         props = schema.get("properties")
         if isinstance(props, dict):
@@ -210,10 +212,15 @@ class McpProxyBackend(ExecutionBackend):
         stack = AsyncExitStack()
         try:
             if self.config.transport == "http":
-                read_stream, write_stream, _ = await stack.enter_async_context(
-                    streamablehttp_client(
+                http_client = None
+                if self.config.headers:
+                    http_client = await stack.enter_async_context(
+                        create_mcp_http_client(headers=self.config.headers)
+                    )
+                read_stream, write_stream = await stack.enter_async_context(
+                    streamable_http_client(
                         url=self.config.url,
-                        headers=self.config.headers or None,
+                        http_client=http_client,
                     )
                 )
             elif self.config.transport == "stdio":
@@ -592,7 +599,7 @@ class McpProxyBackend(ExecutionBackend):
 
 
 def _extract_tool_text(call_result: Any) -> str:
-    """Extract combined text payload from an MCP CallToolResult, raising on isError."""
+    """Extract combined text payload from an MCP CallToolResult, raising on is_error."""
     chunks: list[str] = []
     for item in getattr(call_result, "content", None) or []:
         text = getattr(item, "text", None)
@@ -600,7 +607,8 @@ def _extract_tool_text(call_result: Any) -> str:
             chunks.append(str(text))
     combined = "\n".join(chunks).strip()
 
-    if getattr(call_result, "isError", False):
+    is_error = getattr(call_result, "is_error", False)
+    if is_error:
         msg = combined or "Upstream MCP tool returned an error."
         if _is_auth_text(msg):
             raise BackendAuthError(msg)
@@ -610,9 +618,9 @@ def _extract_tool_text(call_result: Any) -> str:
 
 
 def _try_parse_json(text: str, call_result: Any) -> Any:
-    structured = getattr(call_result, "structuredContent", None)
+    structured = getattr(call_result, "structured_content", None)
     if structured is not None:
-        # FastMCP wraps plain string return values as {"result": "<str>"}.
+        # MCPServer wraps plain string return values as {"result": "<str>"}.
         if (
             isinstance(structured, dict)
             and set(structured.keys()) == {"result"}
