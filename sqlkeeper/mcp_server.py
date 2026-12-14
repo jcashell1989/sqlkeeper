@@ -23,7 +23,7 @@ from sqlkeeper.config import Config, load_config
 from sqlkeeper.executor import check_query, execute_query
 from sqlkeeper.knowledge.store import KnowledgeStore
 from sqlkeeper.knowledge.validator import validate_all_async, write_report
-from sqlkeeper.validator import table_matches
+from sqlkeeper.validator import normalize_table_name, table_matches
 
 
 def _build_instructions(config: Config) -> str:
@@ -139,7 +139,7 @@ def create_server(
 
         kb_lines: list[str] = []
         backend_lines: list[str] = []
-        total_shown = 0
+        shown_unique_tables: set[str] = set()
         fallback_browse = False
 
         if not broad:
@@ -147,7 +147,9 @@ def create_server(
             knowledge_table_names: list[str] = []
 
             for entry in knowledge_entries[:5]:
-                if entry.entry_type == "domain_catalog" and entry.tables:
+                if not entry.tables:
+                    continue
+                if entry.entry_type == "domain_catalog":
                     matching = [
                         t for t in entry.tables if any(kw in t.lower() for kw in keywords)
                     ]
@@ -155,7 +157,7 @@ def create_server(
                         kw in entry.domain.lower() or kw in entry.title.lower()
                         for kw in keywords
                     ):
-                        matching = entry.tables[:10]
+                        matching = list(entry.tables)
                     if matching:
                         shown = matching[:15]
                         kb_lines.append(f"- **{entry.title}** ({entry.domain})")
@@ -165,73 +167,83 @@ def create_server(
                         if len(matching) > 15:
                             kb_lines.append(f"  *...and {len(matching) - 15} more*")
                         knowledge_table_names.extend(shown)
-                        total_shown += len(shown)
-                else:
-                    kb_lines.append(f"- **{entry.title}** ({entry.domain})")
-                    if entry.tables:
-                        shown = entry.tables[:10]
-                        kb_lines.append(
-                            f"  Tables: {', '.join(f'`{t}`' for t in shown)}"
+                        shown_unique_tables.update(
+                            norm for t in shown if (norm := normalize_table_name(t))
                         )
-                        knowledge_table_names.extend(shown)
-                        total_shown += len(shown)
+                else:
+                    shown = entry.tables[:10]
+                    kb_lines.append(f"- **{entry.title}** ({entry.domain})")
+                    kb_lines.append(
+                        f"  Tables: {', '.join(f'`{t}`' for t in shown)}"
+                    )
+                    if len(entry.tables) > 10:
+                        kb_lines.append(f"  *...and {len(entry.tables) - 10} more*")
+                    knowledge_table_names.extend(shown)
+                    shown_unique_tables.update(
+                        norm for t in shown if (norm := normalize_table_name(t))
+                    )
 
             if active_backend is not None and keywords:
                 try:
                     raw_backend = await active_backend.discover_tables(keywords, limit=20)
-                    backend_only = [
-                        t
-                        for t in raw_backend
-                        if not any(
-                            table_matches(t.qualified_name, kt)
-                            for kt in knowledge_table_names
-                        )
-                    ]
+                    backend_only = _filter_unambiguous_backend_duplicates(
+                        raw_backend, knowledge_table_names
+                    )
                     for table in backend_only[:20]:
                         label = table.qualified_name or table.full_name or table.name
                         backend_lines.append(f"- `{label}`")
-                    total_shown += len(backend_only[:20])
+                        norm = normalize_table_name(label)
+                        if norm:
+                            shown_unique_tables.add(norm)
                 except (BackendAuthError, BackendError) as exc:
                     backend_error = str(exc)
                 except Exception as exc:
                     backend_error = str(exc)
 
-        if broad or (not kb_lines and not backend_lines):
+        if broad or not shown_unique_tables:
             fallback_browse = not broad
+            kb_lines = []
+            backend_lines = []
+            shown_unique_tables = set()
             browse_kb_tables: list[str] = []
+
             by_domain: dict[str, list[str]] = {}
+            by_domain_seen: dict[str, set[str]] = {}
             for entry in store.get():
+                if not entry.tables:
+                    continue
                 dom = entry.domain or "general"
                 bucket = by_domain.setdefault(dom, [])
+                seen_in_dom = by_domain_seen.setdefault(dom, set())
                 for tbl in entry.tables:
-                    if not any(table_matches(tbl, existing) for existing in bucket):
+                    norm = normalize_table_name(tbl)
+                    if norm and norm not in seen_in_dom:
+                        seen_in_dom.add(norm)
                         bucket.append(tbl)
 
-            for dom in sorted(by_domain)[:10]:
-                dom_tables = by_domain[dom]
-                if not dom_tables:
-                    continue
+            populated_domains = [
+                (dom, tbls) for dom, tbls in sorted(by_domain.items()) if tbls
+            ]
+            for dom, dom_tables in populated_domains[:10]:
                 shown = dom_tables[:10]
                 kb_lines.append(f"- **Domain `{dom}`** ({len(dom_tables)} tables)")
                 kb_lines.append(f"  Tables: {', '.join(f'`{t}`' for t in shown)}")
                 if len(dom_tables) > 10:
                     kb_lines.append(f"  *...and {len(dom_tables) - 10} more*")
                 browse_kb_tables.extend(shown)
-                total_shown += len(shown)
-            if len(by_domain) > 10:
-                kb_lines.append(f"- *...and {len(by_domain) - 10} more domains*")
+                shown_unique_tables.update(
+                    norm for t in shown if (norm := normalize_table_name(t))
+                )
+            if len(populated_domains) > 10:
+                kb_lines.append(f"- *...and {len(populated_domains) - 10} more domains*")
 
             if active_backend is not None:
                 try:
                     all_backend = await active_backend.list_tables()
-                    remaining = [
-                        t
-                        for t in all_backend
-                        if not any(
-                            table_matches(t.qualified_name or t.full_name or t.name, kt)
-                            for kt in browse_kb_tables
-                        )
-                    ]
+                    backend_error = None
+                    remaining = _filter_unambiguous_backend_duplicates(
+                        all_backend, browse_kb_tables
+                    )
                     by_schema: dict[str, list[str]] = {}
                     for table in remaining:
                         schema_label = (
@@ -252,7 +264,9 @@ def create_server(
                             backend_lines.append(
                                 f"  *...and {len(schema_tables) - 10} more*"
                             )
-                        total_shown += len(shown)
+                        shown_unique_tables.update(
+                            norm for t in shown if (norm := normalize_table_name(t))
+                        )
                     if len(by_schema) > 10:
                         backend_lines.append(
                             f"- *...and {len(by_schema) - 10} more schemas*"
@@ -261,6 +275,8 @@ def create_server(
                     backend_error = str(exc)
                 except Exception as exc:
                     backend_error = str(exc)
+
+        total_shown = len(shown_unique_tables)
 
         lines: list[str] = []
         if kb_lines:
@@ -967,6 +983,40 @@ def _truncate_markdown(
 
     notice = _format_truncation_notice(omitted_lines, omitted_chars, inspect_hint)
     return f"{kept_text}\n\n{notice}"
+
+
+def _filter_unambiguous_backend_duplicates(
+    backend_tables: list[Any],
+    knowledge_tables: list[str],
+) -> list[Any]:
+    """Remove backend tables already shown in knowledge unless a KB reference is ambiguous.
+
+    An unqualified knowledge table like ``orders`` suppresses a live backend table only
+    when it matches that exact normalized name or uniquely identifies a single live table.
+    When multiple distinct qualified live tables (e.g. ``sales.orders`` and
+    ``finance.orders``) match the same unqualified knowledge name, both are kept visible.
+    """
+    if not backend_tables or not knowledge_tables:
+        return list(backend_tables)
+
+    backend_labels = [
+        (t, normalize_table_name(t.qualified_name or t.full_name or t.name))
+        for t in backend_tables
+    ]
+    suppressed_norms: set[str] = set()
+    for kt in knowledge_tables:
+        kt_norm = normalize_table_name(kt)
+        if not kt_norm:
+            continue
+        exact_matches = [norm for _, norm in backend_labels if norm == kt_norm]
+        if exact_matches:
+            suppressed_norms.update(exact_matches)
+            continue
+        suffix_matches = [norm for _, norm in backend_labels if norm and table_matches(norm, kt_norm)]
+        if len(set(suffix_matches)) == 1:
+            suppressed_norms.add(suffix_matches[0])
+
+    return [t for t, norm in backend_labels if norm not in suppressed_norms]
 
 
 def _format_cell(value: Any) -> str:

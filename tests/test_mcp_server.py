@@ -710,10 +710,15 @@ class TestColdStartAndBroadExploration:
                 )
                 assert "### From Knowledge Base" in out
                 assert "commerce" in out
-                assert "`orders`" in out
+                assert out.count("`orders`") == 1
                 assert "### From Database Backend" in out
                 assert "`products`" in out
                 assert "Found 0 relevant tables" not in out
+
+            # Omitted argument defaults to broad cold-start discovery
+            default_out = _extract_text(await server.call_tool("discover_tables", {}))
+            assert "commerce" in default_out
+            assert "`products`" in default_out
 
     @pytest.mark.asyncio
     async def test_discover_tables_omits_empty_knowledge_header_and_falls_back(
@@ -729,19 +734,27 @@ class TestColdStartAndBroadExploration:
             "Staging views for widgets and telemetry.",
             tables=["staging.stg_monitors"],
         )
+        # Table-less glossary entry matching "glossaryterm" must NOT block fallback browse
+        store.save_active(
+            "term_mapping",
+            "glossary",
+            "GlossaryTerm Definition",
+            "GlossaryTerm is a business metric with no table list.",
+            tables=[],
+        )
 
         cfg = Config(dsn=sqlite_dsn, knowledge_dir=kdir)
         async with DirectBackend(sqlite_dsn) as backend:
             server = create_server(cfg, backend=backend)
 
-            # Matching body keyword with no matching table names -> falls back to browse, never empty KB section
-            out = _extract_text(
-                await server.call_tool("discover_tables", {"question": "widgets"})
-            )
-            assert "staging.stg_monitors" in out
-            assert "`orders`" in out
-            # Ensure no dangling empty heading
-            assert "### From Knowledge Base\n\n" not in out
+            for query in ("widgets", "glossaryterm"):
+                out = _extract_text(
+                    await server.call_tool("discover_tables", {"question": query})
+                )
+                assert "staging.stg_monitors" in out
+                assert "`orders`" in out
+                assert "Found 0 relevant tables" not in out
+                assert "### From Knowledge Base\n\n" not in out
 
         # With an empty store and no backend, never emit a dangling KB header
         empty_server = create_server(Config(knowledge_dir=str(tmp_path / "empty_k")))
@@ -752,7 +765,86 @@ class TestColdStartAndBroadExploration:
         assert "### From Knowledge Base" not in empty_out
 
     @pytest.mark.asyncio
-    async def test_get_knowledge_broad_overview_and_domain_hints(self, tmp_path):
+    async def test_discover_tables_preserves_multi_schema_live_tables_and_handles_edges(
+        self, tmp_path
+    ):
+        from sqlkeeper.backends.base import TableInfo
+
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        # Unqualified KB entry "orders" must NOT hide both sales.orders and finance.orders
+        store.save_active(
+            "term_mapping",
+            "commerce",
+            "Orders Term",
+            "General orders note.",
+            tables=["orders"],
+        )
+        # 11 empty domains must NOT hide the populated domain
+        for i in range(11):
+            store.save_active(
+                "term_mapping",
+                f"aaa_empty_{i:02d}",
+                f"Empty Note {i}",
+                "No tables here.",
+                tables=[],
+            )
+        # Duplicate table across domains counted once in total_shown
+        store.save_active(
+            "gotcha",
+            "analytics",
+            "Duplicate Orders Note",
+            "Also references orders.",
+            tables=["orders"],
+        )
+
+        mock_backend = AsyncMock()
+        mock_backend.discover_tables.side_effect = BackendError("temporary search error")
+        mock_backend.list_tables.return_value = [
+            TableInfo(name="orders", schema="sales"),
+            TableInfo(name="orders", schema="finance"),
+        ]
+
+        server = create_server(Config(knowledge_dir=kdir), backend=mock_backend)
+
+        # Broad query keeps both distinct schemas visible despite unqualified KB "orders"
+        broad_out = _extract_text(await server.call_tool("discover_tables", {"question": "*"}))
+        assert "commerce" in broad_out
+        assert "`sales.orders`" in broad_out
+        assert "`finance.orders`" in broad_out
+        # 3 unique tables shown: orders, sales.orders, finance.orders (not 4)
+        assert "Showing 3 available tables" in broad_out
+
+        # Fallback list_tables succeeding clears an earlier discover_tables error banner
+        fallback_out = _extract_text(
+            await server.call_tool("discover_tables", {"question": "unmatched_xyz"})
+        )
+        assert "Backend unreachable" not in fallback_out
+        assert "`sales.orders`" in fallback_out
+        assert "`finance.orders`" in fallback_out
+
+    @pytest.mark.asyncio
+    async def test_discover_tables_domain_title_match_reports_remaining_count(self, tmp_path):
+        kdir = str(tmp_path / "k")
+        store = KnowledgeStore(kdir)
+        store.save_active(
+            "domain_catalog",
+            "billing",
+            "Billing Domain",
+            "Billing models.",
+            tables=[f"billing.tbl_{i:02d}" for i in range(18)],
+        )
+        server = create_server(Config(knowledge_dir=kdir))
+        out = _extract_text(
+            await server.call_tool("discover_tables", {"question": "billing"})
+        )
+        assert "Found 15 relevant tables" in out
+        assert "*...and 3 more*" in out
+
+    @pytest.mark.asyncio
+    async def test_get_knowledge_broad_overview_specific_short_topics_and_domain_hints(
+        self, tmp_path
+    ):
         kdir = str(tmp_path / "k")
         store = KnowledgeStore(kdir)
         store.save_active(
@@ -769,16 +861,35 @@ class TestColdStartAndBroadExploration:
             "Exclude voided invoices.",
             tables=["billing.invoices"],
         )
+        store.save_active(
+            "term_mapping",
+            "people",
+            "HR Headcount Summary",
+            "HR Q4 active headcount count rules.",
+            tables=["people.employees"],
+        )
 
         server = create_server(Config(knowledge_dir=kdir))
 
-        for query in ("database tables overview", "*", ""):
-            out = _extract_text(await server.call_tool("get_knowledge", {"topic": query}))
-            assert "Knowledge base overview" in out
+        # Explicit overview/wildcard queries (and omitted argument) return overview
+        for args in (
+            {"topic": "database tables overview"},
+            {"topic": "list domains"},
+            {"topic": "knowledge base overview"},
+            {"topic": "*"},
+            {"topic": ""},
+            {},
+        ):
+            out = _extract_text(await server.call_tool("get_knowledge", args))
+            assert "Knowledge base overview" in out, f"Expected overview for {args}: {out}"
             assert "`staging`" in out
             assert "`billing`" in out
-            assert "Staging Domain" in out
-            assert "Refunds Caveat" in out
+
+        # Short or specific topics (HR, Q4, summary, count) MUST search directly, NOT return overview
+        for topic in ("HR", "Q4", "summary", "count"):
+            out = _extract_text(await server.call_tool("get_knowledge", {"topic": topic}))
+            assert "Knowledge base overview" not in out, f"Unexpected overview for {topic!r}"
+            assert "HR Headcount Summary" in out
 
         miss = _extract_text(
             await server.call_tool("get_knowledge", {"topic": "nonexistent_topic_xyz"})
