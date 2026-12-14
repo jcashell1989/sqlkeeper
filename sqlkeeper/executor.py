@@ -10,6 +10,7 @@ from loguru import logger
 
 from sqlkeeper.assumptions import (
     Assumptions,
+    FilterViolation,
     TableRule,
     extract_assumptions,
     format_assumptions_block,
@@ -41,6 +42,15 @@ class QueryResult:
     assumptions_text: str = ""
     suggested_learnings: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+
+
+def is_blocking_violation(violation: FilterViolation, config: Config) -> bool:
+    """Return True if ``violation`` should block execution under ``config``."""
+    if violation.rule_type == "partition_by":
+        return config.effective_partition_filter_enforcement == "block"
+    if violation.rule_type == "required_filter":
+        return config.effective_required_filter_enforcement == "block"
+    return config.filter_enforcement == "block"
 
 
 def check_query(
@@ -86,12 +96,20 @@ def check_query(
     )
     suggested = _detect_learnings(validation, assumptions, knowledge_tables or [])
 
+    blocking = [v for v in assumptions.filter_violations if is_blocking_violation(v, config)]
+    error_msg: str | None = None
+    if blocking:
+        error_msg = "Blocked by knowledge filter policy: " + "; ".join(
+            v.message for v in blocking
+        )
+
     return QueryResult(
         sql_executed=sql_to_run,
         validation=validation,
         assumptions=assumptions,
         assumptions_text=format_assumptions_block(assumptions),
         suggested_learnings=suggested,
+        error=error_msg,
     )
 
 

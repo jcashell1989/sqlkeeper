@@ -34,7 +34,7 @@ For every query, `sqlkeeper` extracts:
 - **Tables used** — unified 1/2/3-part identifiers with CTE aliases excluded, matched against `.sqlkeeper/` by trailing path segments (never raw substring matching).
 - **Join logic** — full `JOIN ON` predicates and `USING (…)` clauses.
 - **Filters & date handling** — `WHERE` predicates and temporal bounds.
-- **Guardrail warnings** — fires automatically when a table has `partition_by` or `required_filters` declared in `.sqlkeeper/` (manually or via seeding) and the query omits a `WHERE` filter on that column.
+- **Guardrail warnings & optional blocking** — evaluates `partition_by` and `required_filters` declared in `.sqlkeeper/` (manually or via seeding) per table reference and query scope. By default (`filter_enforcement: warn`), missing filters emit warnings (and fail `sqlkeeper check --strict`). Set `filter_enforcement: block` (or selectively `partition_filter_enforcement: block` / `required_filter_enforcement: block`, or env vars `SQLKEEPER_FILTER_ENFORCEMENT`, `SQLKEEPER_PARTITION_FILTER_ENFORCEMENT`, `SQLKEEPER_REQUIRED_FILTER_ENFORCEMENT`) to reject queries missing required filters in both `sqlkeeper check` and `run_query` before they ever reach the database backend.
 
 ## Offline Check & Agent Hooks (`sqlkeeper check`)
 

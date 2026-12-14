@@ -250,3 +250,31 @@ class TestLegacyTrinoFallback:
         config = Config(trino_host="trino.local", catalog="iceberg")
         assert config.effective_dsn == "trino://sqlkeeper@trino.local:8080/iceberg?http_scheme=http"
         assert config.dialect == "trino"
+
+    def test_filter_enforcement_defaults_yaml_env_and_validation(self, tmp_path, monkeypatch):
+        default_cfg = Config()
+        assert default_cfg.filter_enforcement == "warn"
+        assert default_cfg.effective_partition_filter_enforcement == "warn"
+        assert default_cfg.effective_required_filter_enforcement == "warn"
+
+        cfg_file = tmp_path / "sqlkeeper.yaml"
+        cfg_file.write_text(
+            yaml.safe_dump(
+                {
+                    "filter_enforcement": "warn",
+                    "required_filter_enforcement": "block",
+                }
+            )
+        )
+        loaded = load_config(str(cfg_file))
+        assert loaded.filter_enforcement == "warn"
+        assert loaded.effective_partition_filter_enforcement == "warn"
+        assert loaded.effective_required_filter_enforcement == "block"
+
+        monkeypatch.setenv("SQLKEEPER_FILTER_ENFORCEMENT", "block")
+        env_cfg = load_config(str(cfg_file))
+        assert env_cfg.filter_enforcement == "block"
+        assert env_cfg.effective_partition_filter_enforcement == "block"
+
+        with pytest.raises(ValueError, match="filter_enforcement"):
+            Config(filter_enforcement="invalid")

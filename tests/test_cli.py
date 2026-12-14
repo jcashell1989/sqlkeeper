@@ -124,6 +124,76 @@ class TestCliCheckCommand:
         assert bad_res.exit_code == 1
         assert "BLOCKED" in bad_res.output
 
+    def test_check_blocking_filter_enforcement_human_and_json(self, tmp_path):
+        kdir = tmp_path / "knowledge"
+        store = KnowledgeStore(str(kdir))
+        store.save_active(
+            "gotcha",
+            "sales",
+            "Orders Guardrails",
+            "Require tenant_id and order_date.",
+            tables=["sales.orders"],
+            partition_by=["order_date"],
+            required_filters=["tenant_id"],
+        )
+
+        cfg_path = tmp_path / "cfg_block.yaml"
+        cfg_path.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "postgres",
+                    "knowledge_dir": str(kdir),
+                    "filter_enforcement": "block",
+                }
+            )
+        )
+        runner = CliRunner()
+
+        # Blocking mode rejects missing filters even WITHOUT --strict (JSON)
+        json_res = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(cfg_path),
+                "check",
+                "SELECT * FROM sales.orders WHERE order_date = '2026-03-01'",
+                "--json",
+            ],
+        )
+        assert json_res.exit_code == 1
+        payload = json.loads(json_res.output)
+        assert payload["ok"] is False
+        assert payload["filter_enforcement"] == "block"
+        assert "sales.orders" in payload["error"]
+        assert "tenant_id" in payload["error"]
+        assert len(payload["filter_violations"]) == 1
+        assert payload["filter_violations"][0]["table"] == "sales.orders"
+        assert payload["filter_violations"][0]["column"] == "tenant_id"
+        assert payload["filter_violations"][0]["action"] == "block"
+
+        # Blocking mode rejects in human-readable mode and names table + column
+        human_res = runner.invoke(
+            cli,
+            ["--config", str(cfg_path), "check", "SELECT * FROM sales.orders"],
+        )
+        assert human_res.exit_code == 1
+        assert "BLOCKED:" in human_res.output
+        assert "sales.orders" in human_res.output
+        assert "tenant_id" in human_res.output
+
+        # Filtered query passes cleanly
+        ok_res = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(cfg_path),
+                "check",
+                "SELECT * FROM sales.orders WHERE order_date = '2026-03-01' AND tenant_id = 7",
+            ],
+        )
+        assert ok_res.exit_code == 0, ok_res.output
+        assert "VALID" in ok_res.output
+
 
 class TestCliSeedValidateAndQuery:
     def test_knowledge_seed_flags_and_offline_validate(self, tmp_path):
