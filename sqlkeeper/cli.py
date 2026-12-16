@@ -75,6 +75,140 @@ def cli(ctx, config_path, dialect, dsn, prompt_password):
             )
         config.trino_password = password
     ctx.obj["config"] = config
+    ctx.obj["config_path"] = config_path
+    ctx.obj["cli_dialect"] = dialect
+    ctx.obj["cli_dsn"] = dsn
+
+
+@cli.command()
+@click.argument("path", required=False, default=None)
+@click.option(
+    "--dialect",
+    "init_dialect",
+    default=None,
+    help="SQL dialect to write into sqlkeeper.yaml (e.g., postgres, sqlite, duckdb, trino)",
+)
+@click.option(
+    "--dsn",
+    "init_dsn",
+    default=None,
+    help="Optional DSN template to write into sqlkeeper.yaml (inline credentials are replaced with ${ENV_VAR})",
+)
+@click.option(
+    "--schema-dir",
+    default=None,
+    help="DDL schema directory to seed from during initialization",
+)
+@click.option(
+    "--dbt-dir",
+    default=None,
+    help="dbt project directory to seed from during initialization",
+)
+@click.option(
+    "--sqlmesh-dir",
+    default=None,
+    help="SQLMesh models directory to seed from during initialization",
+)
+@click.option(
+    "--seed/--no-seed",
+    default=True,
+    help="Automatically seed detected DDL, dbt, or SQLMesh sources (default: enabled)",
+)
+@click.pass_context
+def init(
+    ctx,
+    path,
+    init_dialect,
+    init_dsn,
+    schema_dir,
+    dbt_dir,
+    sqlmesh_dir,
+    seed,
+):
+    """Scaffold sqlkeeper.yaml and .sqlkeeper/ in the project root."""
+    from sqlkeeper.init import init_project
+
+    dialect = init_dialect or ctx.obj.get("cli_dialect") or ""
+    dsn = init_dsn or ctx.obj.get("cli_dsn") or ""
+    config_path = ctx.obj.get("config_path")
+
+    try:
+        result = init_project(
+            path,
+            config_path=config_path,
+            dialect=dialect,
+            dsn=dsn,
+            schema_dir=schema_dir,
+            dbt_dir=dbt_dir,
+            sqlmesh_dir=sqlmesh_dir,
+            seed=seed,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Initialization failed:[/red] {exc}")
+        raise SystemExit(1) from exc
+
+    console.print(f"[bold]Initialized sqlkeeper in {result.project_root}[/bold]\n")
+
+    cfg_status = "[green]created[/green]" if result.config_created else "[dim]preserved (already exists)[/dim]"
+    kdir_status = (
+        "[green]created[/green]"
+        if result.knowledge_dir_created
+        else "[dim]preserved (existing knowledge kept)[/dim]"
+    )
+    console.print(f"  Config:    {result.config_path} ({cfg_status})")
+    console.print(f"  Knowledge: {result.knowledge_dir} ({kdir_status})")
+
+    if result.credentials_redacted:
+        console.print(
+            "\n[yellow]Note:[/yellow] Inline credentials in --dsn were replaced with "
+            "${...} environment variable placeholders so secrets are not stored in sqlkeeper.yaml."
+        )
+
+    sources = result.detected_sources
+    if result.seeding_ran:
+        console.print("\n[bold]Seeded detected sources:[/bold]")
+        if sources.schema_dir is not None:
+            console.print(
+                f"  DDL ({sources.schema_dir}): [green]{result.seeded_schema_domains} domain(s)[/green]"
+            )
+        if sources.dbt_dir is not None:
+            console.print(
+                f"  dbt ({sources.dbt_dir}): [green]{result.seeded_dbt_models} model(s)[/green]"
+            )
+        if sources.sqlmesh_dir is not None:
+            console.print(
+                f"  SQLMesh ({sources.sqlmesh_dir}): [green]{result.seeded_sqlmesh_models} model(s)[/green]"
+            )
+    elif sources.any_found:
+        console.print("\n[dim]Detected local schema sources (skipped because --no-seed was set).[/dim]")
+
+    console.print("\n[bold]Next steps:[/bold]")
+    if not result.seeding_ran:
+        console.print(
+            "  1. Seed your knowledge catalog:\n"
+            "     sqlkeeper knowledge seed [--schema-dir ./schema] [--dbt-dir ./dbt] [--sqlmesh-dir ./sqlmesh/models]\n"
+            "     sqlkeeper --dsn <DSN> knowledge seed --from-db --dry-run"
+        )
+        step_check = 2
+        step_serve = 3
+    else:
+        console.print(
+            "  1. Re-seed anytime after schema changes or validate offline:\n"
+            "     sqlkeeper knowledge seed\n"
+            "     sqlkeeper knowledge validate --offline"
+        )
+        step_check = 2
+        step_serve = 3
+
+    dialect_flag = f"--dialect {result.dialect} " if result.dialect else ""
+    console.print(
+        f'  {step_check}. Check SQL offline against guardrails:\n'
+        f'     sqlkeeper {dialect_flag}check "SELECT 1" --json'
+    )
+    console.print(
+        f"  {step_serve}. Start the MCP server for your coding agent:\n"
+        "     sqlkeeper serve"
+    )
 
 
 @cli.command()

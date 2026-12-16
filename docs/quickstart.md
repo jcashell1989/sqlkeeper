@@ -28,6 +28,25 @@ uv sync                  # core (SQLite + SQLAlchemy + MCP)
 uv sync --extra postgres # or --extra duckdb / --extra trino
 ```
 
+## Project Scaffolding (`sqlkeeper init`)
+
+Initialize a new or existing project with a credential-free `sqlkeeper.yaml` and `.sqlkeeper/` knowledge directory:
+
+```bash
+# Initialize in the current project root (auto-seeds detected DDL, dbt, or SQLMesh sources)
+sqlkeeper init
+
+# Initialize a specific directory with a dialect and sanitized DSN template
+sqlkeeper init ./my-analytics --dialect postgres --dsn 'postgresql+psycopg://analyst:${PG_PASSWORD}@db.internal:5432/analytics'
+
+# Scaffold configuration and directories without running the seeder yet
+sqlkeeper init --no-seed
+```
+
+- Preserves any existing `sqlkeeper.yaml` and `.sqlkeeper/` entries on repeat runs.
+- Replaces inline credentials in `--dsn` with `${ENV_VAR}` placeholders so secrets are never written to `sqlkeeper.yaml`.
+- Reuses `sqlkeeper knowledge seed` automatically when local DDL (`schema/`), dbt (`dbt_project.yml` / `target/manifest.json`), or SQLMesh (`sqlmesh/models/`) files are present.
+
 ## Configuration
 
 `sqlkeeper` resolves the project root from your current working directory (`.git`, `sqlkeeper.yaml`, or `.sqlkeeper/`) and never writes into `site-packages`.
@@ -90,6 +109,7 @@ Add `sqlkeeper` to your MCP client config (e.g., Claude Code `~/.claude.json` or
 ## CLI Reference
 
 ```bash
+sqlkeeper init [PATH] [--dialect ...] [--dsn ...] [--no-seed]  # scaffold sqlkeeper.yaml and .sqlkeeper/
 sqlkeeper serve                                       # start MCP server over stdio
 sqlkeeper check "SELECT * FROM sales.orders"          # validate SQL offline (CI / hooks)
 sqlkeeper query "SELECT count(*) FROM sales.orders"   # run validated query via backend
