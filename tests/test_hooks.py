@@ -585,6 +585,7 @@ class TestHookReviewRegressions:
             "mysql -p -e 'DELETE FROM sales.orders'",
             "mysql -psecret_e -e 'DELETE FROM sales.orders'",
             "psql 2>&1 -c 'DELETE FROM sales.orders'",
+            "10>&1 psql -c 'DELETE FROM sales.orders'",
         ],
     )
     def test_both_adapters_deny_tricky_shell_sql_invocations(

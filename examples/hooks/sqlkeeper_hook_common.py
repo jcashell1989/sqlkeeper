@@ -522,14 +522,8 @@ def _tokenize_shell_typed(command: str) -> tuple[list[tuple[str, str]], list[str
                 i += 1
             continue
 
-        # File-descriptor redirects like 2>, 2>>, 2>&1, 1>, 0<&3
-        if (
-            ch.isdigit()
-            and not has_word
-            and not buf
-            and i + 1 < n
-            and command[i + 1] in ("<", ">")
-        ):
+        # File-descriptor redirects like 2>, 2>>, 2>&1, 10>&1, 1>, 0<&3
+        if ch.isdigit() and not has_word and not buf:
             j = i
             while j < n and command[j].isdigit():
                 j += 1
