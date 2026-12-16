@@ -1209,124 +1209,105 @@ class DirectBackend(ExecutionBackend):
                     else "Pre-flight EXPLAIN timed out on Trino."
                 )
 
-        with sa_engine.connect() as conn:
-            if remaining is not None:
-                raw_conn = (
-                    getattr(getattr(conn, "connection", None), "dbapi_connection", None)
-                    if isinstance(conn, Connection)
-                    else None
-                )
-                if raw_conn is not None and callable(getattr(raw_conn, "cursor", None)):
-                    cur = raw_conn.cursor()
-                    has_cancel = callable(getattr(cur, "cancel", None))
-                    if has_cancel:
-                        timed_out = threading.Event()
-                        done = threading.Event()
-                        holder: dict[str, Any] = {}
+        if remaining is None:
+            with sa_engine.connect() as conn:
+                res = conn.execute(text(explain_sql))
+                return list(res.fetchall())
 
-                        def _dbapi_worker() -> None:
+        timed_out = threading.Event()
+        done = threading.Event()
+        holder: dict[str, Any] = {}
+        active: dict[str, Any] = {}
+
+        def _worker() -> None:
+            cur: Any = None
+            try:
+                with sa_engine.connect() as conn:
+                    active["conn"] = conn
+                    if timed_out.is_set():
+                        return
+                    raw_conn = (
+                        getattr(getattr(conn, "connection", None), "dbapi_connection", None)
+                        if isinstance(conn, Connection)
+                        else None
+                    )
+                    if raw_conn is not None and callable(getattr(raw_conn, "cursor", None)):
+                        candidate = raw_conn.cursor()
+                        if callable(getattr(candidate, "cancel", None)):
+                            cur = candidate
+                            active["cur"] = cur
+                        else:
                             try:
-                                cur.execute(explain_sql)
-                                holder["rows"] = list(cur.fetchall())
-                            except BaseException as exc:
-                                holder["exc"] = exc
-                            finally:
-                                done.set()
-                                try:
-                                    cur.close()
-                                except Exception:
-                                    pass
+                                candidate.close()
+                            except Exception:
+                                pass
 
-                        worker = threading.Thread(target=_dbapi_worker, daemon=True)
-                        worker.start()
-                        if not done.wait(remaining):
-                            timed_out.set()
+                    if timed_out.is_set():
+                        return
 
-                            def _cancel_async() -> None:
-                                try:
-                                    cur.cancel()
-                                except Exception:
-                                    pass
-                                try:
-                                    cur.close()
-                                except Exception:
-                                    pass
-
-                            threading.Thread(target=_cancel_async, daemon=True).start()
-                            invalidate = getattr(conn, "invalidate", None)
-                            if callable(invalidate):
-                                try:
-                                    invalidate()
-                                except Exception:
-                                    pass
-                            raise BackendTimeoutError(
-                                f"Pre-flight EXPLAIN timed out after {timeout:g}s and was cancelled on Trino."
-                                if timeout is not None
-                                else "Pre-flight EXPLAIN timed out and was cancelled on Trino."
-                            )
-
-                        if "exc" in holder:
-                            exc = holder["exc"]
-                            if isinstance(exc, BackendTimeoutError):
-                                raise exc
-                            if isinstance(exc, Exception) and (
-                                timed_out.is_set() or _is_timeout_failure(exc)
-                            ):
-                                raise BackendTimeoutError(
-                                    f"Pre-flight EXPLAIN timed out after {timeout:g}s on Trino."
-                                    if timeout is not None
-                                    else f"Pre-flight EXPLAIN timed out on Trino: {exc}"
-                                ) from exc
-                            raise exc
-                        return holder.get("rows", [])
+                    if cur is not None:
+                        cur.execute(explain_sql)
+                        holder["rows"] = list(cur.fetchall())
                     else:
-                        try:
-                            cur.close()
-                        except Exception:
-                            pass
-
-                # Fallback deadline guard when DBAPI cursor.cancel() is unavailable
-                holder: dict[str, Any] = {}
-                done = threading.Event()
-
-                def _worker() -> None:
-                    try:
                         res = conn.execute(text(explain_sql))
                         holder["rows"] = list(res.fetchall())
-                    except BaseException as exc:
-                        holder["exc"] = exc
-                    finally:
-                        done.set()
+            except BaseException as exc:
+                holder["exc"] = exc
+            finally:
+                done.set()
+                if cur is not None:
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
 
-                worker = threading.Thread(target=_worker, daemon=True)
-                worker.start()
-                if not done.wait(remaining):
-                    invalidate = getattr(conn, "invalidate", None)
-                    if callable(invalidate):
-                        try:
-                            invalidate()
-                        except Exception:
-                            pass
-                    raise BackendTimeoutError(
-                        f"Pre-flight EXPLAIN timed out after {timeout:g}s on Trino."
-                        if timeout is not None
-                        else "Pre-flight EXPLAIN timed out on Trino."
-                    )
-                if "exc" in holder:
-                    exc = holder["exc"]
-                    if isinstance(exc, BackendTimeoutError):
-                        raise exc
-                    if isinstance(exc, Exception) and _is_timeout_failure(exc):
-                        raise BackendTimeoutError(
-                            f"Pre-flight EXPLAIN timed out after {timeout:g}s on Trino."
-                            if timeout is not None
-                            else f"Pre-flight EXPLAIN timed out on Trino: {exc}"
-                        ) from exc
-                    raise exc
-                return holder.get("rows", [])
+        worker = threading.Thread(target=_worker, daemon=True)
+        worker.start()
+        if not done.wait(remaining):
+            timed_out.set()
 
-            res = conn.execute(text(explain_sql))
-            return list(res.fetchall())
+            def _cancel_async() -> None:
+                cur_ref = active.get("cur")
+                if cur_ref is not None:
+                    try:
+                        cur_ref.cancel()
+                    except Exception:
+                        pass
+                    try:
+                        cur_ref.close()
+                    except Exception:
+                        pass
+                conn_ref = active.get("conn")
+                invalidate = getattr(conn_ref, "invalidate", None)
+                if callable(invalidate):
+                    try:
+                        invalidate()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_cancel_async, daemon=True).start()
+            raise BackendTimeoutError(
+                f"Pre-flight EXPLAIN timed out after {timeout:g}s on Trino."
+                if timeout is not None
+                else "Pre-flight EXPLAIN timed out on Trino."
+            )
+
+        if "exc" in holder:
+            exc = holder["exc"]
+            if isinstance(exc, BackendAuthError):
+                raise exc
+            if isinstance(exc, Exception) and _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            if isinstance(exc, BackendTimeoutError):
+                raise exc
+            if isinstance(exc, Exception) and (timed_out.is_set() or _is_timeout_failure(exc)):
+                raise BackendTimeoutError(
+                    f"Pre-flight EXPLAIN timed out after {timeout:g}s on Trino."
+                    if timeout is not None
+                    else f"Pre-flight EXPLAIN timed out on Trino: {exc}"
+                ) from exc
+            raise exc
+        return holder.get("rows", [])
 
     def _estimate_trino(self, sql: str, *, engine: str = "trino") -> PreflightEstimate:
         clean_sql = _strip_trailing_semicolons(sql)

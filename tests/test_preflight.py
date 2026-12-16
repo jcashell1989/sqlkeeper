@@ -1374,14 +1374,31 @@ Fragment 0 [SINGLE]
         assert cfg.preflight.block_bytes == 2_000_000_000
 
         # 3. Repeated identical YAML keys (e.g. duplicate block_rows) are rejected at parse time
+        # without echoing arbitrary key text (which could reference a credential via alias)
         repeated_yaml = tmp_path / "repeated.yaml"
+        secret_marker = "SUPER_SECRET_SYNTHETIC_TOKEN_9876"
         repeated_yaml.write_text(
+            f"x_anchor: &sec {secret_marker}\n"
             "preflight:\n"
-            "  block_rows: 20\n"
-            "  block_rows: 500\n"
+            "  *sec: 1\n"
+            "  *sec: 2\n"
         )
-        with pytest.raises(ValueError, match="Duplicate YAML key"):
+        with pytest.raises(ValueError, match="Duplicate YAML key") as exc_info:
             load_config(str(repeated_yaml))
+        assert secret_marker not in str(exc_info.value)
+
+        # 4. Valid YAML merge keys (`<<`) continue to load cleanly
+        merge_yaml = tmp_path / "merge.yaml"
+        merge_yaml.write_text(
+            "backend:\n"
+            "  type: direct\n"
+            "  dsn: trino://user@trino.local:8443/iceberg\n"
+            "  connect_args:\n"
+            "    <<: {http_scheme: https, verify: true}\n"
+            "    verify: false\n"
+        )
+        merged_cfg = load_config(str(merge_yaml))
+        assert merged_cfg.backend.connect_args == {"http_scheme": "https", "verify": False}
 
     @pytest.mark.asyncio
     async def test_trino_http_401_403_errors_propagate_auth_and_block_execution(self, tmp_path):
@@ -1390,15 +1407,22 @@ Fragment 0 [SINGLE]
         class HttpError(Exception):
             pass
 
-        for code in (401, 403):
-            def _raise_http_err(_stmt, _code=code):
+        for code, msg in (
+            (401, "error 401"),
+            (403, "error 403"),
+            (401, "error 401: Session timed out"),
+            (403, "error 403: Session timed out"),
+        ):
+            def _raise_http_err(_stmt, _msg=msg):
                 raise OperationalError(
-                    "EXPLAIN (FORMAT JSON) SELECT 1", {}, HttpError(f"error {_code}")
+                    "EXPLAIN (FORMAT JSON) SELECT 1", {}, HttpError(_msg)
                 )
 
             mock_engine, _ = _make_mock_sa_engine("trino", _raise_http_err)
             backend = DirectBackend(
-                dsn="trino://user@trino.local:8080/iceberg", engine=mock_engine
+                dsn="trino://user@trino.local:8080/iceberg",
+                engine=mock_engine,
+                query_timeout_seconds=1.0,
             )
             with pytest.raises(BackendAuthError):
                 await backend.estimate_query_cost("SELECT 1")
@@ -1419,10 +1443,44 @@ Fragment 0 [SINGLE]
                 await execute_query(backend, "SELECT 1", cfg)
 
     @pytest.mark.asyncio
-    async def test_trino_delayed_initial_request_bounded_and_read_timeout_does_not_retry(self):
+    async def test_trino_delayed_checkout_and_initial_request_bounded_and_read_timeout_no_retry(
+        self,
+    ):
+        import asyncio
         import time
 
         from sqlalchemy.engine import Connection
+
+        # 0. Slow connection checkout must be bounded and must NOT submit EXPLAIN after deadline
+        explain_submitted_after_checkout: list[str] = []
+
+        def _slow_connect():
+            time.sleep(0.30)
+            mock_conn = MagicMock()
+            mock_conn.execute.side_effect = lambda stmt: explain_submitted_after_checkout.append(
+                str(stmt)
+            )
+            ctx_slow = MagicMock()
+            ctx_slow.__enter__.return_value = mock_conn
+            ctx_slow.__exit__.return_value = False
+            return ctx_slow
+
+        slow_engine = MagicMock()
+        slow_engine.dialect = SimpleNamespace(name="trino")
+        slow_engine.connect.side_effect = _slow_connect
+        slow_backend = DirectBackend(
+            dsn="trino://user@trino.local:8080/iceberg",
+            engine=slow_engine,
+            query_timeout_seconds=0.06,
+        )
+        t_checkout = time.monotonic()
+        est_checkout = await slow_backend.estimate_query_cost("SELECT 1")
+        elapsed_checkout = time.monotonic() - t_checkout
+        assert est_checkout.supported is False
+        assert "timed out" in est_checkout.diagnostic.lower()
+        assert elapsed_checkout < 0.25, f"Expected bounded checkout (~0.06s), took {elapsed_checkout:.3f}s"
+        await asyncio.sleep(0.32)
+        assert explain_submitted_after_checkout == []
 
         # 1. Delayed initial HTTP response that ignores cancel() must still return near deadline
         calls_delayed: list[str] = []

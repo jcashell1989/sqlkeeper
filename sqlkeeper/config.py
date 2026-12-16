@@ -675,17 +675,15 @@ def _construct_mapping_no_duplicates(
 ) -> dict[Any, Any]:
     seen_keys: set[Any] = set()
     for key_node, _ in node.value:
+        # Leave YAML merge directives (`<<: *anchor`) for flatten_mapping()
+        if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
+            continue
         key = loader.construct_object(key_node, deep=deep)
         try:
             if key in seen_keys:
                 mark = getattr(key_node, "start_mark", None)
                 loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
-                safe_key = (
-                    f" {key!r}"
-                    if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key)
-                    else ""
-                )
-                raise _DuplicateYamlKeyError(f"Duplicate YAML key{safe_key}{loc}")
+                raise _DuplicateYamlKeyError(f"Duplicate YAML key{loc}")
             seen_keys.add(key)
         except TypeError:
             pass
