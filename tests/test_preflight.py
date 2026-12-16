@@ -1372,3 +1372,116 @@ Fragment 0 [SINGLE]
         monkeypatch.setenv("SQLKEEPER_MAX_ESTIMATED_BYTES_BLOCK", "2GB")
         cfg = load_config(str(alias_yaml))
         assert cfg.preflight.block_bytes == 2_000_000_000
+
+        # 3. Repeated identical YAML keys (e.g. duplicate block_rows) are rejected at parse time
+        repeated_yaml = tmp_path / "repeated.yaml"
+        repeated_yaml.write_text(
+            "preflight:\n"
+            "  block_rows: 20\n"
+            "  block_rows: 500\n"
+        )
+        with pytest.raises(ValueError, match="Duplicate YAML key"):
+            load_config(str(repeated_yaml))
+
+    @pytest.mark.asyncio
+    async def test_trino_http_401_403_errors_propagate_auth_and_block_execution(self, tmp_path):
+        from sqlalchemy.exc import OperationalError
+
+        class HttpError(Exception):
+            pass
+
+        for code in (401, 403):
+            def _raise_http_err(_stmt, _code=code):
+                raise OperationalError(
+                    "EXPLAIN (FORMAT JSON) SELECT 1", {}, HttpError(f"error {_code}")
+                )
+
+            mock_engine, _ = _make_mock_sa_engine("trino", _raise_http_err)
+            backend = DirectBackend(
+                dsn="trino://user@trino.local:8080/iceberg", engine=mock_engine
+            )
+            with pytest.raises(BackendAuthError):
+                await backend.estimate_query_cost("SELECT 1")
+
+            cfg = Config(
+                dialect="trino",
+                dsn="trino://user@trino.local:8080/iceberg",
+                preflight=PreflightConfig(block_bytes="1GB"),
+            )
+            with (
+                patch.object(
+                    backend,
+                    "execute",
+                    side_effect=AssertionError("execute() must not run after auth error"),
+                ),
+                pytest.raises(BackendAuthError),
+            ):
+                await execute_query(backend, "SELECT 1", cfg)
+
+    @pytest.mark.asyncio
+    async def test_trino_delayed_initial_request_bounded_and_read_timeout_does_not_retry(self):
+        import time
+
+        from sqlalchemy.engine import Connection
+
+        # 1. Delayed initial HTTP response that ignores cancel() must still return near deadline
+        calls_delayed: list[str] = []
+
+        class _BlockingInitialCursor:
+            def execute(self, sql: str):
+                calls_delayed.append(sql)
+                time.sleep(0.35)
+
+            def fetchall(self):
+                return []
+
+            def cancel(self):
+                # Simulates Trino cancel() having no queryId yet while initial HTTP POST blocks
+                pass
+
+            def close(self):
+                pass
+
+        raw_conn = MagicMock()
+        raw_conn.cursor.return_value = _BlockingInitialCursor()
+        mock_conn = MagicMock(spec=Connection)
+        mock_conn.connection = SimpleNamespace(dbapi_connection=raw_conn)
+        ctx = MagicMock()
+        ctx.__enter__.return_value = mock_conn
+        ctx.__exit__.return_value = False
+        mock_engine = MagicMock()
+        mock_engine.dialect = SimpleNamespace(name="trino")
+        mock_engine.connect.return_value = ctx
+
+        backend = DirectBackend(
+            dsn="trino://user@trino.local:8080/iceberg",
+            engine=mock_engine,
+            query_timeout_seconds=0.05,
+        )
+        t0 = time.monotonic()
+        est = await backend.estimate_query_cost("SELECT 1")
+        elapsed = time.monotonic() - t0
+        assert est.supported is False
+        assert "timed out" in est.diagnostic.lower()
+        assert elapsed < 0.25, f"Expected bounded deadline (~0.05s), took {elapsed:.3f}s"
+        assert len(calls_delayed) == 1
+
+        # 2. Transport ReadTimeout on FORMAT JSON must NOT retry plain EXPLAIN
+        class ReadTimeout(Exception):
+            pass
+
+        seen_rt: list[str] = []
+
+        def _raise_read_timeout(stmt):
+            seen_rt.append(str(stmt))
+            raise ReadTimeout("HTTPSConnectionPool(host='trino.local'): Read timed out.")
+
+        rt_engine, _ = _make_mock_sa_engine("trino", _raise_read_timeout)
+        rt_backend = DirectBackend(
+            dsn="trino://user@trino.local:8080/iceberg",
+            engine=rt_engine,
+        )
+        est_rt = await rt_backend.estimate_query_cost("SELECT 1")
+        assert est_rt.supported is False
+        assert "timed out" in est_rt.diagnostic.lower()
+        assert len(seen_rt) == 1

@@ -660,6 +660,45 @@ class Config:
             self.knowledge_dir = os.path.join(self.repo_root, DEFAULT_KNOWLEDGE_DIRNAME)
 
 
+class _DuplicateYamlKeyError(ValueError):
+    """Raised when a YAML mapping contains duplicate keys."""
+
+
+class _StrictSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate keys within any mapping."""
+
+
+def _construct_mapping_no_duplicates(
+    loader: _StrictSafeLoader,
+    node: yaml.nodes.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    seen_keys: set[Any] = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            if key in seen_keys:
+                mark = getattr(key_node, "start_mark", None)
+                loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+                safe_key = (
+                    f" {key!r}"
+                    if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key)
+                    else ""
+                )
+                raise _DuplicateYamlKeyError(f"Duplicate YAML key{safe_key}{loc}")
+            seen_keys.add(key)
+        except TypeError:
+            pass
+    loader.flatten_mapping(node)
+    return loader.construct_mapping(node, deep=deep)
+
+
+_StrictSafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping_no_duplicates,
+)
+
+
 def _load_yaml_dict(path: Path) -> dict[str, Any]:
     """Load a YAML mapping from ``path`` without leaking source snippets or tokens on errors."""
     try:
@@ -668,7 +707,9 @@ def _load_yaml_dict(path: Path) -> dict[str, Any]:
         raise ValueError(f"Cannot read config file {path}: {exc}") from exc
 
     try:
-        loaded = yaml.safe_load(raw)
+        loaded = yaml.load(raw, Loader=_StrictSafeLoader)
+    except _DuplicateYamlKeyError as exc:
+        raise ValueError(f"Invalid config file {path}: {exc}") from None
     except Exception as exc:
         mark = getattr(exc, "problem_mark", None)
         loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""

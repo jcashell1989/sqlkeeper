@@ -295,7 +295,9 @@ def _is_auth_failure(exc: Exception) -> bool:
 
     # 3. Specific auth phrases on the underlying error (never matching SQL text or bare "401")
     low = msg.lower()
-    if re.search(r"\b(?:http|status(?:\s+code)?)\s*[:=]?\s*(?:401|403)\b", low):
+    if "httperror" in cls_name and re.search(r"\b(?:401|403)\b", low):
+        return True
+    if re.search(r"\b(?:http|status(?:\s+code)?|error)\s*[:=]?\s*(?:401|403)\b", low):
         return True
     if re.search(r"\b401\s+unauthorized\b|\b403\s+forbidden\b", low):
         return True
@@ -308,20 +310,54 @@ def _is_auth_failure(exc: Exception) -> bool:
     )
 
 
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    """Return exc and its underlying orig/__cause__/__context__ chain without cycles."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        nxt = getattr(cur, "orig", None)
+        if isinstance(nxt, BaseException) and id(nxt) not in seen:
+            cur = nxt
+            continue
+        nxt = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        cur = nxt if isinstance(nxt, BaseException) else None
+    return chain
+
+
 def _is_timeout_failure(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    cls_name = type(exc).__name__.lower()
-    return (
-        "statement timeout" in msg
-        or "canceling statement due to statement timeout" in msg
-        or "57014" in msg
-        or "querycanceled" in cls_name
-        or "interruptexception" in cls_name
-        or "exceeded maximum time" in msg
-        or "query was canceled" in msg
-        or "query was cancelled" in msg
-        or ("interrupted" in msg and "sqlite" in cls_name + msg)
-    )
+    for err in _iter_exception_chain(exc):
+        if isinstance(err, (TimeoutError, BackendTimeoutError)):
+            return True
+        cls_name = type(err).__name__.lower()
+        if (
+            "timeout" in cls_name
+            or "querycanceled" in cls_name
+            or "interruptexception" in cls_name
+        ):
+            return True
+        _, msg_raw = (
+            _extract_error_without_sql(err)
+            if isinstance(err, Exception)
+            else (err, str(err))
+        )
+        msg = msg_raw.lower()
+        if (
+            "statement timeout" in msg
+            or "canceling statement due to statement timeout" in msg
+            or "57014" in msg
+            or "exceeded maximum time" in msg
+            or "query was canceled" in msg
+            or "query was cancelled" in msg
+            or "read timed out" in msg
+            or "connect timed out" in msg
+            or "timed out" in msg
+            or ("interrupted" in msg and "sqlite" in cls_name + msg)
+        ):
+            return True
+    return False
 
 
 _METRIC_SUFFIX_MULTIPLIERS: dict[str, float] = {
@@ -1185,39 +1221,64 @@ class DirectBackend(ExecutionBackend):
                     has_cancel = callable(getattr(cur, "cancel", None))
                     if has_cancel:
                         timed_out = threading.Event()
+                        done = threading.Event()
+                        holder: dict[str, Any] = {}
 
-                        def _cancel_explain() -> None:
+                        def _dbapi_worker() -> None:
+                            try:
+                                cur.execute(explain_sql)
+                                holder["rows"] = list(cur.fetchall())
+                            except BaseException as exc:
+                                holder["exc"] = exc
+                            finally:
+                                done.set()
+                                try:
+                                    cur.close()
+                                except Exception:
+                                    pass
+
+                        worker = threading.Thread(target=_dbapi_worker, daemon=True)
+                        worker.start()
+                        if not done.wait(remaining):
                             timed_out.set()
-                            try:
-                                cur.cancel()
-                            except Exception:
-                                pass
 
-                        timer = threading.Timer(remaining, _cancel_explain)
-                        timer.daemon = True
-                        timer.start()
-                        try:
-                            cur.execute(explain_sql)
-                            rows = list(cur.fetchall())
-                            if timed_out.is_set():
+                            def _cancel_async() -> None:
+                                try:
+                                    cur.cancel()
+                                except Exception:
+                                    pass
+                                try:
+                                    cur.close()
+                                except Exception:
+                                    pass
+
+                            threading.Thread(target=_cancel_async, daemon=True).start()
+                            invalidate = getattr(conn, "invalidate", None)
+                            if callable(invalidate):
+                                try:
+                                    invalidate()
+                                except Exception:
+                                    pass
+                            raise BackendTimeoutError(
+                                f"Pre-flight EXPLAIN timed out after {timeout:g}s and was cancelled on Trino."
+                                if timeout is not None
+                                else "Pre-flight EXPLAIN timed out and was cancelled on Trino."
+                            )
+
+                        if "exc" in holder:
+                            exc = holder["exc"]
+                            if isinstance(exc, BackendTimeoutError):
+                                raise exc
+                            if isinstance(exc, Exception) and (
+                                timed_out.is_set() or _is_timeout_failure(exc)
+                            ):
                                 raise BackendTimeoutError(
-                                    f"Pre-flight EXPLAIN timed out after {timeout:g}s and was cancelled on Trino."
-                                )
-                            return rows
-                        except BackendTimeoutError:
-                            raise
-                        except Exception as exc:
-                            if timed_out.is_set() or _is_timeout_failure(exc):
-                                raise BackendTimeoutError(
-                                    f"Pre-flight EXPLAIN timed out after {timeout:g}s and was cancelled on Trino."
+                                    f"Pre-flight EXPLAIN timed out after {timeout:g}s on Trino."
+                                    if timeout is not None
+                                    else f"Pre-flight EXPLAIN timed out on Trino: {exc}"
                                 ) from exc
-                            raise
-                        finally:
-                            timer.cancel()
-                            try:
-                                cur.close()
-                            except Exception:
-                                pass
+                            raise exc
+                        return holder.get("rows", [])
                     else:
                         try:
                             cur.close()
