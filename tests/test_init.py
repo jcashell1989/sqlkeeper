@@ -935,3 +935,13 @@ class TestSqlkeeperInitExistingProject:
         assert res3.exit_code == 1
         assert "symlink" in res3.output.lower()
         assert list(outside.iterdir()) == []
+
+        # 4. Falsy non-string repo_root values (false, 0, [], {}) are rejected cleanly
+        for bad_rr in ("false", "0", "[]", "{}"):
+            p_bad_rr = tmp_path / f"proj_bad_rr_{abs(hash(bad_rr))}"
+            p_bad_rr.mkdir()
+            (p_bad_rr / "sqlkeeper.yaml").write_text(f"repo_root: {bad_rr}\n")
+            res_rr = runner.invoke(cli, ["init", str(p_bad_rr)])
+            assert res_rr.exit_code == 1
+            assert "repo_root must be a string" in res_rr.output
+            assert not (p_bad_rr / ".sqlkeeper").exists()
