@@ -151,7 +151,55 @@ def _normalize_aliases(value: Any, *, strict: bool = False) -> list[str]:
     return cleaned
 
 
-_ALLOWED_TABLE_RULE_KEYS: frozenset[str] = frozenset({"partition_by", "required_filters"})
+_ALLOWED_TABLE_RULE_KEYS: frozenset[str] = frozenset(
+    {"partition_by", "required_filters", "restricted_columns", "pii_columns"}
+)
+
+
+def _dedup_str_list(*lists: list[str]) -> list[str]:
+    """Merge string lists with case-insensitive deduplication, preserving order."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for items in lists:
+        for item in items:
+            text = item.strip()
+            key = text.lower()
+            if text and key not in seen:
+                seen.add(key)
+                cleaned.append(text)
+    return cleaned
+
+
+def _normalize_entry_col_list(
+    value: Any,
+    *,
+    field_name: str,
+) -> list[str]:
+    """Validate and normalize an entry-level column list (e.g. restricted_columns)."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(f"{field_name} must contain non-empty column names.")
+        return [cleaned]
+    if isinstance(value, (list, tuple, set)):
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"{field_name} must be a list of non-empty strings."
+                )
+            text = item.strip()
+            key = text.lower()
+            if key not in seen:
+                seen.add(key)
+                result.append(text)
+        return result
+    raise ValueError(
+        f"{field_name} must be a list of column names (got {type(value).__name__})."
+    )
 
 
 def _as_strict_str_list(value: Any, *, field_name: str, table: str) -> list[str]:
@@ -184,13 +232,14 @@ def _normalize_table_rules(
     *,
     strict: bool = True,
 ) -> dict[str, dict[str, list[str]]]:
-    """Validate and normalize per-table guardrail rules ({table: {partition_by, required_filters}})."""
+    """Validate and normalize per-table guardrail rules ({table: {partition_by, required_filters, restricted_columns}})."""
     if table_rules is None:
         return {}
     if not isinstance(table_rules, dict):
         if strict:
             raise ValueError(
-                "table_rules must be a mapping of table name to {partition_by, required_filters}."
+                "table_rules must be a mapping of table name to "
+                "{partition_by, required_filters, restricted_columns}."
             )
         return {}
     if not table_rules:
@@ -206,7 +255,8 @@ def _normalize_table_rules(
         if not isinstance(raw_cfg, dict):
             if strict:
                 raise ValueError(
-                    f"table_rules['{tbl}'] must be a dict with 'partition_by' and/or 'required_filters'."
+                    f"table_rules['{tbl}'] must be a dict with 'partition_by', "
+                    "'required_filters', and/or 'restricted_columns'."
                 )
             continue
         unknown_keys = set(raw_cfg.keys()) - _ALLOWED_TABLE_RULE_KEYS
@@ -224,18 +274,30 @@ def _normalize_table_rules(
             r_flt = _as_strict_str_list(
                 raw_cfg.get("required_filters"), field_name="required_filters", table=tbl
             )
+            r_cols = _as_strict_str_list(
+                raw_cfg.get("restricted_columns"), field_name="restricted_columns", table=tbl
+            )
+            p_cols = _as_strict_str_list(
+                raw_cfg.get("pii_columns"), field_name="pii_columns", table=tbl
+            )
         else:
             p_by = _as_str_list(raw_cfg.get("partition_by"))
             r_flt = _as_str_list(raw_cfg.get("required_filters"))
+            r_cols = _as_str_list(raw_cfg.get("restricted_columns"))
+            p_cols = _as_str_list(raw_cfg.get("pii_columns"))
+        all_restricted = _dedup_str_list(r_cols, p_cols)
         if p_by:
             entry_cfg["partition_by"] = p_by
         if r_flt:
             entry_cfg["required_filters"] = r_flt
+        if all_restricted:
+            entry_cfg["restricted_columns"] = all_restricted
         if entry_cfg:
             normalized[tbl] = entry_cfg
         elif strict:
             raise ValueError(
-                f"table_rules['{tbl}'] must specify at least one non-empty 'partition_by' or 'required_filters' column."
+                f"table_rules['{tbl}'] must specify at least one non-empty "
+                "'partition_by', 'required_filters', or 'restricted_columns' column."
             )
     return normalized
 
@@ -261,15 +323,21 @@ def _validate_guardrail_scoping(
     partition_by: list[str] | None,
     required_filters: list[str] | None,
     table_rules: dict[str, dict[str, list[str]]] | None = None,
+    *,
+    restricted_columns: list[str] | None = None,
 ) -> None:
     """Reject ambiguous entry-level or unqualified per-table guardrails on multi-table entries."""
-    has_entry_guardrails = bool(_as_str_list(partition_by) or _as_str_list(required_filters))
+    has_entry_guardrails = bool(
+        _as_str_list(partition_by)
+        or _as_str_list(required_filters)
+        or _as_str_list(restricted_columns)
+    )
     if has_entry_guardrails and len(tables) > 1:
         raise ValueError(
-            "Entry-level partition_by/required_filters cannot be applied when multiple tables "
-            "are listed because they apply to every table in `tables`. Use "
-            "`table_rules={\"<table_name>\": {\"partition_by\": [...], \"required_filters\": [...]}}` "
-            "to scope guardrails to specific tables."
+            "Entry-level partition_by/required_filters/restricted_columns cannot be applied when "
+            "multiple tables are listed because they apply to every table in `tables`. Use "
+            '`table_rules={"<table_name>": {"partition_by": [...], "required_filters": [...], '
+            '"restricted_columns": [...]}}` to scope guardrails to specific tables.'
         )
     for rule_tbl in table_rules or {}:
         rule_norm = normalize_table_name(rule_tbl)
@@ -316,6 +384,13 @@ class KnowledgeEntry:
     @property
     def required_filters(self) -> list[str]:
         return _as_str_list(self.metadata.get("required_filters"))
+
+    @property
+    def restricted_columns(self) -> list[str]:
+        return _dedup_str_list(
+            _as_str_list(self.metadata.get("restricted_columns")),
+            _as_str_list(self.metadata.get("pii_columns")),
+        )
 
     @property
     def table_rules(self) -> dict[str, dict[str, list[str]]]:
@@ -655,6 +730,7 @@ class KnowledgeStore:
         aliases: list[str] | None = None,
         partition_by: list[str] | None = None,
         required_filters: list[str] | None = None,
+        restricted_columns: list[str] | None = None,
         table_rules: dict[str, dict[str, Any]] | None = None,
         columns: list[str] | dict[str, Any] | None = None,
         confidence: str = "medium",
@@ -664,10 +740,17 @@ class KnowledgeStore:
         safe_domain = _sanitize_domain(domain)
         slug = _slugify_title(title)
         norm_aliases = _normalize_aliases(aliases, strict=True)
+        norm_restricted = _normalize_entry_col_list(
+            restricted_columns, field_name="restricted_columns"
+        )
         norm_table_rules = _normalize_table_rules(table_rules, strict=True)
         effective_tables = _merge_tables(tables, norm_table_rules)
         _validate_guardrail_scoping(
-            effective_tables, partition_by, required_filters, norm_table_rules
+            effective_tables,
+            partition_by,
+            required_filters,
+            norm_table_rules,
+            restricted_columns=norm_restricted,
         )
         timestamp = date.today().isoformat()
 
@@ -686,6 +769,7 @@ class KnowledgeStore:
             aliases=norm_aliases,
             partition_by=partition_by,
             required_filters=required_filters,
+            restricted_columns=norm_restricted,
             table_rules=norm_table_rules,
             columns=columns,
         )
@@ -705,6 +789,7 @@ class KnowledgeStore:
         aliases: list[str] | None = None,
         partition_by: list[str] | None = None,
         required_filters: list[str] | None = None,
+        restricted_columns: list[str] | None = None,
         table_rules: dict[str, dict[str, Any]] | None = None,
         columns: list[str] | dict[str, Any] | None = None,
         confidence: str = "medium",
@@ -714,10 +799,17 @@ class KnowledgeStore:
         safe_domain = _sanitize_domain(domain)
         slug = _slugify_title(title)
         norm_aliases = _normalize_aliases(aliases, strict=True)
+        norm_restricted = _normalize_entry_col_list(
+            restricted_columns, field_name="restricted_columns"
+        )
         norm_table_rules = _normalize_table_rules(table_rules, strict=True)
         effective_tables = _merge_tables(tables, norm_table_rules)
         _validate_guardrail_scoping(
-            effective_tables, partition_by, required_filters, norm_table_rules
+            effective_tables,
+            partition_by,
+            required_filters,
+            norm_table_rules,
+            restricted_columns=norm_restricted,
         )
         timestamp = date.today().isoformat()
 
@@ -738,6 +830,7 @@ class KnowledgeStore:
             aliases=norm_aliases,
             partition_by=partition_by,
             required_filters=required_filters,
+            restricted_columns=norm_restricted,
             table_rules=norm_table_rules,
             columns=columns,
         )
@@ -781,6 +874,11 @@ class KnowledgeStore:
         frontmatter["tables"] = entry.tables
         if entry.aliases:
             frontmatter["aliases"] = entry.aliases
+        if entry.restricted_columns:
+            frontmatter.pop("pii_columns", None)
+            frontmatter["restricted_columns"] = entry.restricted_columns
+        if entry.table_rules:
+            frontmatter["table_rules"] = entry.table_rules
 
         dest.write_text(_render_md(frontmatter, entry.title, entry.body))
         path.unlink()
@@ -1138,6 +1236,7 @@ def _build_frontmatter(
     aliases: list[str] | None = None,
     partition_by: list[str] | None = None,
     required_filters: list[str] | None = None,
+    restricted_columns: list[str] | None = None,
     table_rules: dict[str, dict[str, list[str]]] | None = None,
     columns: list[str] | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1157,6 +1256,8 @@ def _build_frontmatter(
         fm["partition_by"] = list(partition_by)
     if required_filters:
         fm["required_filters"] = list(required_filters)
+    if restricted_columns:
+        fm["restricted_columns"] = list(restricted_columns)
     if table_rules:
         fm["table_rules"] = table_rules
     if columns:

@@ -368,6 +368,11 @@ def check(ctx, sql, limit, strict, preflight, as_json):
     warnings = [*assumption_warnings, *preflight_warnings]
     unknowns = result.assumptions.unknowns if result.assumptions else []
     violations = result.assumptions.filter_violations if result.assumptions else []
+    pii_violations = (
+        result.assumptions.pii_violations
+        if result.assumptions
+        else result.pii_violations
+    )
     ok = result.error is None and (not strict or not warnings)
 
     if as_json:
@@ -403,6 +408,22 @@ def check(ctx, sql, limit, strict, preflight, as_json):
                     "message": v.message,
                 }
                 for v in violations
+            ],
+            "pii_violations": [
+                {
+                    "table": v.table,
+                    "alias": v.alias,
+                    "column": v.column,
+                    "output_column": v.output_column,
+                    "match_type": v.match_type,
+                    "action": (
+                        "block"
+                        if config.pii.enabled and config.pii.enforcement == "block"
+                        else "warn"
+                    ),
+                    "message": v.message,
+                }
+                for v in pii_violations
             ],
             "unknowns": unknowns,
             "preflight": preflight_payload,
@@ -913,6 +934,18 @@ def query(ctx, sql, limit):
         console.print(f"[yellow]Pre-flight warning:[/yellow] {warning}")
     if result.assumptions_text:
         console.print(f"\n[dim]{result.assumptions_text}[/dim]")
+    if result.redacted_columns:
+        mode = config.pii.redaction
+        if result.redacted_columns == ["raw_text"]:
+            console.print(
+                f"[yellow]PII redaction ({mode}):[/yellow] "
+                "Unstructured text output suppressed to protect restricted columns."
+            )
+        else:
+            cols_str = ", ".join(result.redacted_columns)
+            console.print(
+                f"[yellow]PII redaction ({mode}):[/yellow] Applied to column(s): {cols_str}"
+            )
 
     if result.raw_text is not None and not result.columns:
         console.print(result.raw_text)

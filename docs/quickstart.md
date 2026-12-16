@@ -67,6 +67,14 @@ require_approval: false
 #   block_rows: 10000000
 #   warn_cost: 50000
 #   block_cost: 500000
+# Optional PII & restricted-column guardrails (strictly opt-in; disabled by default):
+# pii:
+#   enabled: true
+#   enforcement: warn        # warn | block
+#   redaction: redact        # none | redact | hash (salt via SQLKEEPER_PII_HASH_SALT env var)
+#   restricted_columns:
+#     "*": [ssn]
+#     users: [email, phone]
 ```
 
 `${VAR}` placeholders inside `dsn`, `url`, `env`, and `headers` expand automatically from your environment.
@@ -90,6 +98,11 @@ require_approval: false
 | `SQLKEEPER_MAX_ESTIMATED_ROWS_BLOCK` | none | Block before execution when estimated plan/scan rows exceed this integer count. |
 | `SQLKEEPER_MAX_ESTIMATED_COST_WARN` | none | Warn when estimated planner cost (e.g. Postgres `Total Cost`) exceeds this number. |
 | `SQLKEEPER_MAX_ESTIMATED_COST_BLOCK` | none | Block before execution when estimated planner cost exceeds this number. |
+| `SQLKEEPER_PII_ENABLED` | `false` | Opt in to PII / restricted-column AST guardrails and optional result redaction. |
+| `SQLKEEPER_PII_ENFORCEMENT` | `warn` | PII guardrail policy when enabled: `warn` (default) or `block`. |
+| `SQLKEEPER_PII_REDACTION` | `none` | Optional result transformation when enabled: `none` (default), `redact`, or `hash`. |
+| `SQLKEEPER_PII_RESTRICTED_COLUMNS` | none | Comma-separated global restricted column names (applied under `"*"`). |
+| `SQLKEEPER_PII_HASH_SALT` | empty | Optional env-only salt prepended before SHA-256 hashing when `redaction=hash`. |
 | `SQLKEEPER_REQUIRE_APPROVAL` | `false` | Stage agent learnings in `_staging/` for human CLI/git review. |
 | `SQLKEEPER_CATALOG` | none | Default catalog name for multi-catalog engines (e.g., Trino). |
 | `SQLKEEPER_BACKEND` | auto-detected | `direct` or `mcp_proxy`. |

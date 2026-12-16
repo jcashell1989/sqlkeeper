@@ -22,6 +22,7 @@ from sqlkeeper.backends.base import (
     PreflightEstimate,
 )
 from sqlkeeper.config import format_byte_size
+from sqlkeeper.pii import PiiViolation, analyze_sql_pii, apply_redaction
 from sqlkeeper.validator import (
     ValidationResult,
     inject_limit,
@@ -48,6 +49,8 @@ class QueryResult:
     assumptions_text: str = ""
     preflight: PreflightEstimate | None = None
     preflight_warnings: list[str] = field(default_factory=list)
+    pii_violations: list[PiiViolation] = field(default_factory=list)
+    redacted_columns: list[str] = field(default_factory=list)
     suggested_learnings: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
 
@@ -242,21 +245,37 @@ def check_query(
         knowledge_tables=knowledge_tables,
         dialect=dialect,
         table_rules=table_rules,
+        pii_config=config.pii,
     )
     suggested = _detect_learnings(validation, assumptions, knowledge_tables or [])
 
-    blocking = [v for v in assumptions.filter_violations if is_blocking_violation(v, config)]
-    error_msg: str | None = None
-    if blocking:
-        error_msg = "Blocked by knowledge filter policy: " + "; ".join(
-            v.message for v in blocking
+    blocking_filters = [
+        v for v in assumptions.filter_violations if is_blocking_violation(v, config)
+    ]
+    blocking_pii = (
+        list(assumptions.pii_violations)
+        if config.pii.enabled and config.pii.enforcement == "block"
+        else []
+    )
+    error_parts: list[str] = []
+    if blocking_filters:
+        error_parts.append(
+            "Blocked by knowledge filter policy: "
+            + "; ".join(v.message for v in blocking_filters)
         )
+    if blocking_pii:
+        error_parts.append(
+            "Blocked by PII / restricted-column policy: "
+            + "; ".join(v.message for v in blocking_pii)
+        )
+    error_msg: str | None = "; ".join(error_parts) if error_parts else None
 
     return QueryResult(
         sql_executed=sql_to_run,
         validation=validation,
         assumptions=assumptions,
         assumptions_text=format_assumptions_block(assumptions),
+        pii_violations=list(assumptions.pii_violations),
         suggested_learnings=suggested,
         error=error_msg,
     )
@@ -317,6 +336,7 @@ async def execute_query(
             assumptions_text=checked.assumptions_text,
             preflight=checked.preflight,
             preflight_warnings=checked.preflight_warnings,
+            pii_violations=checked.pii_violations,
             error=_format_db_error(str(exc)),
         )
     except Exception as exc:
@@ -330,6 +350,7 @@ async def execute_query(
             assumptions_text=checked.assumptions_text,
             preflight=checked.preflight,
             preflight_warnings=checked.preflight_warnings,
+            pii_violations=checked.pii_violations,
             error=_format_db_error(str(exc)),
         )
 
@@ -340,12 +361,30 @@ async def execute_query(
         and not (validation and validation.has_limit)
     )
 
+    rows = backend_res.rows
+    raw_text = backend_res.raw_text
+    redacted_columns: list[str] = []
+    if config.pii.enabled and config.pii.redaction in ("redact", "hash"):
+        pii_analysis = analyze_sql_pii(
+            checked.sql_executed,
+            pii_config=config.pii,
+            table_rules=table_rules,
+            dialect=config.dialect or None,
+        )
+        rows, raw_text, redacted_columns = apply_redaction(
+            backend_res.columns,
+            backend_res.rows,
+            backend_res.raw_text,
+            pii_analysis,
+            config.pii,
+        )
+
     result = QueryResult(
         columns=backend_res.columns,
-        rows=backend_res.rows,
+        rows=rows,
         row_count=backend_res.row_count,
         truncated=truncated,
-        raw_text=backend_res.raw_text,
+        raw_text=raw_text,
         execution_time_ms=elapsed_ms,
         sql_executed=checked.sql_executed,
         validation=checked.validation,
@@ -353,6 +392,8 @@ async def execute_query(
         assumptions_text=checked.assumptions_text,
         preflight=checked.preflight,
         preflight_warnings=checked.preflight_warnings,
+        pii_violations=checked.pii_violations,
+        redacted_columns=redacted_columns,
         suggested_learnings=checked.suggested_learnings,
     )
 
