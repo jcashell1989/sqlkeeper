@@ -7290,3 +7290,110 @@ class TestCodexRound30PiiFixes:
             ") z(a, b, c)"
         )
         assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+
+class TestCodexRound31PiiFixes:
+    """Regression tests for Codex round-31 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r31_finding1_infix_not_like_and_ilike_with_null_subject_keep_separate_slots(self):
+        """`NOT (NULL ILIKE ...)` and `NULL NOT ILIKE ...` stay distinct in BY NAME."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for expr_a, expr_b in (
+            ("NOT (NULL ILIKE 's%' ESCAPE '#')", "NULL NOT ILIKE 's%' ESCAPE '#'"),
+            ("NOT (NULL LIKE 's%' ESCAPE '#')", "NULL NOT LIKE 's%' ESCAPE '#'"),
+            (
+                "NOT (NULL::VARCHAR ILIKE 's%' ESCAPE '#')",
+                "NULL::VARCHAR NOT ILIKE 's%' ESCAPE '#'",
+            ),
+            ("NOT (NULL ILIKE NULL ESCAPE NULL)", "NULL NOT ILIKE NULL ESCAPE NULL"),
+        ):
+            sql_c = (
+                "SELECT c FROM ("
+                f"  SELECT {expr_a} FROM users "
+                "  UNION ALL BY NAME "
+                f"  SELECT {expr_b}, email FROM users"
+                ") z(a, b, c)"
+            )
+            assert (
+                len(analyze_sql_pii(sql_c, pii_config=pii_block, dialect="duckdb").violations) == 1
+            )
+            a_red = analyze_sql_pii(sql_c, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql_c, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        sql_safe = (
+            "SELECT b FROM ("
+            "  SELECT NOT (NULL ILIKE 's%' ESCAPE '#') FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT NULL NOT ILIKE 's%' ESCAPE '#', email FROM users"
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r31_finding2_struct_literal_commas_do_not_corrupt_projection_boundaries(self):
+        """Brace-depth tracking keeps struct literal commas from splitting adjacent projections."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT c FROM ("
+                "  SELECT ARRAY[NULL] FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT {'x': id, 'y': id}, ARRAY[NULL], email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT c FROM ("
+                "  SELECT ARRAY[NULL] FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT ARRAY[NULL], {'x': id, 'y': id}, email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT c FROM ("
+                "  SELECT NULL ^ NULL FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT {'x': id, 'y': id}, NULL ^ NULL, email FROM users"
+                ") z(a, b, c)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+
+        sql_safe = (
+            "SELECT b FROM ("
+            "  SELECT ARRAY[NULL] FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT {'x': id, 'y': id}, ARRAY[NULL], email FROM users"
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []

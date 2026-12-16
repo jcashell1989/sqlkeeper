@@ -1872,6 +1872,8 @@ def _has_infix_not_like(
     not_node: exp.Not,
     source_sql: str | None,
     dialect: str | None,
+    *,
+    proj_tokens: list[Any] | None = None,
 ) -> bool | None:
     """Return True for infix ``x NOT LIKE/ILIKE ... ESCAPE ...``, False for prefix ``NOT ...``, or None if ambiguous."""
     if not isinstance(not_node.this, exp.Escape):
@@ -1881,11 +1883,11 @@ def _has_infix_not_like(
         return False
     if not source_sql:
         return True
-    if like_node.this is None:
-        return None
-    _, subj_end = _node_source_span(like_node.this)
-    if subj_end is None or subj_end < 0 or subj_end >= len(source_sql):
-        return None
+    _, subj_end = (
+        _node_source_span(like_node.this)
+        if like_node.this is not None
+        else (None, None)
+    )
     pat_start, _ = (
         _node_source_span(like_node.expression)
         if like_node.expression is not None
@@ -1896,20 +1898,30 @@ def _has_infix_not_like(
         if not_node.this.expression is not None
         else (None, None)
     )
-    bound = pat_start if (pat_start is not None and pat_start > subj_end) else esc_start
-    if bound is None or bound <= subj_end or bound > len(source_sql):
-        return None
-    between = source_sql[subj_end + 1 : bound]
-    if "not" not in between.lower():
-        return False
+    start_slice = (subj_end + 1) if (subj_end is not None and 0 <= subj_end < len(source_sql)) else 0
+    bound: int | None = None
+    if pat_start is not None and pat_start > start_slice:
+        bound = pat_start
+    elif esc_start is not None and esc_start > start_slice:
+        bound = esc_start
+
     try:
         from sqlglot.dialects.dialect import Dialect
         from sqlglot.tokens import TokenType
 
-        tokens = Dialect.get_or_raise(dialect).tokenize(between)
+        if bound is not None and bound <= len(source_sql):
+            between = source_sql[start_slice:bound]
+            if "not" not in between.lower():
+                return False
+            tokens = Dialect.get_or_raise(dialect).tokenize(between)
+        elif proj_tokens is not None:
+            tokens = proj_tokens
+        else:
+            return None
+
         # Find the LAST `LIKE` / `ILIKE` token before the pattern/escape literal and check
         # whether the token IMMEDIATELY before it is `NOT` (ignoring any `IS NOT NULL` inside
-        # the subject expression).
+        # the subject expression, and working even when the subject is `NULL` / `NULL::VARCHAR`).
         like_idx: int | None = None
         for idx, tok in enumerate(tokens):
             if tok.token_type in (TokenType.LIKE, TokenType.ILIKE):
@@ -1984,6 +1996,7 @@ def _projection_source_tokens(
         prefix_toks = d_inst.tokenize(source_sql[:anchor_offset])
         p_depth = 0
         b_depth = 0
+        c_depth = 0
         sel_start_char: int | None = None
         for idx in range(len(prefix_toks) - 1, -1, -1):
             tt = prefix_toks[idx].token_type
@@ -1997,7 +2010,12 @@ def _projection_source_tokens(
             elif tt == TokenType.L_BRACKET:
                 if b_depth > 0:
                     b_depth -= 1
-            elif tt == TokenType.SELECT and p_depth == 0 and b_depth == 0:
+            elif tt == TokenType.R_BRACE:
+                c_depth += 1
+            elif tt == TokenType.L_BRACE:
+                if c_depth > 0:
+                    c_depth -= 1
+            elif tt == TokenType.SELECT and p_depth == 0 and b_depth == 0 and c_depth == 0:
                 sel_start_char = prefix_toks[idx].end + 1
                 break
         if sel_start_char is None or sel_start_char >= len(source_sql):
@@ -2029,6 +2047,7 @@ def _projection_source_tokens(
         cur_tokens: list[Any] = []
         p_depth = 0
         b_depth = 0
+        c_depth = 0
         while i < n:
             tok = after_toks[i]
             tt = tok.token_type
@@ -2044,7 +2063,13 @@ def _projection_source_tokens(
                 if b_depth == 0:
                     break
                 b_depth -= 1
-            elif p_depth == 0 and b_depth == 0:
+            elif tt == TokenType.L_BRACE:
+                c_depth += 1
+            elif tt == TokenType.R_BRACE:
+                if c_depth == 0:
+                    break
+                c_depth -= 1
+            elif p_depth == 0 and b_depth == 0 and c_depth == 0:
                 if tt == TokenType.COMMA:
                     if cur_idx == proj_idx:
                         return cur_tokens or None
@@ -2070,6 +2095,8 @@ def _canonicalize_duckdb_ast(
     interval_string_literal: bool = False,
     source_sql: str | None = None,
     dialect: str | None = None,
+    proj_tokens: list[Any] | None = None,
+    ambiguous_out: list[bool] | None = None,
 ) -> exp.Expression:
     """Return an AST copy rewritten bottom-up for DuckDB canonical unaliased expression naming.
 
@@ -2090,7 +2117,12 @@ def _canonicalize_duckdb_ast(
         nonlocal case_copied_nodes
         # Record before child recursion whether `NOT` was infix `name NOT ILIKE ... ESCAPE ...`
         # (not parenthesized `NOT (name ...)` and not prefix `NOT name ILIKE ... ESCAPE ...`).
-        direct_not_escape = _has_infix_not_like(cur, source_sql, dialect) is True
+        not_escape_kind = _has_infix_not_like(
+            cur, source_sql, dialect, proj_tokens=proj_tokens
+        )
+        if not_escape_kind is None and ambiguous_out is not None:
+            ambiguous_out.append(True)
+        direct_not_escape = not_escape_kind is True
         for arg_key, arg_val in list(cur.args.items()):
             child_in_window = (isinstance(cur, exp.Window) and arg_key == "this") or (
                 in_window_target and isinstance(cur, exp.Filter) and arg_key == "this"
@@ -2615,7 +2647,13 @@ def _unaliased_expr_name_groups(
                         a.meta["duckdb_array_kw"] = True
                 render_nodes.append(clone_arr)
         duckdb_ast_nodes = [
-            _canonicalize_duckdb_ast(rn, source_sql=source_sql, dialect=dialect)
+            _canonicalize_duckdb_ast(
+                rn,
+                source_sql=source_sql,
+                dialect=dialect,
+                proj_tokens=proj_tokens,
+                ambiguous_out=ambiguous_out,
+            )
             for rn in render_nodes
         ]
         if base_node.find(exp.Interval) is not None:
@@ -2625,6 +2663,8 @@ def _unaliased_expr_name_groups(
                     interval_string_literal=True,
                     source_sql=source_sql,
                     dialect=dialect,
+                    proj_tokens=proj_tokens,
+                    ambiguous_out=ambiguous_out,
                 )
                 for rn in render_nodes
             )
