@@ -1439,12 +1439,12 @@ class TestMcpResourcesAndPrompts:
         expected_entry_uri = f"sqlkeeper://domains/commerce/{entry_slug}"
         assert "sqlkeeper://domains" in resources
         assert "sqlkeeper://domains/commerce" in resources
-        assert "sqlkeeper://domains/commerce/commerce" in resources
+        assert "sqlkeeper://domains/commerce/~catalog" in resources
         assert expected_entry_uri in resources
         for uri in (
             "sqlkeeper://domains",
             "sqlkeeper://domains/commerce",
-            "sqlkeeper://domains/commerce/commerce",
+            "sqlkeeper://domains/commerce/~catalog",
             expected_entry_uri,
         ):
             assert resources[uri].mime_type == "text/markdown"
@@ -1498,7 +1498,7 @@ class TestMcpResourcesAndPrompts:
             assert {
                 "sqlkeeper://domains",
                 "sqlkeeper://domains/commerce",
-                "sqlkeeper://domains/commerce/commerce",
+                "sqlkeeper://domains/commerce/~catalog",
                 expected_entry_uri,
             } <= session_uris
 
@@ -1959,3 +1959,154 @@ class TestMcpResourcesAndPrompts:
                 "review_sql", {"sql": "SELECT 1"}
             )
             assert "postgres" in self._prompt_text(review_min)
+
+    @pytest.mark.asyncio
+    async def test_resource_security_and_stability_regressions(self, tmp_path):
+        from contextlib import asynccontextmanager
+
+        import anyio
+        from mcp import ClientSession
+        from mcp.server.mcpserver.exceptions import ResourceNotFoundError
+        from mcp.shared.memory import create_client_server_memory_streams
+
+        kdir = tmp_path / "k_reg"
+        store = KnowledgeStore(str(kdir))
+        valid_path = store.save_active(
+            "gotcha",
+            "sales",
+            "Valid Active Rule",
+            "Always filter by tenant_id.",
+            tables=["sales.orders"],
+            columns=["tenant_id", "order_id"],
+        )
+
+        # 1. Malformed YAML on a deprecated entry and unterminated frontmatter on a draft
+        (kdir / "domains" / "sales" / "malformed_dep.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\ntables: [unclosed\nstatus: deprecated\n---\n"
+            "# Malformed Dep\n\nMALFORMED_DEP_SECRET\n"
+        )
+        (kdir / "domains" / "sales" / "unterminated_draft.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: draft\n# Unterminated\n\nUNTERMINATED_SECRET\n"
+        )
+
+        # 2. Symlink in _staging/ pointing to non-MD root file + symlink to active entry
+        (kdir / "scratch.txt").write_text("# Scratch\n\nROOT_SCRATCH_SECRET\n")
+        (kdir / "_staging" / "link_scratch.md").symlink_to(kdir / "scratch.txt")
+        (kdir / "domains" / "sales" / "dup_link.md").symlink_to(valid_path)
+
+        # 3. SDK-rejected absolute-path-like filenames/domains (X:ref.md, domain A:B)
+        (kdir / "domains" / "sales" / "X:ref.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Colon File\n\nBody.\n"
+        )
+        (kdir / "domains" / "sales" / "bad_dom.md").write_text(
+            "---\ntype: gotcha\ndomain: A:B\nstatus: active\n---\n# Colon Domain\n\nBody.\n"
+        )
+
+        # 4. Lone surrogate in YAML domain must not break listing/reading valid entries
+        (kdir / "domains" / "sales" / "bad_surrogate.md").write_text(
+            '---\ntype: gotcha\ndomain: "bad\\ud800dom"\nstatus: active\n---\n# Bad\n\nBody.\n'
+        )
+
+        # 5. Stable URIs across adding domains/sales.md and domains/sales/sales_2.md
+        (kdir / "domains" / "sales" / "sales.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Nested Sales\n\nNested body.\n"
+        )
+        server = create_server(Config(knowledge_dir=str(kdir)))
+        uris_before = {str(r.uri) for r in await server.list_resources()}
+        assert "sqlkeeper://domains/sales/sales" in uris_before
+
+        (kdir / "domains" / "sales.md").write_text(
+            "---\ntype: domain_catalog\ndomain: sales\nstatus: active\n---\n# Root Catalog\n\nRoot body.\n"
+        )
+        (kdir / "domains" / "sales" / "sales_2.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Sales Two\n\nTwo body.\n"
+        )
+
+        @asynccontextmanager
+        async def _connected_session():
+            async with (
+                create_client_server_memory_streams() as (client_streams, server_streams),
+                anyio.create_task_group() as tg,
+            ):
+                tg.start_soon(
+                    server._lowlevel_server.run,
+                    server_streams[0],
+                    server_streams[1],
+                    server._lowlevel_server.create_initialization_options(),
+                )
+                async with ClientSession(client_streams[0], client_streams[1]) as session:
+                    await session.initialize()
+                    yield session
+                tg.cancel_scope.cancel()
+
+        async with _connected_session() as session:
+            listed = (await session.list_resources()).resources
+            listed_uris = [str(r.uri) for r in listed]
+            # Every listed resource must be readable through ClientSession without -32602
+            assert len(listed_uris) == len(set(listed_uris))
+            assert "sqlkeeper://domains/sales/~catalog" in listed_uris
+            assert "sqlkeeper://domains/sales/sales" in listed_uris
+            assert "sqlkeeper://domains/sales/sales_2" in listed_uris
+            for forbidden in (
+                "malformed_dep",
+                "unterminated_draft",
+                "scratch",
+                "dup_link",
+                "X%3Aref",
+                "A%3AB",
+            ):
+                assert not any(forbidden in u for u in listed_uris), (
+                    f"Unexpected URI for {forbidden}: {listed_uris}"
+                )
+
+            for uri in listed_uris:
+                res = await session.read_resource(uri)
+                text = res.contents[0].text
+                for secret in (
+                    "MALFORMED_DEP_SECRET",
+                    "UNTERMINATED_SECRET",
+                    "ROOT_SCRATCH_SECRET",
+                ):
+                    assert secret not in text
+
+            # Verify nested sales.md kept its exact URI and body after adding domains/sales.md
+            nested_res = await session.read_resource("sqlkeeper://domains/sales/sales")
+            assert "Nested body." in nested_res.contents[0].text
+            root_res = await session.read_resource("sqlkeeper://domains/sales/~catalog")
+            assert "Root body." in root_res.contents[0].text
+
+            # Entry metadata includes columns, created, validated
+            valid_slug = valid_path.rsplit("/", 1)[-1].removesuffix(".md")
+            valid_res = await session.read_resource(f"sqlkeeper://domains/sales/{valid_slug}")
+            valid_text = valid_res.contents[0].text
+            assert "**Created:**" in valid_text
+            assert "**Validated:**" in valid_text
+            assert "**Columns:**" in valid_text
+            assert "`tenant_id`" in valid_text
+
+        for bad_uri in (
+            "sqlkeeper://domains/sales/malformed_dep",
+            "sqlkeeper://domains/sales/unterminated_draft",
+            "sqlkeeper://domains/general/scratch",
+            "sqlkeeper://domains/sales/dup_link",
+        ):
+            with pytest.raises(ResourceNotFoundError):
+                await server.read_resource(bad_uri)
+
+        # 6. review_sql prompt reflects effective partition/required filter enforcement accurately
+        cfg_mixed = Config(
+            knowledge_dir=str(kdir),
+            default_limit=8,
+            max_limit=500,
+            filter_enforcement="warn",
+            required_filter_enforcement="block",
+        )
+        srv_mixed = create_server(cfg_mixed)
+        review_text = self._prompt_text(
+            await srv_mixed.get_prompt(
+                "review_sql", {"sql": "SELECT * FROM sales.orders LIMIT 500"}
+            )
+        )
+        assert "partition_filter_enforcement=warn" in review_text
+        assert "required_filter_enforcement=block" in review_text
+        assert "preserved up to `max_limit`" in review_text

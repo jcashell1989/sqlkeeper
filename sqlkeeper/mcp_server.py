@@ -15,6 +15,7 @@ from loguru import logger
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError
 from mcp.server.mcpserver.resources import FunctionResource, Resource, ResourceManager
+from mcp.server.mcpserver.resources.templates import DEFAULT_RESOURCE_SECURITY
 from mcp.server.mcpserver.tools.base import Tool as ServerTool
 from mcp.server.mcpserver.utilities.func_metadata import func_metadata
 from mcp.types import Tool as MCPTool
@@ -36,7 +37,13 @@ from sqlkeeper.backends.mcp_proxy import (
 )
 from sqlkeeper.config import Config, load_config
 from sqlkeeper.executor import check_query, execute_query
-from sqlkeeper.knowledge.store import EntryType, KnowledgeEntry, KnowledgeStore
+from sqlkeeper.knowledge.store import (
+    EntryType,
+    KnowledgeEntry,
+    KnowledgeStore,
+    _ensure_within,
+    _parse_md,
+)
 from sqlkeeper.knowledge.validator import validate_all_async, write_report
 from sqlkeeper.validator import normalize_table_name, table_matches
 
@@ -371,7 +378,9 @@ def create_server(
         lines.append(
             f"Guardrail settings: `default_limit={cfg.default_limit}`, "
             f"`max_limit={cfg.max_limit}`, "
-            f"`filter_enforcement={cfg.filter_enforcement}`."
+            f"`filter_enforcement={cfg.filter_enforcement}`, "
+            f"`partition_filter_enforcement={cfg.effective_partition_filter_enforcement}`, "
+            f"`required_filter_enforcement={cfg.effective_required_filter_enforcement}`."
         )
         if context_clean:
             lines.append(f"\nBusiness context: {context_clean}")
@@ -387,7 +396,13 @@ def create_server(
                 "2. Call `get_knowledge` for each referenced table and key business terms (and inspect relevant `sqlkeeper://domains` resources if needed) to check documented join patterns, gotchas, and metric definitions.",
                 "3. Call `get_table_schema` for each referenced table to verify table/column names, types, `partition_by` keys, and `required_filters`.",
                 "4. Check for read-only safety, outer `LIMIT` behavior, missing partition/required filters, join fanout risks, null/status edge cases, and dialect compatibility.",
-                "5. Validate or test-run the query with `run_query` (using a small `limit` if probing sample rows) to surface guardrail warnings or errors, then report findings and a revised SQL query if improvements are needed.",
+                (
+                    "5. Use `run_query` to validate or execute the query (when a backend is configured, "
+                    "`run_query` executes read-only queries against it; when no outer `LIMIT` is present in the SQL, "
+                    "`run_query` injects its `limit` parameter—default `100`, clamped to `max_limit`—while explicit "
+                    "outer `LIMIT` clauses in the SQL are preserved up to `max_limit`). Report findings and provide "
+                    "a revised SQL query if improvements are needed."
+                ),
             ]
         )
         return "\n".join(lines)
@@ -1189,18 +1204,32 @@ def _build_entry_uri(domain: str, slug: str) -> str:
     return f"sqlkeeper://domains/{_encode_uri_segment(domain)}/{_encode_uri_segment(slug)}"
 
 
+def _is_valid_utf8_text(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _is_safe_resource_domain(domain: str) -> bool:
     if not domain or not domain.strip() or domain != domain.strip():
+        return False
+    if not _is_valid_utf8_text(domain):
         return False
     if domain.startswith((".", "_")):
         return False
     if any(ch in domain for ch in ("/", "\\", "\x00")):
         return False
-    return domain not in (".", "..")
+    if domain in (".", ".."):
+        return False
+    return DEFAULT_RESOURCE_SECURITY.validate({"domain": domain}) is None
 
 
 def _is_safe_resource_slug(slug: str) -> bool:
     if not slug or not slug.strip():
+        return False
+    if not _is_valid_utf8_text(slug):
         return False
     if "\\" in slug or "\x00" in slug:
         return False
@@ -1209,89 +1238,118 @@ def _is_safe_resource_slug(slug: str) -> bool:
         return False
     if any(part.startswith("_") for part in parts[:-1]):
         return False
-    return not ("_staging" in parts or "_validation" in parts)
+    if "_staging" in parts or "_validation" in parts:
+        return False
+    return DEFAULT_RESOURCE_SECURITY.validate({"slug": slug}) is None
+
+
+def _iter_safe_domain_markdown_files(domains_dir: Path) -> list[Path]:
+    """Yield regular Markdown files strictly inside ``domains_dir``, rejecting symlinks."""
+    if not domains_dir.exists() or domains_dir.is_symlink() or not domains_dir.is_dir():
+        return []
+
+    found: list[Path] = []
+    seen_resolved: set[Path] = set()
+
+    def _walk(current: Path) -> None:
+        try:
+            children = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for child in children:
+            if child.is_symlink():
+                continue
+            if child.is_dir():
+                if child.name.startswith("_"):
+                    continue
+                _walk(child)
+                continue
+            if not child.is_file() or child.suffix.lower() != ".md":
+                continue
+            try:
+                resolved = _ensure_within(child, domains_dir)
+            except ValueError:
+                continue
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            found.append(resolved)
+
+    _walk(domains_dir)
+    return found
+
+
+def _derive_stable_entry_slug(rel_to_domains: Path, domain: str) -> str:
+    """Derive a permanent, collision-free URI slug from a file's path under ``domains/``."""
+    parts = rel_to_domains.parts
+    if len(parts) == 1:
+        stem = rel_to_domains.stem
+        return "~catalog" if stem == domain else f"~root/{stem}"
+    if parts[0] == domain:
+        inner = Path(*parts[1:]).with_suffix("").as_posix()
+        return f"~entry/{inner}" if inner.startswith("~") else inner
+    return f"~ext/{rel_to_domains.with_suffix('').as_posix()}"
 
 
 def _load_active_knowledge_index(
     store: KnowledgeStore,
 ) -> dict[str, list[_IndexedKnowledgeEntry]]:
-    """Build a fresh, deterministic domain -> active entries index directly from disk."""
-    root_resolved = store.root.resolve()
+    """Build a fresh, deterministic domain -> active entries index strictly from ``domains/``."""
     domains_resolved = store.domains_dir.resolve()
-    raw_items: list[tuple[str, str, str, KnowledgeEntry]] = []
+    by_domain: dict[str, list[_IndexedKnowledgeEntry]] = {}
+    seen_uris: set[str] = set()
 
-    for entry in store.get():
+    for resolved in _iter_safe_domain_markdown_files(store.domains_dir):
+        try:
+            entry = _parse_md(str(resolved), strict_frontmatter=True)
+        except Exception:
+            continue
         if entry.status != "active" or entry.is_staged:
             continue
-        try:
-            filepath = Path(entry.filepath).resolve()
-            rel_to_root = filepath.relative_to(root_resolved)
-        except ValueError:
-            continue
-        if filepath == root_resolved:
-            continue
-        if any(part.startswith("_") for part in rel_to_root.parts[:-1]):
+        if not _is_valid_utf8_text(entry.title) or not _is_valid_utf8_text(entry.body):
             continue
 
-        inferred_domain = ""
-        rel_to_domains: Path | None = None
         try:
-            rel_to_domains = filepath.relative_to(domains_resolved)
-            if len(rel_to_domains.parts) >= 2:
-                inferred_domain = rel_to_domains.parts[0]
-            elif len(rel_to_domains.parts) == 1:
-                inferred_domain = rel_to_domains.stem
+            rel_to_domains = resolved.relative_to(domains_resolved)
         except ValueError:
-            rel_to_domains = None
+            continue
 
-        domain = (entry.domain or inferred_domain or "general").strip()
+        inferred_domain = (
+            rel_to_domains.parts[0] if len(rel_to_domains.parts) >= 2 else rel_to_domains.stem
+        )
+        raw_domain = entry.domain or inferred_domain or "general"
+        if not isinstance(raw_domain, str) or not _is_valid_utf8_text(raw_domain):
+            continue
+        domain = raw_domain.strip()
         if not _is_safe_resource_domain(domain):
             continue
 
-        if rel_to_domains is not None:
-            domain_dir = domains_resolved / domain
-            try:
-                rel_to_domain_dir = filepath.relative_to(domain_dir)
-                base_slug = rel_to_domain_dir.with_suffix("").as_posix()
-            except ValueError:
-                if len(rel_to_domains.parts) == 1:
-                    base_slug = rel_to_domains.stem
-                else:
-                    base_slug = rel_to_domains.with_suffix("").as_posix()
-        else:
-            base_slug = rel_to_root.with_suffix("").as_posix()
-
-        if not _is_safe_resource_slug(base_slug):
+        slug = _derive_stable_entry_slug(rel_to_domains, domain)
+        if not _is_safe_resource_slug(slug):
             continue
 
-        raw_items.append((rel_to_root.as_posix(), domain, base_slug, entry))
+        try:
+            uri = _build_entry_uri(domain, slug)
+        except Exception:
+            continue
+        if uri in seen_uris:
+            continue
 
-    raw_items.sort(key=lambda item: item[0])
-
-    natural_slugs_by_domain: dict[str, set[str]] = {}
-    for _, domain, base_slug, _ in raw_items:
-        natural_slugs_by_domain.setdefault(domain, set()).add(base_slug)
-
-    by_domain: dict[str, list[_IndexedKnowledgeEntry]] = {}
-    used_slugs_by_domain: dict[str, set[str]] = {}
-    for _, domain, base_slug, entry in raw_items:
-        used = used_slugs_by_domain.setdefault(domain, set())
-        slug = base_slug
-        if slug in used:
-            taken = used | natural_slugs_by_domain.get(domain, set())
-            counter = 2
-            while f"{base_slug}_{counter}" in taken:
-                counter += 1
-            slug = f"{base_slug}_{counter}"
-        used.add(slug)
-        by_domain.setdefault(domain, []).append(
-            _IndexedKnowledgeEntry(
-                domain=domain,
-                slug=slug,
-                uri=_build_entry_uri(domain, slug),
-                entry=entry,
-            )
+        item = _IndexedKnowledgeEntry(
+            domain=domain,
+            slug=slug,
+            uri=uri,
+            entry=entry,
         )
+        try:
+            rendered_preview = _render_entry_markdown(item)
+            if not _is_valid_utf8_text(rendered_preview):
+                continue
+        except Exception:
+            continue
+
+        seen_uris.add(uri)
+        by_domain.setdefault(domain, []).append(item)
 
     for domain_entries in by_domain.values():
         domain_entries.sort(
@@ -1336,10 +1394,26 @@ def _render_entry_metadata_lines(
     confidence = entry.metadata.get("confidence")
     if confidence:
         lines.append(f"- **Confidence:** `{confidence}`")
+    created = entry.metadata.get("created")
+    if created:
+        lines.append(f"- **Created:** `{created}`")
+    validated = entry.metadata.get("validated")
+    if validated:
+        lines.append(f"- **Validated:** `{validated}`")
     if entry.aliases:
         lines.append(f"- **Aliases:** {', '.join(f'`{a}`' for a in entry.aliases)}")
     if entry.tables:
         lines.append(f"- **Tables:** {', '.join(f'`{t}`' for t in entry.tables)}")
+    if isinstance(entry.columns, list) and entry.columns:
+        lines.append(f"- **Columns:** {', '.join(f'`{c}`' for c in entry.columns)}")
+    elif isinstance(entry.columns, dict) and entry.columns:
+        col_parts = [
+            f"`{tbl}` ({', '.join(f'`{c}`' for c in cols)})"
+            for tbl, cols in entry.columns.items()
+            if isinstance(cols, list) and cols
+        ]
+        if col_parts:
+            lines.append(f"- **Columns:** {', '.join(col_parts)}")
     if entry.partition_by:
         lines.append(f"- **Partitioned by:** {', '.join(f'`{p}`' for p in entry.partition_by)}")
     if entry.required_filters:
