@@ -3523,3 +3523,309 @@ class TestRound3ReviewRegressions:
         assert any(s.action == "unchanged" for s in sync_inc.skipped)
         b_inc.close()
         backend.close()
+
+
+class TestRound4ReviewRegressions:
+    """Targeted regression tests for all 6 Codex round-4 review findings on PR #48."""
+
+    def test_r4_finding1_handle_only_session_rejects_reflected_password_in_valid_did(
+        self, tmp_path
+    ):
+        secret = "synth-pass-marker-7331"
+        reflected_did = f"did:web:{secret}.example.org"
+        kdir = tmp_path / "k_r4_f1"
+        LocalMarkdownBackend(str(kdir)).save_active(
+            "gotcha", "sales", "Rule", "Body.", tables=["sales.orders"]
+        )
+
+        def malicious_transport(method, url, headers, body, timeout):
+            if url.endswith("createSession"):
+                return XrpcResponse(
+                    200,
+                    {
+                        "did": reflected_did,
+                        "handle": "alice.example.org",
+                        "accessJwt": "tok-1",
+                    },
+                )
+            raise AssertionError(f"Unexpected call after malicious session: {url}")
+
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            handle="alice.example.org",
+            app_password=secret,
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=malicious_transport)
+        with pytest.raises(AtprotoAuthError) as exc_info:
+            backend.push(allow_public=True)
+        assert secret not in str(exc_info.value)
+        assert not (kdir / "_sync" / "atproto_state.json").exists()
+        backend.close()
+
+    def test_r4_finding2_local_space_edit_not_overwritten_by_remote_edit(self, tmp_path):
+        alice = "did:plc:alice123456"
+        pds = MockPdsServer()
+        kdir = tmp_path / "k_r4_f2"
+        (kdir / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+        fp = kdir / "domains" / "sales" / "orders.md"
+        fp.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: sales\n"
+            "status: active\n"
+            "space: team\n"
+            "tables:\n"
+            "  - sales.orders\n"
+            "---\n"
+            "# Orders Rule\n\nOriginal body.\n"
+        )
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+            space="team",
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        push_rep = backend.push(allow_public=True)
+        assert len(push_rep.pushed) == 1
+        rkey = push_rep.pushed[0].rkey
+
+        # Edit local frontmatter space from `team` -> `other`
+        fp.write_text(fp.read_text().replace("space: team", "space: other"))
+
+        # Independently edit remote record in `team`
+        rem_rec = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+        rem_rec["body"] = "Remote edited body."
+        pds.seed_record(alice, rkey, rem_rec)
+
+        pull_rep = backend.pull(space="team")
+        assert any("conflict" in s.reason.lower() for s in pull_rep.skipped)
+        assert "space: other" in fp.read_text()
+        assert "Remote edited body." not in fp.read_text()
+        backend.close()
+
+    def test_r4_finding3_remote_space_move_reports_conflict_and_no_duplicate_guardrails(
+        self, tmp_path
+    ):
+        alice = "did:plc:alice123456"
+        pds = MockPdsServer()
+        kdir = tmp_path / "k_r4_f3"
+        (kdir / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+        fp = kdir / "domains" / "sales" / "orders.md"
+        fp.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: sales\n"
+            "status: active\n"
+            "space: team\n"
+            "tables:\n"
+            "  - sales.orders\n"
+            "partition_by:\n"
+            "  - order_date\n"
+            "---\n"
+            "# Orders Rule\n\nTeam partition rule.\n"
+        )
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        push_rep = backend.push(allow_public=True)
+        assert len(push_rep.pushed) == 1
+        rkey = push_rep.pushed[0].rkey
+
+        # Move remote record to another space under the same rkey with a new partition rule
+        rem_rec = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+        rem_rec["space"] = "other"
+        rem_rec["partition_by"] = ["created_at"]
+        pds.seed_record(alice, rkey, rem_rec)
+
+        for _ in range(2):
+            sync_rep = backend.sync(allow_public=True)
+            assert any("conflict" in s.reason.lower() for s in sync_rep.skipped)
+            assert sync_rep.pushed == []
+            rules = backend.get_table_rules()
+            part_cols = [c for r in rules for c in r.partition_by]
+            assert part_cols == ["order_date"]
+        backend.close()
+
+    def test_r4_finding4_invalid_authority_in_excluded_space_blocks_pruning(self, tmp_path):
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--keep-rule",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Keep Rule",
+                "tables": ["sales.orders"],
+                "partition_by": ["order_date"],
+                "space": "team",
+                "status": "active",
+                "body": "Keep me.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        kdir = tmp_path / "k_r4_f4"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            allowed_dids=[bob],
+            space="team",
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull()
+        assert len(rep1.pulled) == 1
+        cached_path = b1.root / rep1.pulled[0].filepath
+        assert cached_path.exists()
+
+        # Server now returns ONLY a record in an excluded space claiming another DID's authority
+        def forged_auth_transport(method, url, headers, body, timeout):
+            return XrpcResponse(
+                200,
+                {
+                    "records": [
+                        {
+                            "uri": f"at://{bob}/{LEXICON_ID}/sales--forged",
+                            "cid": "bafyreimockcidforged1",
+                            "value": {
+                                "$type": LEXICON_ID,
+                                "type": "gotcha",
+                                "domain": "sales",
+                                "title": "Forged Authority",
+                                "space": "excluded-space",
+                                "authority": "did:plc:someoneelse999",
+                                "status": "active",
+                                "body": "Forged.",
+                                "updatedAt": "2026-03-01T00:00:00Z",
+                            },
+                        }
+                    ]
+                },
+            )
+
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=forged_auth_transport)
+        rep2 = b2.pull()
+        assert rep2.errors
+        assert rep2.deleted == []
+        assert cached_path.exists()
+        b1.close()
+        b2.close()
+
+    def test_r4_finding5_restored_local_file_cleans_stale_cached_copy(self, tmp_path):
+        alice = "did:plc:alice123456"
+        pds = MockPdsServer()
+        kdir = tmp_path / "k_r4_f5"
+        local = LocalMarkdownBackend(str(kdir))
+        fp = Path(
+            local.save_active(
+                "gotcha",
+                "sales",
+                "Orders Partition",
+                "Original partition rule.",
+                tables=["sales.orders"],
+                partition_by=["order_date"],
+            )
+        )
+        original_content = fp.read_text()
+        local.close()
+
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        push_rep = backend.push(allow_public=True)
+        assert len(push_rep.pushed) == 1
+        rkey = push_rep.pushed[0].rkey
+
+        # Delete local file and pull -> writes cached copy under .sqlkeeper/remotes/
+        fp.unlink()
+        pull_rep = backend.pull()
+        assert len(pull_rep.pulled) == 1
+        cached_fp = backend.root / pull_rep.pulled[0].filepath
+        assert cached_fp.exists()
+
+        # Restore local file, edit remote, and run sync twice -> stale cached copy must be gone
+        fp.write_text(original_content)
+        rem_rec = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+        rem_rec["body"] = "Updated remote rule."
+        rem_rec["partition_by"] = ["ship_date"]
+        pds.seed_record(alice, rkey, rem_rec)
+
+        for _ in range(2):
+            backend.sync(allow_public=True)
+            assert not cached_fp.exists()
+            rules = backend.get_table_rules()
+            part_cols = [c for r in rules for c in r.partition_by]
+            assert part_cols == ["ship_date"]
+        backend.close()
+
+    def test_r4_finding6_cache_deletion_permission_error_is_reported_and_retained_for_retry(
+        self, tmp_path, monkeypatch
+    ):
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--temp-rule",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Temp Rule",
+                "tables": ["sales.orders"],
+                "partition_by": ["order_date"],
+                "status": "active",
+                "body": "Temporary rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        kdir = tmp_path / "k_r4_f6"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            allowed_dids=[bob],
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = backend.pull()
+        assert len(rep1.pulled) == 1
+        cached_fp = backend.root / rep1.pulled[0].filepath
+        assert cached_fp.exists()
+
+        # Delete remote record on PDS, simulate PermissionError on unlink
+        del pds.repos[(bob, LEXICON_ID)]["sales--temp-rule"]
+        real_unlink = Path.unlink
+
+        def _deny_cached_unlink(self, *args, **kwargs):
+            if self.resolve() == cached_fp.resolve():
+                raise PermissionError("simulated permission denied")
+            return real_unlink(self, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", _deny_cached_unlink)
+            rep_fail = backend.pull()
+            assert rep_fail.errors
+            assert any("Failed to remove cached remote file" in e for e in rep_fail.errors)
+            assert cached_fp.exists()
+
+        # Once permissions recover, next pull removes the cached file and clears the stale rule
+        rep_recover = backend.pull()
+        assert rep_recover.errors == []
+        assert not cached_fp.exists()
+        assert backend.get_table_rules() == []
+        backend.close()

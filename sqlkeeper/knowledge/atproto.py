@@ -1471,6 +1471,15 @@ class AtprotoXrpcClient:
         else:
             raise AtprotoAuthError(invalid_session_msg)
 
+        # Reject session responses that reflect the supplied app password inside DID or handle
+        if app_password and (
+            app_password in did
+            or app_password.lower() in did.lower()
+            or app_password in handle
+            or app_password.lower() in handle.lower()
+        ):
+            raise AtprotoAuthError(invalid_session_msg)
+
         return AtprotoSession(
             did=did,
             handle=handle,
@@ -2188,9 +2197,17 @@ class AtprotoKnowledgeBackend:
         rkey: str,
         domain: str = "",
         space: str | None = None,
-    ) -> None:
-        """Remove any cached remote markdown file and pulled-state entry for a deleted record."""
-        candidate_paths: list[Path] = []
+        report: SyncReport | None = None,
+    ) -> bool:
+        """Remove any cached remote markdown file and pulled-state entry for a deleted record.
+
+        Unlinks files BEFORE removing ``pulled_state`` entries so a failed deletion
+        (e.g. ``PermissionError``) is never silently swallowed and remains tracked for retry.
+        Returns ``True`` if all matching cache removals succeeded, ``False`` otherwise.
+        """
+        all_ok = True
+        handled_paths: set[Path] = set()
+
         for pkey, pmeta in list(pulled_state.items()):
             if not isinstance(pmeta, dict):
                 continue
@@ -2201,34 +2218,53 @@ class AtprotoKnowledgeBackend:
                 and str(pmeta.get("rkey", "")) == rkey
             ):
                 rel_cached = str(pmeta.get("filepath", ""))
+                removed_ok = True
                 if rel_cached:
-                    candidate_paths.append(self.root / rel_cached)
-                del pulled_state[pkey]
+                    cached_path = self.root / rel_cached
+                    handled_paths.add(cached_path)
+                    try:
+                        _assert_no_symlink_components(cached_path, stop_at=self.root)
+                        resolved_cached = _ensure_within(cached_path, self.remotes_dir)
+                        if resolved_cached.exists():
+                            resolved_cached.unlink()
+                            self._store._invalidate_path(resolved_cached)
+                    except (ValueError, OSError) as exc:
+                        removed_ok = False
+                        all_ok = False
+                        err_msg = f"Failed to remove cached remote file '{rel_cached}': {exc}"
+                        if report is not None:
+                            report.errors.append(err_msg)
+                        logger.warning("{}", err_msg)
+                if removed_ok:
+                    del pulled_state[pkey]
 
         if domain:
             try:
-                candidate_paths.append(
-                    self._remote_cache_path(
-                        pds_url=pds_url,
-                        repo_did=repo_did,
-                        collection=collection,
-                        domain=domain,
-                        rkey=rkey,
-                        space=space,
-                    )
+                derived_path = self._remote_cache_path(
+                    pds_url=pds_url,
+                    repo_did=repo_did,
+                    collection=collection,
+                    domain=domain,
+                    rkey=rkey,
+                    space=space,
                 )
             except ValueError:
-                pass
+                derived_path = None
+            if derived_path is not None and derived_path not in handled_paths:
+                try:
+                    _assert_no_symlink_components(derived_path, stop_at=self.root)
+                    resolved_cached = _ensure_within(derived_path, self.remotes_dir)
+                    if resolved_cached.exists():
+                        resolved_cached.unlink()
+                        self._store._invalidate_path(resolved_cached)
+                except (ValueError, OSError) as exc:
+                    all_ok = False
+                    err_msg = f"Failed to remove cached remote file '{derived_path}': {exc}"
+                    if report is not None:
+                        report.errors.append(err_msg)
+                    logger.warning("{}", err_msg)
 
-        for cached_path in candidate_paths:
-            try:
-                _assert_no_symlink_components(cached_path, stop_at=self.root)
-                resolved_cached = _ensure_within(cached_path, self.remotes_dir)
-                if resolved_cached.exists():
-                    resolved_cached.unlink()
-                    self._store._invalidate_path(resolved_cached)
-            except (ValueError, OSError):
-                pass
+        return all_ok
 
     # --- Remote sync operations ---
 
@@ -2845,6 +2881,7 @@ class AtprotoKnowledgeBackend:
                             rkey=rkey,
                             domain=str(meta.get("domain", "")),
                             space=meta.get("space") or None,
+                            report=report,
                         )
                         report.deleted.append(
                             SyncItem(
@@ -3158,6 +3195,41 @@ class AtprotoKnowledgeBackend:
                     )
                     continue
 
+                # Validate record authority matches URI DID BEFORE space filtering so an
+                # invalid/forged authority in an excluded space still marks the listing
+                # incomplete and suppresses unsafe cache pruning.
+                raw_authority = raw_value.get("authority")
+                if raw_authority is not None and (
+                    not isinstance(raw_authority, str) or raw_authority.strip() != uri_did
+                ):
+                    err_msg = (
+                        f"record authority {raw_authority!r} does not match "
+                        f"repository DID '{uri_did}'"
+                    )
+                    malformed_items += 1
+                    report.errors.append(
+                        f"Invalid listRecords item '{raw_uri}' for {target_did}: {err_msg}"
+                    )
+                    raw_space_val = raw_value.get("space")
+                    err_space = (
+                        raw_space_val.strip()
+                        if isinstance(raw_space_val, str) and raw_space_val.strip()
+                        else None
+                    )
+                    report.skipped.append(
+                        SyncItem(
+                            rkey=rkey,
+                            uri=raw_uri,
+                            authority=uri_did,
+                            space=err_space,
+                            domain=str(raw_value.get("domain", "")),
+                            title=str(raw_value.get("title", "")),
+                            action="skipped",
+                            reason=f"invalid remote record: {err_msg}",
+                        )
+                    )
+                    continue
+
                 # Space filter when scoped to a specific ATProto Space
                 record_space = (
                     str(raw_value["space"]).strip()
@@ -3214,7 +3286,6 @@ class AtprotoKnowledgeBackend:
                     space=record_space,
                     rkey=rkey,
                 )
-                seen_pulled_keys_for_did.add(skey)
                 try:
                     canonical_remote_record = entry_to_atproto_record(
                         KnowledgeEntry(
@@ -3235,8 +3306,66 @@ class AtprotoKnowledgeBackend:
                     remote_hash = compute_content_hash(raw_value)
                 safe_domain = frontmatter["domain"]
 
-                # Check locally-authored entry ONLY when (pds_url, did, collection, space, rkey) all match
+                # Check locally-authored entry matching (pds_url, did, collection, rkey).
+                # Prefer exact space match; if the same rkey was previously tracked in a
+                # DIFFERENT space, flag a conflict instead of writing a duplicate cache copy.
                 local_meta = pushed_state.get(skey)
+                cross_space_meta: dict[str, Any] | None = None
+                if not isinstance(local_meta, dict):
+                    for candidate_meta in pushed_state.values():
+                        if (
+                            isinstance(candidate_meta, dict)
+                            and candidate_meta.get("pds_url") == pds_url
+                            and candidate_meta.get("authority") == uri_did
+                            and candidate_meta.get("collection") == collection
+                            and str(candidate_meta.get("rkey", "")) == rkey
+                            and candidate_meta.get("filepath")
+                        ):
+                            cross_space_meta = candidate_meta
+                            break
+
+                if cross_space_meta is not None:
+                    local_rel = str(cross_space_meta["filepath"])
+                    local_path = self.root / local_rel
+                    if local_path.exists():
+                        if not dry_run:
+                            self._remove_cached_remote_record(
+                                pulled_state,
+                                pds_url=pds_url,
+                                repo_did=uri_did,
+                                collection=collection,
+                                rkey=rkey,
+                                domain=safe_domain,
+                                space=record_space,
+                                report=report,
+                            )
+                        conflict_paths.add(local_rel)
+                        conflict_rkeys.add(rkey)
+                        old_space = cross_space_meta.get("space") or None
+                        conflict_msg = (
+                            f"Sync conflict for {raw_uri}: remote record moved space "
+                            f"from {old_space!r} to {record_space!r} while local file "
+                            f"{local_rel} is still tracked under {old_space!r}."
+                        )
+                        report.warnings.append(conflict_msg)
+                        report.skipped.append(
+                            SyncItem(
+                                rkey=rkey,
+                                uri=raw_uri,
+                                authority=uri_did,
+                                space=record_space,
+                                domain=safe_domain,
+                                title=title,
+                                filepath=local_rel,
+                                action="skipped",
+                                reason=(
+                                    f"remote space changed from {old_space!r} to "
+                                    f"{record_space!r} (conflict)"
+                                ),
+                            )
+                        )
+                        continue
+
                 if (
                     isinstance(local_meta, dict)
                     and local_meta.get("pds_url") == pds_url
@@ -3250,16 +3379,40 @@ class AtprotoKnowledgeBackend:
                     if local_path.exists():
                         _assert_no_symlink_components(local_path, stop_at=self.root)
                         resolved_local = _ensure_within(local_path, self._store.domains_dir)
+                        # Remove any stale cached copy in remotes/ (e.g. if local file was
+                        # previously deleted, pulled into remotes/, and later restored)
+                        if not dry_run:
+                            self._remove_cached_remote_record(
+                                pulled_state,
+                                pds_url=pds_url,
+                                repo_did=uri_did,
+                                collection=collection,
+                                rkey=rkey,
+                                domain=safe_domain,
+                                space=record_space,
+                                report=report,
+                            )
                         local_parse_ok = True
+                        local_space_changed = False
                         try:
                             local_entry = _parse_md(
                                 str(resolved_local), strict_frontmatter=True
                             )
+                            local_effective_space = (
+                                local_entry.space
+                                if local_entry.space is not None
+                                else effective_scope.space
+                            )
+                            if (
+                                local_entry.space is not None
+                                and local_entry.space != record_space
+                            ):
+                                local_space_changed = True
                             local_record = entry_to_atproto_record(
                                 local_entry,
                                 scope=KnowledgeScope(
                                     authority=uri_did,
-                                    space=effective_scope.space,
+                                    space=local_effective_space,
                                     visibility=effective_scope.visibility,
                                 ),
                                 collection=collection,
@@ -3269,7 +3422,7 @@ class AtprotoKnowledgeBackend:
                             local_parse_ok = False
                             local_hash = ""
 
-                        if local_parse_ok and local_hash == remote_hash:
+                        if local_parse_ok and not local_space_changed and local_hash == remote_hash:
                             if not dry_run:
                                 local_meta["content_hash"] = remote_hash
                                 local_meta["cid"] = validated_cid
@@ -3290,7 +3443,11 @@ class AtprotoKnowledgeBackend:
 
                         synced_hash = local_meta.get("content_hash")
                         synced_cid = local_meta.get("cid")
-                        local_changed = (not local_parse_ok) or (local_hash != synced_hash)
+                        local_changed = (
+                            (not local_parse_ok)
+                            or local_space_changed
+                            or (local_hash != synced_hash)
+                        )
                         if isinstance(synced_cid, str) and synced_cid:
                             remote_changed = (
                                 validated_cid != synced_cid or remote_hash != synced_hash
@@ -3387,13 +3544,29 @@ class AtprotoKnowledgeBackend:
                     and (record_space, rkey) in local_by_rkey
                 ):
                     local_rel, local_entry = local_by_rkey[(record_space, rkey)]
+                    if not dry_run:
+                        self._remove_cached_remote_record(
+                            pulled_state,
+                            pds_url=pds_url,
+                            repo_did=uri_did,
+                            collection=collection,
+                            rkey=rkey,
+                            domain=safe_domain,
+                            space=record_space,
+                            report=report,
+                        )
                     local_parse_ok = True
                     try:
+                        local_effective_space = (
+                            local_entry.space
+                            if local_entry.space is not None
+                            else effective_scope.space
+                        )
                         local_record = entry_to_atproto_record(
                             local_entry,
                             scope=KnowledgeScope(
                                 authority=uri_did,
-                                space=effective_scope.space,
+                                space=local_effective_space,
                                 visibility=effective_scope.visibility,
                             ),
                             collection=collection,
@@ -3456,6 +3629,7 @@ class AtprotoKnowledgeBackend:
                     )
                     continue
 
+                seen_pulled_keys_for_did.add(skey)
                 dest = self._remote_cache_path(
                     pds_url=pds_url,
                     repo_did=uri_did,
@@ -3510,15 +3684,49 @@ class AtprotoKnowledgeBackend:
                     and prev_pulled.get("filepath")
                     and prev_pulled["filepath"] != rel_dest
                 ):
-                    old_path = self.root / str(prev_pulled["filepath"])
+                    old_rel = str(prev_pulled["filepath"])
+                    old_path = self.root / old_rel
                     try:
                         _assert_no_symlink_components(old_path, stop_at=self.root)
                         old_resolved = _ensure_within(old_path, self.remotes_dir)
                         if old_resolved.exists():
                             old_resolved.unlink()
                             self._store._invalidate_path(old_resolved)
-                    except (ValueError, OSError):
-                        pass
+                    except (ValueError, OSError) as exc:
+                        err_msg = f"Failed to remove superseded cached file '{old_rel}': {exc}"
+                        report.errors.append(err_msg)
+                        logger.warning("{}", err_msg)
+
+                # If the same (pds_url, did, collection, rkey) was previously cached in a
+                # different space, clean up the superseded cached file and pulled-state entry.
+                for old_pkey, old_pmeta in list(pulled_state.items()):
+                    if old_pkey == skey or not isinstance(old_pmeta, dict):
+                        continue
+                    if (
+                        old_pmeta.get("pds_url") == pds_url
+                        and old_pmeta.get("authority") == uri_did
+                        and old_pmeta.get("collection") == collection
+                        and str(old_pmeta.get("rkey", "")) == rkey
+                    ):
+                        old_rel = str(old_pmeta.get("filepath", ""))
+                        removed_ok = True
+                        if old_rel and old_rel != rel_dest:
+                            old_path = self.root / old_rel
+                            try:
+                                _assert_no_symlink_components(old_path, stop_at=self.root)
+                                old_resolved = _ensure_within(old_path, self.remotes_dir)
+                                if old_resolved.exists():
+                                    old_resolved.unlink()
+                                    self._store._invalidate_path(old_resolved)
+                            except (ValueError, OSError) as exc:
+                                removed_ok = False
+                                err_msg = (
+                                    f"Failed to remove superseded cached file '{old_rel}': {exc}"
+                                )
+                                report.errors.append(err_msg)
+                                logger.warning("{}", err_msg)
+                        if removed_ok:
+                            del pulled_state[old_pkey]
 
                 _safe_write_text(
                     dest,
@@ -3603,6 +3811,7 @@ class AtprotoKnowledgeBackend:
                         )
                     )
                     continue
+                removed_ok = True
                 if rel_cached:
                     cached_path = self.root / rel_cached
                     try:
@@ -3611,8 +3820,13 @@ class AtprotoKnowledgeBackend:
                         if resolved_cached.exists():
                             resolved_cached.unlink()
                             self._store._invalidate_path(resolved_cached)
-                    except (ValueError, OSError):
-                        pass
+                    except (ValueError, OSError) as exc:
+                        removed_ok = False
+                        err_msg = f"Failed to remove cached remote file '{rel_cached}': {exc}"
+                        report.errors.append(err_msg)
+                        logger.warning("{}", err_msg)
+                if not removed_ok:
+                    continue
                 del pulled_state[cached_key]
                 report.deleted.append(
                     SyncItem(
