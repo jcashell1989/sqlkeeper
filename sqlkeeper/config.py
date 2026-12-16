@@ -117,6 +117,278 @@ def _expand_env_vars(value: str) -> str:
     return _ENV_VAR_RE.sub(_replace, value)
 
 
+_BYTE_SIZE_RE = re.compile(
+    r"^\s*([+-]?(?:[0-9][0-9_]*(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*([A-Za-z]*)\s*$"
+)
+_BYTE_UNIT_MULTIPLIERS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "byte": 1,
+    "bytes": 1,
+    "kb": 1_000,
+    "mb": 1_000**2,
+    "gb": 1_000**3,
+    "tb": 1_000**4,
+    "pb": 1_000**5,
+    "kib": 1_024,
+    "mib": 1_024**2,
+    "gib": 1_024**3,
+    "tib": 1_024**4,
+    "pib": 1_024**5,
+}
+
+
+def parse_byte_size(value: Any, *, field_name: str = "byte size") -> int:
+    """Parse an integer byte count or human-readable size (e.g. '500MB', '1.5GB', '2GiB').
+
+    SI units (KB, MB, GB, TB, PB) use base 1000; IEC units (KiB, MiB, GiB, TiB, PiB)
+    use base 1024. Rejects booleans, zero, negative values, and non-finite numbers.
+    """
+    if type(value) is bool:
+        raise ValueError(f"{field_name} must be a positive byte size, got boolean {value!r}")
+    if isinstance(value, int):
+        if value <= 0:
+            raise ValueError(f"{field_name} must be a positive byte size, got {value}")
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{field_name} must be a finite positive byte size, got {value}")
+        rounded = round(value)
+        if rounded <= 0:
+            raise ValueError(f"{field_name} must be at least 1 byte, got {value}")
+        return rounded
+    if isinstance(value, str):
+        match = _BYTE_SIZE_RE.match(value)
+        if not match:
+            raise ValueError(
+                f"Invalid {field_name}: {value!r} (expected positive bytes or size like '500MB', '1GB', '2GiB')"
+            )
+        num_str, unit = match.group(1).replace("_", ""), match.group(2).lower()
+        multiplier = _BYTE_UNIT_MULTIPLIERS.get(unit)
+        if multiplier is None:
+            raise ValueError(
+                f"Unknown unit {match.group(2)!r} for {field_name}: {value!r} "
+                "(supported units: B, KB, MB, GB, TB, PB, KiB, MiB, GiB, TiB, PiB)"
+            )
+        num = float(num_str)
+        scaled = num * multiplier
+        if not math.isfinite(num) or not math.isfinite(scaled) or num <= 0:
+            raise ValueError(f"{field_name} must be a finite positive byte size, got {value!r}")
+        result = round(scaled)
+        if result <= 0:
+            raise ValueError(f"{field_name} must be at least 1 byte, got {value!r}")
+        return result
+    raise ValueError(f"Invalid {field_name}: {value!r}")
+
+
+def format_byte_size(num_bytes: int) -> str:
+    """Format a byte count into a human-readable SI size string (e.g. '1.5 GB')."""
+    if num_bytes < 1_000:
+        return f"{num_bytes} B"
+    val = float(num_bytes)
+    for unit in ("KB", "MB", "GB", "TB", "PB"):
+        val /= 1_000.0
+        if val < 1_000.0 or unit == "PB":
+            formatted = f"{val:.2f}".rstrip("0").rstrip(".")
+            return f"{formatted} {unit}"
+    return f"{num_bytes} B"
+
+
+def _parse_positive_int(value: Any, *, field_name: str) -> int:
+    if type(value) is bool:
+        raise ValueError(f"{field_name} must be a positive integer, got boolean {value!r}")
+    if isinstance(value, int):
+        if value <= 0:
+            raise ValueError(f"{field_name} must be a positive integer, got {value}")
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or value <= 0 or not value.is_integer():
+            raise ValueError(f"{field_name} must be a positive integer, got {value}")
+        return int(value)
+    if isinstance(value, str):
+        cleaned = value.strip().replace("_", "")
+        if not cleaned:
+            raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
+        try:
+            parsed = int(cleaned)
+        except ValueError as exc:
+            raise ValueError(
+                f"{field_name} must be a positive integer, got {value!r}"
+            ) from exc
+        if parsed <= 0:
+            raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
+        return parsed
+    raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
+
+
+def _parse_positive_float(value: Any, *, field_name: str) -> float:
+    if type(value) is bool:
+        raise ValueError(f"{field_name} must be a finite positive number, got boolean {value!r}")
+    try:
+        raw = value.strip().replace("_", "") if isinstance(value, str) else value
+        parsed = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{field_name} must be a finite positive number, got {value!r}"
+        ) from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"{field_name} must be a finite positive number, got {value!r}")
+    return parsed
+
+
+_PREFLIGHT_KEY_ALIASES: dict[str, str] = {
+    "enabled": "enabled",
+    "warn_bytes": "warn_bytes",
+    "block_bytes": "block_bytes",
+    "warn_rows": "warn_rows",
+    "block_rows": "block_rows",
+    "warn_cost": "warn_cost",
+    "block_cost": "block_cost",
+    "max_estimated_bytes_warn": "warn_bytes",
+    "max_estimated_bytes_block": "block_bytes",
+    "max_estimated_rows_warn": "warn_rows",
+    "max_estimated_rows_block": "block_rows",
+    "max_estimated_cost_warn": "warn_cost",
+    "max_estimated_cost_block": "block_cost",
+}
+
+
+@dataclass
+class PreflightConfig:
+    """Configuration for optional pre-flight query scan and cost guardrails.
+
+    Opt-in by default: ``enabled`` is ``False`` unless explicitly enabled or any
+    warn/block threshold is configured (without ``enabled: false``).
+    """
+
+    enabled: bool | None = None
+    warn_bytes: int | None = None
+    block_bytes: int | None = None
+    warn_rows: int | None = None
+    block_rows: int | None = None
+    warn_cost: float | None = None
+    block_cost: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.warn_bytes is not None:
+            self.warn_bytes = parse_byte_size(
+                self.warn_bytes, field_name="preflight.warn_bytes"
+            )
+        if self.block_bytes is not None:
+            self.block_bytes = parse_byte_size(
+                self.block_bytes, field_name="preflight.block_bytes"
+            )
+        if self.warn_rows is not None:
+            self.warn_rows = _parse_positive_int(
+                self.warn_rows, field_name="preflight.warn_rows"
+            )
+        if self.block_rows is not None:
+            self.block_rows = _parse_positive_int(
+                self.block_rows, field_name="preflight.block_rows"
+            )
+        if self.warn_cost is not None:
+            self.warn_cost = _parse_positive_float(
+                self.warn_cost, field_name="preflight.warn_cost"
+            )
+        if self.block_cost is not None:
+            self.block_cost = _parse_positive_float(
+                self.block_cost, field_name="preflight.block_cost"
+            )
+
+        if (
+            self.warn_bytes is not None
+            and self.block_bytes is not None
+            and self.warn_bytes > self.block_bytes
+        ):
+            raise ValueError(
+                f"preflight.warn_bytes ({self.warn_bytes}) cannot exceed "
+                f"preflight.block_bytes ({self.block_bytes})"
+            )
+        if (
+            self.warn_rows is not None
+            and self.block_rows is not None
+            and self.warn_rows > self.block_rows
+        ):
+            raise ValueError(
+                f"preflight.warn_rows ({self.warn_rows}) cannot exceed "
+                f"preflight.block_rows ({self.block_rows})"
+            )
+        if (
+            self.warn_cost is not None
+            and self.block_cost is not None
+            and self.warn_cost > self.block_cost
+        ):
+            raise ValueError(
+                f"preflight.warn_cost ({self.warn_cost}) cannot exceed "
+                f"preflight.block_cost ({self.block_cost})"
+            )
+
+        if self.enabled is None:
+            self.enabled = self.has_thresholds
+        elif not isinstance(self.enabled, bool):
+            self.enabled = _parse_bool(self.enabled)
+
+    @property
+    def has_thresholds(self) -> bool:
+        """Return True if at least one warn or block cost threshold is configured."""
+        return any(
+            v is not None
+            for v in (
+                self.warn_bytes,
+                self.block_bytes,
+                self.warn_rows,
+                self.block_rows,
+                self.warn_cost,
+                self.block_cost,
+            )
+        )
+
+    @classmethod
+    def _normalize_raw_dict(
+        cls,
+        raw: dict[str, Any],
+        *,
+        seen_sources: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Map preflight keys/aliases to canonical names, rejecting unknown or duplicate keys."""
+        normalized: dict[str, Any] = {}
+        seen = seen_sources if seen_sources is not None else {}
+        allowed = ", ".join(
+            sorted(
+                {
+                    "enabled",
+                    "warn_bytes",
+                    "block_bytes",
+                    "warn_rows",
+                    "block_rows",
+                    "warn_cost",
+                    "block_cost",
+                }
+            )
+        )
+        for key, value in raw.items():
+            raw_key = str(key)
+            canonical = _PREFLIGHT_KEY_ALIASES.get(raw_key.strip().lower())
+            if canonical is None:
+                raise ValueError(
+                    f"Unknown preflight config key {key!r} (allowed keys: {allowed})"
+                )
+            if canonical in seen:
+                raise ValueError(
+                    f"Duplicate preflight config setting for '{canonical}': "
+                    f"both {seen[canonical]!r} and {raw_key!r} were specified"
+                )
+            seen[canonical] = raw_key
+            if value is not None:
+                normalized[canonical] = value
+        return normalized
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PreflightConfig:
+        """Construct PreflightConfig from a YAML dict, rejecting unknown or duplicate keys."""
+        return cls(**cls._normalize_raw_dict(raw))
+
+
 @dataclass
 class BackendConfig:
     """Configuration for either DirectBackend or McpProxyBackend."""
@@ -231,6 +503,7 @@ class Config:
     required_filter_enforcement: str = ""  # optional override: "warn" or "block"
     repo_root: str = ""
     backend: BackendConfig = field(default_factory=BackendConfig)
+    preflight: PreflightConfig = field(default_factory=PreflightConfig)
     # Legacy Trino connection fields (kept for backward-compatible TRINO_* fallback)
     trino_host: str = ""
     trino_port: int = 0
@@ -302,6 +575,8 @@ class Config:
     def __post_init__(self) -> None:
         if isinstance(self.backend, dict):
             self.backend = BackendConfig.from_dict(self.backend)
+        if isinstance(self.preflight, dict):
+            self.preflight = PreflightConfig.from_dict(self.preflight)
 
         # Normalize query_timeout_seconds (backend override takes precedence when set)
         timeout = (
@@ -385,6 +660,56 @@ class Config:
             self.knowledge_dir = os.path.join(self.repo_root, DEFAULT_KNOWLEDGE_DIRNAME)
 
 
+class _DuplicateYamlKeyError(ValueError):
+    """Raised when a YAML mapping contains duplicate keys."""
+
+
+class _StrictSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate keys across the raw YAML graph before flattening."""
+
+    def _validate_no_duplicate_keys(
+        self,
+        node: yaml.nodes.Node,
+        visited: set[int],
+    ) -> None:
+        node_id = id(node)
+        if node_id in visited:
+            return
+        visited.add(node_id)
+
+        if isinstance(node, yaml.nodes.MappingNode):
+            seen_keys: set[Any] = set()
+            seen_merge = False
+            for key_node, value_node in node.value:
+                self._validate_no_duplicate_keys(key_node, visited)
+                self._validate_no_duplicate_keys(value_node, visited)
+                if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
+                    if seen_merge:
+                        mark = getattr(key_node, "start_mark", None)
+                        loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+                        raise _DuplicateYamlKeyError(f"Duplicate YAML key{loc}")
+                    seen_merge = True
+                    continue
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    if key in seen_keys:
+                        mark = getattr(key_node, "start_mark", None)
+                        loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+                        raise _DuplicateYamlKeyError(f"Duplicate YAML key{loc}")
+                    seen_keys.add(key)
+                except TypeError:
+                    pass
+        elif isinstance(node, yaml.nodes.SequenceNode):
+            for item in node.value:
+                self._validate_no_duplicate_keys(item, visited)
+
+    def construct_document(self, node: yaml.nodes.Node) -> Any:
+        # Validate the entire unflattened node graph ONCE before PyYAML's
+        # flatten_mapping() mutates MappingNode.value in place.
+        self._validate_no_duplicate_keys(node, set())
+        return super().construct_document(node)
+
+
 def _load_yaml_dict(path: Path) -> dict[str, Any]:
     """Load a YAML mapping from ``path`` without leaking source snippets or tokens on errors."""
     try:
@@ -393,7 +718,9 @@ def _load_yaml_dict(path: Path) -> dict[str, Any]:
         raise ValueError(f"Cannot read config file {path}: {exc}") from exc
 
     try:
-        loaded = yaml.safe_load(raw)
+        loaded = yaml.load(raw, Loader=_StrictSafeLoader)
+    except _DuplicateYamlKeyError as exc:
+        raise ValueError(f"Invalid config file {path}: {exc}") from None
     except Exception as exc:
         mark = getattr(exc, "problem_mark", None)
         loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
@@ -456,6 +783,35 @@ def load_config(config_path: str | None = None) -> Config:
         backend_data.update(data.pop("mcp_proxy"))
         backend_data.setdefault("type", "mcp_proxy")
 
+    # Normalize optional preflight / cost_guardrails YAML blocks and top-level toggle
+    # into canonical keys BEFORE applying environment variable overrides.
+    preflight_data: dict[str, Any] = {}
+    preflight_seen_sources: dict[str, str] = {}
+    for block_name in ("cost_guardrails", "preflight"):
+        if block_name in data:
+            raw_block = data.pop(block_name)
+            if raw_block is not None:
+                if not isinstance(raw_block, dict):
+                    raise ValueError(
+                        f"'{block_name}' configuration must be a YAML mapping, got {type(raw_block).__name__}"
+                    )
+                preflight_data.update(
+                    PreflightConfig._normalize_raw_dict(
+                        raw_block,
+                        seen_sources=preflight_seen_sources,
+                    )
+                )
+    if "preflight_cost_check" in data:
+        raw_toggle = data.pop("preflight_cost_check")
+        if raw_toggle is not None:
+            if "enabled" in preflight_seen_sources:
+                raise ValueError(
+                    "Duplicate preflight config setting for 'enabled': "
+                    f"both {preflight_seen_sources['enabled']!r} and 'preflight_cost_check' were specified"
+                )
+            preflight_seen_sources["enabled"] = "preflight_cost_check"
+            preflight_data["enabled"] = raw_toggle
+
     # Env var overrides for top-level Config fields
     env_map = {
         "SQLKEEPER_DIALECT": "dialect",
@@ -516,6 +872,27 @@ def load_config(config_path: str | None = None) -> Config:
 
     if backend_data:
         data["backend"] = BackendConfig.from_dict(backend_data)
+
+    # Env var overrides for PreflightConfig fields
+    preflight_env_map = {
+        "SQLKEEPER_PREFLIGHT_ENABLED": "enabled",
+        "SQLKEEPER_MAX_ESTIMATED_BYTES_WARN": "warn_bytes",
+        "SQLKEEPER_MAX_ESTIMATED_BYTES_BLOCK": "block_bytes",
+        "SQLKEEPER_MAX_ESTIMATED_ROWS_WARN": "warn_rows",
+        "SQLKEEPER_MAX_ESTIMATED_ROWS_BLOCK": "block_rows",
+        "SQLKEEPER_MAX_ESTIMATED_COST_WARN": "warn_cost",
+        "SQLKEEPER_MAX_ESTIMATED_COST_BLOCK": "block_cost",
+    }
+    for env_key, pkey in preflight_env_map.items():
+        val = os.environ.get(env_key)
+        if val is not None:
+            if pkey == "enabled":
+                preflight_data[pkey] = _parse_bool(val)
+            else:
+                preflight_data[pkey] = val
+
+    if preflight_data:
+        data["preflight"] = PreflightConfig.from_dict(preflight_data)
 
     return Config(**data)
 
