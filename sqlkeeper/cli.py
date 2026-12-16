@@ -717,9 +717,19 @@ def _build_atproto_backend(config: Config, *, create_dirs: bool = False):
         raise SystemExit(1) from exc
 
 
+def _has_sync_conflicts(report) -> bool:
+    return any(
+        "conflict" in item.reason.lower() or "invalidswap" in item.reason.lower()
+        for item in report.skipped
+    )
+
+
 def _render_sync_report(report, *, as_json: bool) -> None:
+    has_conflicts = _has_sync_conflicts(report)
     if as_json:
         click.echo(json.dumps(report.to_dict(), indent=2))
+        if report.errors or has_conflicts:
+            raise SystemExit(1)
         return
 
     for warning in report.warnings:
@@ -741,6 +751,8 @@ def _render_sync_report(report, *, as_json: bool) -> None:
     console.print(f"  Pushed:  [green]{len(report.pushed)}[/green]")
     console.print(f"  Deleted: [yellow]{len(report.deleted)}[/yellow]")
     console.print(f"  Skipped: [dim]{len(report.skipped)}[/dim]")
+    if report.errors:
+        console.print(f"  Errors:  [bold red]{len(report.errors)}[/bold red]")
 
     for item in [*report.pulled, *report.pushed, *report.deleted]:
         console.print(
@@ -748,6 +760,28 @@ def _render_sync_report(report, *, as_json: bool) -> None:
             f"{rich_escape(item.domain)}: {rich_escape(item.title)}",
             soft_wrap=True,
         )
+
+    conflict_items = [
+        item
+        for item in report.skipped
+        if "conflict" in item.reason.lower() or "invalidswap" in item.reason.lower()
+    ]
+    if conflict_items:
+        console.print("\n[bold yellow]Conflicts:[/bold yellow]")
+        for item in conflict_items:
+            label = item.filepath or item.rkey or item.title
+            console.print(
+                f"    - [conflict] {rich_escape(label)}: {rich_escape(item.reason)}",
+                soft_wrap=True,
+            )
+
+    if report.errors:
+        console.print("\n[bold red]Errors:[/bold red]")
+        for error in report.errors:
+            console.print(f"    - {rich_escape(error)}", soft_wrap=True)
+
+    if report.errors or has_conflicts:
+        raise SystemExit(1)
 
 
 @knowledge.command("push")
@@ -794,7 +828,7 @@ def knowledge_push(ctx, dry_run, allow_public, space, prune_remote, as_json):
 
     config: Config = ctx.obj["config"]
     backend = _build_atproto_backend(config)
-    effective_allow_public = bool(allow_public or config.atproto.allow_public_push)
+    effective_allow_public = (allow_public is True) or (config.atproto.allow_public_push is True)
 
     try:
         report = backend.push(
@@ -806,7 +840,7 @@ def knowledge_push(ctx, dry_run, allow_public, space, prune_remote, as_json):
     except PublicPublishConfirmationRequired as exc:
         console.print(f"[bold yellow]{rich_escape(str(exc))}[/bold yellow]", soft_wrap=True)
         raise SystemExit(1) from exc
-    except (AtprotoError, ValueError) as exc:
+    except (AtprotoError, ValueError, TypeError) as exc:
         console.print(f"[red]ATProto push failed:[/red] {rich_escape(str(exc))}", soft_wrap=True)
         raise SystemExit(1) from exc
     finally:
@@ -938,7 +972,7 @@ def knowledge_sync(
 
     config: Config = ctx.obj["config"]
     backend = _build_atproto_backend(config)
-    effective_allow_public = bool(allow_public or config.atproto.allow_public_push)
+    effective_allow_public = (allow_public is True) or (config.atproto.allow_public_push is True)
 
     try:
         report = backend.sync(
@@ -953,7 +987,7 @@ def knowledge_sync(
     except PublicPublishConfirmationRequired as exc:
         console.print(f"[bold yellow]{rich_escape(str(exc))}[/bold yellow]", soft_wrap=True)
         raise SystemExit(1) from exc
-    except (AtprotoError, ValueError) as exc:
+    except (AtprotoError, ValueError, TypeError) as exc:
         console.print(f"[red]ATProto sync failed:[/red] {rich_escape(str(exc))}", soft_wrap=True)
         raise SystemExit(1) from exc
     finally:

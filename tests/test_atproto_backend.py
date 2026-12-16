@@ -142,9 +142,9 @@ class MockPdsServer:
             collection = json_body["collection"]
             rkey = json_body["rkey"]
             record = json_body["record"]
-            swap_record = json_body.get("swapRecord")
             existing = self.repos.get((repo, collection), {}).get(rkey)
-            if swap_record is not None:
+            if "swapRecord" in json_body:
+                swap_record = json_body["swapRecord"]
                 existing_cid = existing["cid"] if existing else None
                 if existing_cid != swap_record:
                     return XrpcResponse(
@@ -165,6 +165,18 @@ class MockPdsServer:
             repo = json_body["repo"]
             collection = json_body["collection"]
             rkey = json_body["rkey"]
+            existing = self.repos.get((repo, collection), {}).get(rkey)
+            if "swapRecord" in json_body:
+                swap_record = json_body["swapRecord"]
+                existing_cid = existing["cid"] if existing else None
+                if existing_cid != swap_record:
+                    return XrpcResponse(
+                        400,
+                        {
+                            "error": "InvalidSwap",
+                            "message": f"Record CID mismatch (expected {swap_record}, actual {existing_cid})",
+                        },
+                    )
             self.repos.get((repo, collection), {}).pop(rkey, None)
             return XrpcResponse(200, {})
 
@@ -2154,3 +2166,828 @@ class TestRound1ReviewRegressions:
             assert r2.exit_code == 0, r2.output
             assert r3.exit_code == 0, r3.output
         assert not kdir_cli.exists()
+
+
+class TestRound2ReviewRegressions:
+    """Targeted regression tests for all 10 Codex round-2 review findings on PR #48."""
+
+    # --- Finding 1: MCP resources work with ATProto backend, strictly offline & policy-scoped ---
+
+    def test_r2_finding1_mcp_resources_with_atproto_config_offline_and_scoped(self, tmp_path):
+        kdir = tmp_path / "k"
+        pds_a = MockPdsServer()
+        pds_b = MockPdsServer()
+        did_a = "did:plc:mcpaaa1111"
+        did_b = "did:plc:mcpbbb2222"
+
+        pds_a.seed_record(
+            did_a,
+            "sales--pds-a-rule",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "PDS A Team A Rule",
+                "tables": ["sales.pds_a_orders"],
+                "space": "space:team-a",
+                "status": "active",
+                "body": "PDS_A_TEAM_A_CONTENT",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds_a.seed_record(
+            did_b,
+            "sales--other-did-rule",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Other DID Rule",
+                "tables": ["sales.other_did_orders"],
+                "space": "space:team-a",
+                "status": "active",
+                "body": "OTHER_DID_SECRET",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds_a.seed_record(
+            did_a,
+            "sales--other-space-rule",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Other Space Rule",
+                "tables": ["sales.other_space_orders"],
+                "space": "space:team-b",
+                "status": "active",
+                "body": "OTHER_SPACE_SECRET",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds_b.seed_record(
+            did_a,
+            "sales--pds-b-rule",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "PDS B Rule",
+                "tables": ["sales.pds_b_orders"],
+                "space": "space:team-a",
+                "status": "active",
+                "body": "OTHER_PDS_SECRET",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+
+        # Pull from PDS A (both DIDs, all spaces) and from PDS B into the same knowledge_dir
+        b_pull_a = AtprotoKnowledgeBackend(
+            str(kdir),
+            AtprotoKnowledgeConfig(
+                enabled=True,
+                pds_url="https://pds-a.example.org",
+                allowed_dids=[did_a, did_b],
+            ),
+            transport=pds_a.transport,
+            create_dirs=True,
+        )
+        b_pull_a.save_active(
+            "gotcha", "sales", "Local Authored Rule", "LOCAL_RULE_CONTENT", tables=["sales.local"]
+        )
+        b_pull_a.pull()
+        # Verify domains_dir / staging_dir / root / remote_policy properties are exposed
+        assert b_pull_a.domains_dir == b_pull_a.local_store.domains_dir
+        assert b_pull_a.staging_dir == b_pull_a.local_store.staging_dir
+        assert b_pull_a.root == b_pull_a.local_store.root
+        assert b_pull_a.remote_policy.pds_url == "https://pds-a.example.org"
+        b_pull_a.close()
+
+        b_pull_b = AtprotoKnowledgeBackend(
+            str(kdir),
+            AtprotoKnowledgeConfig(
+                enabled=True,
+                pds_url="https://pds-b.example.org",
+                allowed_dids=[did_a],
+            ),
+            transport=pds_b.transport,
+        )
+        b_pull_b.pull()
+        b_pull_b.close()
+
+        # Create MCP server scoped to PDS A + did_a + space:team-a with zero network allowed
+        cfg_scoped = Config(
+            knowledge_dir=str(kdir),
+            atproto=AtprotoKnowledgeConfig(
+                enabled=True,
+                pds_url="https://pds-a.example.org",
+                allowed_dids=[did_a],
+                space="space:team-a",
+            ),
+        )
+
+        async def _check_mcp():
+            with patch(
+                "sqlkeeper.knowledge.atproto.urllib_xrpc_transport",
+                side_effect=AssertionError("MCP resources must remain strictly offline"),
+            ):
+                server = create_server(cfg_scoped)
+                resources = await server.list_resources()
+                uris = {str(r.uri) for r in resources}
+                assert "sqlkeeper://domains" in uris
+                assert "sqlkeeper://domains/sales" in uris
+
+                index_res = await server.read_resource("sqlkeeper://domains")
+                index_md = "\n".join(c.content for c in index_res)
+                assert "Local Authored Rule" in index_md
+                assert "PDS A Team A Rule" in index_md
+                assert "Other DID Rule" not in index_md
+                assert "Other Space Rule" not in index_md
+                assert "PDS B Rule" not in index_md
+
+                domain_res = await server.read_resource("sqlkeeper://domains/sales")
+                domain_md = "\n".join(c.content for c in domain_res)
+                assert "LOCAL_RULE_CONTENT" in domain_md
+                assert "PDS_A_TEAM_A_CONTENT" in domain_md
+                assert "OTHER_DID_SECRET" not in domain_md
+                assert "OTHER_SPACE_SECRET" not in domain_md
+                assert "OTHER_PDS_SECRET" not in domain_md
+
+                # Reading an individual allowed remote resource URI succeeds offline
+                remote_uris = [u for u in uris if "~remote" in u]
+                assert len(remote_uris) == 1
+                entry_res = await server.read_resource(remote_uris[0])
+                entry_md = "\n".join(c.content for c in entry_res)
+                assert "PDS_A_TEAM_A_CONTENT" in entry_md
+
+                # Disabled ATProto config exposes ONLY domains/ (zero cached remotes)
+                server_local = create_server(Config(knowledge_dir=str(kdir)))
+                local_domain_res = await server_local.read_resource("sqlkeeper://domains/sales")
+                local_domain_md = "\n".join(c.content for c in local_domain_res)
+                assert "LOCAL_RULE_CONTENT" in local_domain_md
+                assert "PDS_A_TEAM_A_CONTENT" not in local_domain_md
+                assert "OTHER_PDS_SECRET" not in local_domain_md
+
+        asyncio.run(_check_mcp())
+
+    # --- Finding 2: Three-way bidirectional sync & fresh checkout protection ---
+
+    def test_r2_finding2_three_way_sync_local_only_remote_only_and_both_changed(self, tmp_path):
+        pds = MockPdsServer()
+        alice = "did:plc:alice123456"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+        )
+        backend = AtprotoKnowledgeBackend(str(tmp_path / "k"), cfg, transport=pds.transport)
+        backend.save_active("gotcha", "sales", "Sync Rule", "Version 1", tables=["sales.orders"])
+        push1 = backend.push(allow_public=True)
+        rkey = push1.pushed[0].rkey
+
+        # 2a. ONLY local changed (remote CID still matches last synced CID) -> NOT a conflict!
+        # Pull preserves local edits and push publishes local v2 cleanly.
+        backend.update_entry("Sync Rule", "Version 2 from local")
+        sync_local_only = backend.sync(allow_public=True)
+        assert len(sync_local_only.pushed) == 1
+        assert sync_local_only.pushed[0].action == "updated"
+        assert sync_local_only.pulled == []
+        assert not any("conflict" in s.reason.lower() for s in sync_local_only.skipped)
+        assert pds.repos[(alice, LEXICON_ID)][rkey]["value"]["body"] == "Version 2 from local"
+
+        # 2b. ONLY remote changed (local hash still matches last synced hash) -> pull updates local cleanly
+        remote_rec = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+        remote_rec["body"] = "Version 3 from remote"
+        pds.seed_record(alice, rkey, remote_rec)
+        sync_remote_only = backend.sync(allow_public=True)
+        assert len(sync_remote_only.pulled) == 1
+        assert sync_remote_only.pulled[0].action == "updated"
+        assert sync_remote_only.pushed == []
+        assert "Version 3 from remote" in backend.get(topic="Sync Rule")[0].body
+
+        # 2c. BOTH local AND remote changed -> REAL conflict! Neither overwritten.
+        remote_rec2 = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+        remote_rec2["body"] = "Version 4 from remote"
+        pds.seed_record(alice, rkey, remote_rec2)
+        backend.update_entry("Sync Rule", "Version 4 from local")
+        pds.calls.clear()
+        sync_both = backend.sync(allow_public=True)
+        assert sync_both.pulled == []
+        assert sync_both.pushed == []
+        assert any("conflict" in s.reason.lower() for s in sync_both.skipped)
+        assert not any("putRecord" in url for _, url, _, _ in pds.calls)
+        assert pds.repos[(alice, LEXICON_ID)][rkey]["value"]["body"] == "Version 4 from remote"
+        assert "Version 4 from local" in backend.get(topic="Sync Rule")[0].body
+        backend.close()
+
+    def test_r2_finding2_fresh_checkout_protects_existing_remote_record(self, tmp_path):
+        pds = MockPdsServer()
+        alice = "did:plc:alice123456"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+        )
+        # Machine A creates and pushes a record, then updates it remotely to a newer version
+        kdir_a = tmp_path / "machine_a"
+        ba = AtprotoKnowledgeBackend(str(kdir_a), cfg, transport=pds.transport)
+        fp_a = Path(ba.save_active("gotcha", "sales", "Shared Rule", "Older v1", tables=["sales.a"]))
+        rel_path = fp_a.relative_to(ba.root)
+        push_a = ba.push(allow_public=True)
+        rkey = push_a.pushed[0].rkey
+        remote_newer = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+        remote_newer["body"] = "Newer remote v2"
+        pds.seed_record(alice, rkey, remote_newer)
+        ba.close()
+
+        # Machine B has a fresh checkout (NO _sync/atproto_state.json) with Older v1 at the same path
+        kdir_b = tmp_path / "machine_b"
+        fp_b = kdir_b / rel_path
+        fp_b.parent.mkdir(parents=True, exist_ok=True)
+        fp_b.write_text(fp_a.read_text(encoding="utf-8"), encoding="utf-8")
+
+        bb = AtprotoKnowledgeBackend(str(kdir_b), cfg, transport=pds.transport)
+        assert not bb.sync_state_path.exists()
+
+        # Bidirectional sync detects conflict instead of silently overwriting remote v2
+        pds.calls.clear()
+        sync_rep = bb.sync(allow_public=True)
+        assert sync_rep.pushed == []
+        assert sync_rep.pulled == []
+        assert any("conflict" in s.reason.lower() for s in sync_rep.skipped)
+        assert not any("putRecord" in url for _, url, _, _ in pds.calls)
+        assert pds.repos[(alice, LEXICON_ID)][rkey]["value"]["body"] == "Newer remote v2"
+        assert "Older v1" in fp_b.read_text(encoding="utf-8")
+
+        # Direct push() on fresh checkout ALSO sends swapRecord=null and fails with InvalidSwap conflict
+        pds.calls.clear()
+        push_rep = bb.push(allow_public=True)
+        put_bodies = [body for _, url, _, body in pds.calls if "putRecord" in url]
+        assert len(put_bodies) == 1
+        assert put_bodies[0] is not None
+        assert "swapRecord" in put_bodies[0] and put_bodies[0]["swapRecord"] is None
+        assert push_rep.pushed == []
+        assert any("invalidswap" in s.reason.lower() for s in push_rep.skipped)
+        assert pds.repos[(alice, LEXICON_ID)][rkey]["value"]["body"] == "Newer remote v2"
+        bb.close()
+
+    # --- Finding 3: Pruning never destroys remotely modified, deprecated, or malformed data ---
+
+    def test_r2_finding3_push_prune_uses_swap_record_and_protects_deprecated_or_invalid_local(
+        self, tmp_path
+    ):
+        pds = MockPdsServer()
+        alice = "did:plc:alice123456"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+        )
+        backend = AtprotoKnowledgeBackend(str(tmp_path / "k"), cfg, transport=pds.transport)
+        fp_del = Path(
+            backend.save_active("gotcha", "sales", "Remotely Edited", "v1", tables=["sales.a"])
+        )
+        fp_dep = Path(
+            backend.save_active("gotcha", "sales", "To Deprecate", "v1", tables=["sales.b"])
+        )
+        fp_bad = Path(
+            backend.save_active("gotcha", "sales", "Bad Status File", "v1", tables=["sales.c"])
+        )
+        push1 = backend.push(allow_public=True)
+        rkey_by_title = {item.title: item.rkey for item in push1.pushed}
+        rkey_del = rkey_by_title["Remotely Edited"]
+        rkey_dep = rkey_by_title["To Deprecate"]
+        rkey_bad = rkey_by_title["Bad Status File"]
+
+        # 3a. Mark local file deprecated (include_deprecated=False) -> prune MUST NOT delete remote!
+        backend.deprecate("To Deprecate")
+        push_dep = backend.push(allow_public=True, prune_remote=True)
+        assert push_dep.deleted == []
+        assert rkey_dep in pds.repos[(alice, LEXICON_ID)]
+        assert fp_dep.exists()
+
+        # 3b. Modify remote record for `Remotely Edited`, delete its local file, and prune:
+        # Both sync(prune_remote=True) and push(prune_remote=True) MUST detect CID/InvalidSwap conflict!
+        remote_v2 = dict(pds.repos[(alice, LEXICON_ID)][rkey_del]["value"])
+        remote_v2["body"] = "Newer remote version"
+        pds.seed_record(alice, rkey_del, remote_v2)
+        fp_del.unlink()
+
+        pds.calls.clear()
+        sync_prune = backend.sync(allow_public=True, prune_remote=True)
+        assert sync_prune.deleted == []
+        assert not any("deleteRecord" in url for _, url, _, _ in pds.calls)
+        assert any("conflict" in s.reason.lower() for s in sync_prune.skipped)
+        assert rkey_del in pds.repos[(alice, LEXICON_ID)]
+
+        pds.calls.clear()
+        push_prune = backend.push(allow_public=True, prune_remote=True)
+        del_bodies = [body for _, url, _, body in pds.calls if "deleteRecord" in url]
+        assert len(del_bodies) == 1
+        assert del_bodies[0] is not None and "swapRecord" in del_bodies[0]
+        assert push_prune.deleted == []
+        assert any("invalidswap" in s.reason.lower() for s in push_prune.skipped)
+        assert rkey_del in pds.repos[(alice, LEXICON_ID)]
+
+        # 3c. Invalid status on local file aborts pruning and records error (never deletes remote)
+        fp_bad.write_text(
+            fp_bad.read_text(encoding="utf-8").replace("status: active", "status: bogus_status"),
+            encoding="utf-8",
+        )
+        push_bad = backend.push(allow_public=True, prune_remote=True)
+        assert push_bad.errors
+        assert push_bad.deleted == []
+        assert rkey_bad in pds.repos[(alice, LEXICON_ID)]
+        backend.close()
+
+    def test_r2_finding3_pull_prune_aborted_when_records_contains_malformed_item(self, tmp_path):
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--keep-me",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Keep Cached Rule",
+                "status": "active",
+                "body": "Important cached content.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            allowed_dids=[bob],
+        )
+        kdir = tmp_path / "k_malformed_pull"
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull()
+        assert len(rep1.pulled) == 1
+        cached_path = b1.root / rep1.pulled[0].filepath
+        assert cached_path.exists()
+        b1.close()
+
+        # Malformed listRecords payload `{"records": [{}]}` MUST mark errors and NOT prune cache!
+        def malformed_transport(method, url, headers, body, timeout):
+            return XrpcResponse(200, {"records": [{}]})
+
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=malformed_transport)
+        rep2 = b2.pull()
+        assert rep2.errors
+        assert rep2.deleted == []
+        assert any("malformed" in w.lower() for w in rep2.warnings)
+        assert cached_path.exists()
+        b2.close()
+
+    # --- Finding 4: Auth errors never echo server error/message (real loopback HTTP server) ---
+
+    def test_r2_finding4_auth_errors_never_echo_password_from_real_loopback_pds(
+        self, tmp_path, monkeypatch
+    ):
+        synthetic_pw = "SyntheticSecretPass_987654321"
+
+        class EchoPasswordAuthHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                payload = json.dumps(
+                    {"error": synthetic_pw, "message": f"bad password: {synthetic_pw}"}
+                ).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), EchoPasswordAuthHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 4a. urllib_xrpc_transport + AtprotoXrpcClient.create_session
+            client = AtprotoXrpcClient(f"http://127.0.0.1:{port}")
+            with pytest.raises(AtprotoAuthError) as exc_info:
+                client.create_session("alice.example.org", synthetic_pw)
+            assert synthetic_pw not in str(exc_info.value)
+            assert "HTTP 401" in str(exc_info.value)
+
+            # 4b. Custom transport returning 401 echoing password in error & message
+            def custom_echo_transport(method, url, headers, body, timeout):
+                return XrpcResponse(401, {"error": synthetic_pw, "message": synthetic_pw})
+
+            client_custom = AtprotoXrpcClient(
+                "https://pds.example.org", transport=custom_echo_transport
+            )
+            with pytest.raises(AtprotoAuthError) as exc_custom:
+                client_custom.create_session("alice.example.org", synthetic_pw)
+            assert synthetic_pw not in str(exc_custom.value)
+
+            # 4c. End-to-end CLI `knowledge push --yes` against real loopback server
+            kdir = tmp_path / "k_cli_auth"
+            store = LocalMarkdownBackend(str(kdir))
+            store.save_active("gotcha", "sales", "Rule", "Body", tables=["sales.orders"])
+            store.close()
+            cfg_file = tmp_path / "auth_cli.yaml"
+            cfg_file.write_text(
+                yaml.safe_dump(
+                    {
+                        "knowledge_dir": str(kdir),
+                        "atproto": {
+                            "enabled": True,
+                            "pds_url": f"http://127.0.0.1:{port}",
+                            "did": "did:plc:alice123456",
+                            "handle": "alice.example.org",
+                        },
+                    }
+                )
+            )
+            monkeypatch.setenv("SQLKEEPER_ATPROTO_APP_PASSWORD", synthetic_pw)
+            runner = CliRunner()
+            res = runner.invoke(cli, ["--config", str(cfg_file), "knowledge", "push", "--yes"])
+            assert res.exit_code == 1
+            assert synthetic_pw not in res.output
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    # --- Finding 5: putRecord MUST require valid non-empty uri and cid ---
+
+    @pytest.mark.parametrize(
+        "bad_put_body",
+        [
+            {},
+            {"uri": f"at://did:plc:alice123456/{LEXICON_ID}/placeholder"},
+            {"uri": f"at://did:plc:alice123456/{LEXICON_ID}/placeholder", "cid": ""},
+            {"cid": "bafyreimockcid0001"},
+        ],
+    )
+    def test_r2_finding5_put_record_rejects_missing_uri_or_cid_without_persisting_state(
+        self, tmp_path, bad_put_body
+    ):
+        def incomplete_put_transport(method, url, headers, body, timeout):
+            if url.endswith("createSession"):
+                return XrpcResponse(
+                    200,
+                    {
+                        "did": "did:plc:alice123456",
+                        "handle": "alice.example.org",
+                        "accessJwt": "secret-access-jwt-token",
+                    },
+                )
+            resp_body = dict(bad_put_body)
+            if "uri" in resp_body and body and "rkey" in body:
+                resp_body["uri"] = f"at://did:plc:alice123456/{LEXICON_ID}/{body['rkey']}"
+            return XrpcResponse(200, resp_body)
+
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did="did:plc:alice123456",
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+        )
+        backend = AtprotoKnowledgeBackend(
+            str(tmp_path / "k_missing_ids"), cfg, transport=incomplete_put_transport
+        )
+        backend.save_active("gotcha", "sales", "Rule", "Body", tables=["sales.orders"])
+        with pytest.raises(AtprotoTransportError):
+            backend.push(allow_public=True)
+        assert not backend.sync_state_path.exists()
+        backend.close()
+
+    # --- Finding 6: Offline reads filter cached remotes by active PDS boundary ---
+
+    def test_r2_finding6_offline_reads_do_not_cross_pds_boundaries(self, tmp_path):
+        kdir = tmp_path / "k_pds_boundary"
+        did = "did:plc:sharedauthor1"
+        pds_a = MockPdsServer()
+        pds_a.seed_record(
+            did,
+            "sales--pds-a-only",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "PDS A Orders Guardrail",
+                "tables": ["sales.pds_a_orders"],
+                "partition_by": ["order_date"],
+                "status": "active",
+                "body": "Always filter sales.pds_a_orders by order_date.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        cfg_a = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds-a.example.org",
+            allowed_dids=[did],
+        )
+        ba = AtprotoKnowledgeBackend(str(kdir), cfg_a, transport=pds_a.transport)
+        assert len(ba.pull().pulled) == 1
+        assert [e.title for e in ba.search("pds_a_orders")] == ["PDS A Orders Guardrail"]
+        assert ba.get_known_tables() == ["sales.pds_a_orders"]
+        assert [r.table for r in ba.get_table_rules()] == ["sales.pds_a_orders"]
+        ba.close()
+
+        # Switch Config to PDS B (empty PDS) with the exact same DID allowlist
+        cfg_b_obj = Config(
+            dialect="postgres",
+            knowledge_dir=str(kdir),
+            atproto=AtprotoKnowledgeConfig(
+                enabled=True,
+                pds_url="https://pds-b.example.org",
+                allowed_dids=[did],
+            ),
+        )
+        bb = create_knowledge_backend(cfg_b_obj)
+        assert bb.search("pds_a_orders") == []
+        assert bb.get() == []
+        assert bb.get_known_tables() == []
+        assert bb.get_table_rules() == []
+        bb.close()
+
+        # CLI `sqlkeeper check` under PDS B must NOT see PDS A's guardrail rules
+        cfg_b_file = tmp_path / "pds_b.yaml"
+        cfg_b_file.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "postgres",
+                    "knowledge_dir": str(kdir),
+                    "atproto": {
+                        "enabled": True,
+                        "pds_url": "https://pds-b.example.org",
+                        "allowed_dids": [did],
+                    },
+                }
+            )
+        )
+        runner = CliRunner()
+        res_check = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(cfg_b_file),
+                "check",
+                "SELECT * FROM sales.pds_a_orders",
+                "--json",
+            ],
+        )
+        assert res_check.exit_code == 0, res_check.output
+        assert "order_date" not in res_check.output
+
+        # MCP tools under PDS B must NOT see PDS A's cached entries
+        async def _check_mcp_pds_b():
+            server = create_server(cfg_b_obj)
+            out = await server.call_tool("get_knowledge", {"topic": "pds_a_orders"})
+            content = out.content if hasattr(out, "content") else out[0]
+            text = "\n".join(getattr(c, "text", str(c)) for c in content)
+            assert "PDS A Orders Guardrail" not in text
+
+        asyncio.run(_check_mcp_pds_b())
+
+    # --- Finding 7: Public confirmation strictly requires bool (rejects string "false") ---
+
+    def test_r2_finding7_public_confirmation_rejects_string_false(self, tmp_path):
+        pds = MockPdsServer()
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://bsky.social",
+            did="did:plc:alice123456",
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=["did:plc:alice123456"],
+        )
+        backend = AtprotoKnowledgeBackend(str(tmp_path / "k_bool"), cfg, transport=pds.transport)
+        backend.save_active("gotcha", "sales", "Rule", "Body", tables=["sales.orders"])
+
+        with pytest.raises(TypeError, match="allow_public"):
+            backend.push(allow_public="false")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="allow_public"):
+            backend.sync(allow_public="false")  # type: ignore[arg-type]
+        assert pds.calls == []
+
+        # Mutating config.allow_public_push to string "false" is also rejected at the gate
+        cfg.allow_public_push = "false"  # type: ignore[assignment]
+        with pytest.raises(TypeError, match="allow_public_push"):
+            backend.push()
+        assert pds.calls == []
+
+        # Config loading parses string "false" to bool False and blocks push with confirmation error
+        cfg_loaded = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://bsky.social",
+            did="did:plc:alice123456",
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allow_public_push="false",  # type: ignore[arg-type]
+        )
+        assert cfg_loaded.allow_public_push is False
+        backend2 = AtprotoKnowledgeBackend(
+            str(tmp_path / "k_bool"), cfg_loaded, transport=pds.transport
+        )
+        with pytest.raises(PublicPublishConfirmationRequired):
+            backend2.push()
+        assert pds.calls == []
+        backend.close()
+        backend2.close()
+
+    # --- Finding 8: Strict RFC 3339 timestamps and Lexicon columns/table_rules shapes ---
+
+    def test_r2_finding8_strict_rfc3339_timestamps_and_lexicon_columns_table_rules(self):
+        base = {
+            "$type": LEXICON_ID,
+            "type": "gotcha",
+            "domain": "sales",
+            "title": "Lexicon Validation Test",
+            "status": "active",
+            "body": "Body text.",
+            "updatedAt": "2026-03-01T00:00:00Z",
+        }
+        assert validate_lexicon_record(base) == []
+
+        # 8a. Invalid timezone offsets & invalid calendar dates MUST be rejected
+        for bad_ts in (
+            "2026-03-01T00:00:00+00:75",
+            "2026-03-01T00:00:00+25:00",
+            "2026-03-01T00:00:00-24:00",
+            "2026-03-01T00:00:00+00:60",
+            "2026-02-29T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+        ):
+            rec = {**base, "updatedAt": bad_ts}
+            errs = validate_lexicon_record(rec)
+            assert any("updatedAt" in e for e in errs), f"Expected rejection for {bad_ts}"
+
+        for good_ts in (
+            "2026-03-01T12:30:45+05:30",
+            "2024-02-29T23:59:59Z",
+            "2026-03-01T00:00:00.123456Z",
+        ):
+            assert validate_lexicon_record({**base, "updatedAt": good_ts}) == []
+
+        # 8b. Bare list columns, untyped dict columns, and mapping-shaped table_rules MUST be rejected
+        assert any(
+            "columns" in e
+            for e in validate_lexicon_record({**base, "columns": ["order_id", "amount"]})
+        )
+        assert any(
+            "columns" in e
+            for e in validate_lexicon_record({**base, "columns": {"items": ["order_id"]}})
+        )
+        assert any(
+            "columns" in e
+            for e in validate_lexicon_record(
+                {**base, "columns": {"sales.orders": ["order_id"]}}
+            )
+        )
+        assert any(
+            "table_rules" in e
+            for e in validate_lexicon_record(
+                {
+                    **base,
+                    "tables": ["sales.orders"],
+                    "table_rules": {"sales.orders": {"partition_by": ["order_date"]}},
+                }
+            )
+        )
+
+        # Valid Lexicon shapes pass validation cleanly
+        valid_lexicon = {
+            **base,
+            "tables": ["sales.orders"],
+            "table_rules": [{"table": "sales.orders", "partition_by": ["order_date"]}],
+            "columns": {"$type": f"{LEXICON_ID}#columnList", "items": ["order_id", "order_date"]},
+        }
+        assert validate_lexicon_record(valid_lexicon) == []
+
+    # --- Finding 9: Push preflight rejects symlinked remotes/ BEFORE network calls ---
+
+    def test_r2_finding9_push_preflight_rejects_symlinked_remotes_before_network(self, tmp_path):
+        pds = MockPdsServer()
+        outside = tmp_path / "outside_remotes"
+        outside.mkdir()
+        kdir = tmp_path / "k_sym_remotes"
+        kdir.mkdir()
+        (kdir / "remotes").symlink_to(outside)
+
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did="did:plc:alice123456",
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=["did:plc:alice123456"],
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        with pytest.raises(ValueError, match="symlink"):
+            backend.push(allow_public=True)
+        with pytest.raises(ValueError, match="symlink"):
+            backend.push(dry_run=True)
+        with pytest.raises(ValueError, match="symlink"):
+            backend.sync(allow_public=True, push_only=True)
+        assert pds.calls == []
+        backend.close()
+
+    # --- Finding 10: CLI prints sync errors & conflicts and exits non-zero (human & --json) ---
+
+    def test_r2_finding10_cli_reports_errors_and_conflicts_and_exits_nonzero(
+        self, tmp_path, monkeypatch
+    ):
+        pds = MockPdsServer()
+        alice = "did:plc:alice123456"
+        kdir = tmp_path / "k_cli_err"
+        store = LocalMarkdownBackend(str(kdir))
+        store.save_active("gotcha", "sales", "Good Rule", "Good body", tables=["sales.orders"])
+        store.close()
+        # Add a malformed local file under domains/
+        bad_file = kdir / "domains" / "sales" / "broken.md"
+        bad_file.write_text("---\ntype: [unterminated\n---\n# Broken\n", encoding="utf-8")
+
+        cfg_file = tmp_path / "cli_err.yaml"
+        cfg_file.write_text(
+            yaml.safe_dump(
+                {
+                    "knowledge_dir": str(kdir),
+                    "atproto": {
+                        "enabled": True,
+                        "pds_url": "https://pds.example.org",
+                        "did": alice,
+                        "handle": "alice.example.org",
+                        "allowed_dids": [alice],
+                    },
+                }
+            )
+        )
+        monkeypatch.setenv("SQLKEEPER_ATPROTO_APP_PASSWORD", "app-pass-1234")
+        runner = CliRunner()
+
+        with patch("sqlkeeper.knowledge.atproto.urllib_xrpc_transport", side_effect=pds.transport):
+            # 10a. Push with malformed local file -> prints errors and exits 1 in BOTH human & --json
+            res_human = runner.invoke(cli, ["--config", str(cfg_file), "knowledge", "push", "--yes"])
+            assert res_human.exit_code == 1
+            assert "Errors:" in res_human.output
+            assert "broken.md" in res_human.output
+
+            res_json = runner.invoke(
+                cli, ["--config", str(cfg_file), "knowledge", "push", "--yes", "--json"]
+            )
+            assert res_json.exit_code == 1
+            payload = json.loads(res_json.output)
+            assert payload["errors"]
+            assert any("broken.md" in e for e in payload["errors"])
+
+        # Remove broken file, test pull with malformed remote item -> prints errors & exits 1
+        bad_file.unlink()
+        with patch(
+            "sqlkeeper.knowledge.atproto.urllib_xrpc_transport",
+            side_effect=lambda *args, **kwargs: XrpcResponse(200, {"records": [{}]}),
+        ):
+            res_pull_human = runner.invoke(cli, ["--config", str(cfg_file), "knowledge", "pull"])
+            assert res_pull_human.exit_code == 1
+            assert "Errors:" in res_pull_human.output
+
+            res_pull_json = runner.invoke(
+                cli, ["--config", str(cfg_file), "knowledge", "pull", "--json"]
+            )
+            assert res_pull_json.exit_code == 1
+            pull_payload = json.loads(res_pull_json.output)
+            assert pull_payload["errors"]
+
+        # 10c. Sync with conflict -> prints Conflicts and exits 1 in BOTH human & --json
+        with patch("sqlkeeper.knowledge.atproto.urllib_xrpc_transport", side_effect=pds.transport):
+            # Modify remote AND local to create a real conflict
+            rkey = next(iter(pds.repos[(alice, LEXICON_ID)].keys()))
+            rem_rec = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+            rem_rec["body"] = "Remote diverged"
+            pds.seed_record(alice, rkey, rem_rec)
+            s2 = LocalMarkdownBackend(str(kdir))
+            s2.update_entry("Good Rule", "Local diverged")
+            s2.close()
+
+            res_sync_human = runner.invoke(
+                cli, ["--config", str(cfg_file), "knowledge", "sync", "--yes"]
+            )
+            assert res_sync_human.exit_code == 1
+            assert "Conflicts:" in res_sync_human.output
+
+            res_sync_json = runner.invoke(
+                cli, ["--config", str(cfg_file), "knowledge", "sync", "--yes", "--json"]
+            )
+            assert res_sync_json.exit_code == 1
+            sync_payload = json.loads(res_sync_json.output)
+            assert any("conflict" in s["reason"].lower() for s in sync_payload["skipped"])

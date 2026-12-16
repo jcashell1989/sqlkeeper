@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import re
 import sqlite3
 import threading
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -462,17 +464,43 @@ class KnowledgeEntry:
         return "_staging" in Path(self.filepath).parts
 
 
+def _normalize_pds_url_for_key(pds_url: str) -> str:
+    """Normalize a PDS URL identically to ``validate_pds_url`` for cache-key derivation."""
+    parsed = urllib.parse.urlsplit(pds_url.strip())
+    scheme = parsed.scheme.lower()
+    normalized_path = parsed.path.rstrip("/")
+    return urllib.parse.urlunsplit((scheme, parsed.netloc, normalized_path, "", ""))
+
+
+def pds_cache_key(pds_url: str) -> str:
+    """Derive the deterministic ``remotes/<pds_key>/`` directory name for a PDS URL."""
+    normalized = _normalize_pds_url_for_key(pds_url)
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:8]
+    base = re.sub(r"[^a-z0-9-]+", "_", normalized.lower()).strip("_-")
+    if not base or base[0] in (".", "_"):
+        base = "pds"
+    trimmed = base[:48].rstrip("_-") or "pds"
+    return f"{trimmed}_{digest}"
+
+
 @dataclass(frozen=True)
 class RemoteReadPolicy:
     """Controls which cached entries under ``remotes/`` are visible on offline reads."""
 
     enabled: bool = False
+    pds_url: str | None = None
     allowed_dids: frozenset[str] = frozenset()
     space: str | None = None
     collection: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "enabled", bool(self.enabled))
+        cleaned_pds = (
+            _normalize_pds_url_for_key(self.pds_url)
+            if isinstance(self.pds_url, str) and self.pds_url.strip()
+            else None
+        )
+        object.__setattr__(self, "pds_url", cleaned_pds)
         object.__setattr__(
             self,
             "allowed_dids",
@@ -486,6 +514,11 @@ class RemoteReadPolicy:
             else None
         )
         object.__setattr__(self, "collection", cleaned_col)
+
+    @property
+    def pds_key(self) -> str | None:
+        """Normalized ``remotes/<pds_key>/`` directory segment for ``pds_url``."""
+        return pds_cache_key(self.pds_url) if self.pds_url else None
 
 
 def _parse_remote_at_uri(uri: str) -> tuple[str, str, str] | None:
@@ -546,11 +579,29 @@ class KnowledgeStore:
     def _is_remote_path(self, rel_parts: tuple[str, ...]) -> bool:
         return len(rel_parts) >= 2 and rel_parts[0] == "remotes"
 
-    def _is_allowed_remote_entry(self, entry: KnowledgeEntry) -> bool:
+    def _is_allowed_remote_entry(
+        self,
+        entry: KnowledgeEntry,
+        *,
+        rel_parts: tuple[str, ...] | None = None,
+    ) -> bool:
         """Return True if a cached entry under ``remotes/`` matches the active RemoteReadPolicy."""
         if not self._remote_policy.enabled:
             return False
         if entry.status == "staged" or entry.is_staged:
+            return False
+        if rel_parts is None:
+            try:
+                resolved = _ensure_within(Path(entry.filepath), self.root)
+                rel_parts = resolved.relative_to(self.root).parts
+            except ValueError:
+                return False
+        if not self._is_remote_path(rel_parts):
+            return False
+        if self._remote_policy.pds_key is not None and (
+            len(rel_parts) < 3 or rel_parts[1] != self._remote_policy.pds_key
+        ):
+            # Expected layout: remotes/<pds_key>/<did_key>/<col_key>/.../<file>.md
             return False
         entry_did = entry.authority
         if not entry_did or not entry_did.startswith("did:"):
@@ -567,6 +618,15 @@ class KnowledgeStore:
         if self._remote_policy.allowed_dids and entry_did not in self._remote_policy.allowed_dids:
             return False
         return self._remote_policy.space is None or entry.space == self._remote_policy.space
+
+    def is_allowed_remote_entry(
+        self,
+        entry: KnowledgeEntry,
+        *,
+        rel_parts: tuple[str, ...] | None = None,
+    ) -> bool:
+        """Public wrapper for checking whether a cached remote entry matches ``remote_policy``."""
+        return self._is_allowed_remote_entry(entry, rel_parts=rel_parts)
 
     def _init_fts_schema(self) -> None:
         with self._fts_lock:
@@ -664,6 +724,7 @@ class KnowledgeStore:
             conn = self._ensure_fts_conn()
             disk_fingerprints: dict[str, tuple[int, int, int, int]] = {}
             is_remote_by_path: dict[str, bool] = {}
+            rel_parts_by_path: dict[str, tuple[str, ...]] = {}
 
             if self.root.exists():
                 for md_file in sorted(self.root.rglob("*.md")):
@@ -680,6 +741,12 @@ class KnowledgeStore:
                     is_remote = self._is_remote_path(rel_parts)
                     if is_remote and not self._remote_policy.enabled:
                         continue
+                    if (
+                        is_remote
+                        and self._remote_policy.pds_key is not None
+                        and (len(rel_parts) < 3 or rel_parts[1] != self._remote_policy.pds_key)
+                    ):
+                        continue
                     try:
                         st = resolved.stat()
                     except OSError:
@@ -692,6 +759,7 @@ class KnowledgeStore:
                         st.st_ino,
                     )
                     is_remote_by_path[key] = is_remote
+                    rel_parts_by_path[key] = rel_parts
 
             dirty = False
             tracked_paths = (
@@ -721,7 +789,7 @@ class KnowledgeStore:
 
                 allowed_entry = (
                     not is_remote_by_path.get(path, False)
-                    or self._is_allowed_remote_entry(entry)
+                    or self._is_allowed_remote_entry(entry, rel_parts=rel_parts_by_path.get(path))
                 )
                 if allowed_entry and entry.status == "active" and not entry.is_staged:
                     cursor = conn.execute(
@@ -1144,11 +1212,17 @@ class KnowledgeStore:
             is_remote = self._is_remote_path(rel_parts)
             if is_remote and not self._remote_policy.enabled:
                 continue
+            if (
+                is_remote
+                and self._remote_policy.pds_key is not None
+                and (len(rel_parts) < 3 or rel_parts[1] != self._remote_policy.pds_key)
+            ):
+                continue
             try:
                 entry = _parse_md(str(resolved), strict_frontmatter=is_remote)
             except Exception:
                 continue
-            if is_remote and not self._is_allowed_remote_entry(entry):
+            if is_remote and not self._is_allowed_remote_entry(entry, rel_parts=rel_parts):
                 continue
             entries.append(entry)
         return entries
@@ -1453,7 +1527,7 @@ def _split_frontmatter_lines(text: str) -> tuple[str | None, str, bool]:
 
 def _parse_md(filepath: str, *, strict_frontmatter: bool = False) -> KnowledgeEntry:
     """Parse a markdown file with optional YAML frontmatter."""
-    text = Path(filepath).read_text()
+    text = Path(filepath).read_text(encoding="utf-8-sig")
     if strict_frontmatter:
         stripped_text = text.strip()
         if not stripped_text or stripped_text in {"-", "--"}:

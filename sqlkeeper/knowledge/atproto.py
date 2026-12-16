@@ -41,6 +41,7 @@ from sqlkeeper.knowledge.store import (
     _sanitize_domain,
     _validate_entry_type,
     _validate_guardrail_scoping,
+    pds_cache_key,
 )
 
 if TYPE_CHECKING:
@@ -82,7 +83,7 @@ _VALID_NSID_RE = re.compile(
 )
 _VALID_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _RFC3339_DATETIME_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})$"
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:([Zz])|([+-])(\d{2}):(\d{2}))$"
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -98,6 +99,7 @@ _KNOWN_PUBLIC_PDS_EXACT_HOSTS = frozenset({"bsky.social", "bsky.network"})
 _KNOWN_PUBLIC_PDS_SUFFIXES = (".bsky.social", ".host.bsky.network", ".bsky.network")
 
 _STATE_VERSION = 2
+_UNSET = object()
 
 
 class AtprotoError(RuntimeError):
@@ -266,9 +268,25 @@ def _is_valid_rfc3339_datetime(value: Any) -> bool:
         or cleaned != value
         or _utf8_len(cleaned) > MAX_DATE_BYTES
         or _CONTROL_CHAR_RE.search(cleaned)
-        or not _RFC3339_DATETIME_RE.match(cleaned)
     ):
         return False
+    match = _RFC3339_DATETIME_RE.match(cleaned)
+    if not match:
+        return False
+    month = int(match.group(2))
+    day = int(match.group(3))
+    hour = int(match.group(4))
+    minute = int(match.group(5))
+    second = int(match.group(6))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return False
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return False
+    if match.group(8) is not None:
+        tz_hour = int(match.group(9))
+        tz_minute = int(match.group(10))
+        if not (0 <= tz_hour <= 23 and 0 <= tz_minute <= 59):
+            return False
     # Truncate sub-microsecond precision (>6 digits) for Python fromisoformat validation
     normalized = re.sub(r"(\.\d{6})\d+", r"\1", cleaned)
     if normalized.endswith(("Z", "z")):
@@ -498,24 +516,34 @@ def _strict_str_list(
     return out
 
 
-def _deserialize_table_rules(raw: Any) -> dict[str, dict[str, list[str]]]:
+def _parse_local_table_rules(raw: Any) -> dict[str, dict[str, list[str]]]:
+    """Validate local Markdown frontmatter ``table_rules`` (mapping of table -> rules)."""
     if raw is None:
         return {}
-    if isinstance(raw, dict):
-        normalized = _normalize_table_rules(raw, strict=True)
-        if len(normalized) > MAX_TABLES:
-            raise ValueError(f"table_rules exceeds maximum length ({MAX_TABLES}).")
-        for tbl, cfg in normalized.items():
-            _validate_bounded_str(tbl, field_name="table_rules.table", max_bytes=MAX_TABLE_ITEM_BYTES)
-            for key in ("partition_by", "required_filters"):
-                if key in cfg:
-                    _strict_str_list(
-                        cfg[key],
-                        field_name=f"table_rules[{tbl}].{key}",
-                        max_items=MAX_FILTERS,
-                        max_item_bytes=MAX_FILTER_ITEM_BYTES,
-                    )
-        return normalized
+    if not isinstance(raw, dict):
+        raise TypeError(
+            "Local frontmatter 'table_rules' must be a mapping of table name to {partition_by, required_filters}."
+        )
+    normalized = _normalize_table_rules(raw, strict=True)
+    if len(normalized) > MAX_TABLES:
+        raise ValueError(f"table_rules exceeds maximum length ({MAX_TABLES}).")
+    for tbl, cfg in normalized.items():
+        _validate_bounded_str(tbl, field_name="table_rules.table", max_bytes=MAX_TABLE_ITEM_BYTES)
+        for key in ("partition_by", "required_filters"):
+            if key in cfg:
+                _strict_str_list(
+                    cfg[key],
+                    field_name=f"table_rules[{tbl}].{key}",
+                    max_items=MAX_FILTERS,
+                    max_item_bytes=MAX_FILTER_ITEM_BYTES,
+                )
+    return normalized
+
+
+def _deserialize_table_rules(raw: Any) -> dict[str, dict[str, list[str]]]:
+    """Strictly deserialize ATProto Lexicon ``table_rules`` (array of ``#tableRule`` objects)."""
+    if raw is None:
+        return {}
     if not isinstance(raw, list):
         raise TypeError("table_rules must be a list of tableRule objects.")
     if len(raw) > MAX_TABLES:
@@ -555,7 +583,7 @@ def _deserialize_table_rules(raw: Any) -> dict[str, dict[str, list[str]]]:
     return _normalize_table_rules(mapping, strict=True)
 
 
-def _serialize_columns(columns: Any) -> dict[str, Any] | None:
+def _serialize_columns(columns: Any, *, collection: str = LEXICON_ID) -> dict[str, Any] | None:
     if columns is None or columns == [] or columns == {}:
         return None
     if isinstance(columns, list):
@@ -568,7 +596,7 @@ def _serialize_columns(columns: Any) -> dict[str, Any] | None:
         if not cleaned:
             return None
         return {
-            "$type": f"{LEXICON_ID}#columnList",
+            "$type": f"{collection}#columnList",
             "items": cleaned,
         }
     if isinstance(columns, dict):
@@ -602,91 +630,91 @@ def _serialize_columns(columns: Any) -> dict[str, Any] | None:
         if not table_entries:
             return None
         return {
-            "$type": f"{LEXICON_ID}#tableColumnCatalog",
+            "$type": f"{collection}#tableColumnCatalog",
             "tables": table_entries,
         }
     raise ValueError(f"columns must be a list or mapping (got {type(columns).__name__}).")
 
 
-def _deserialize_columns(raw: Any) -> list[str] | dict[str, list[str]] | None:
+def _deserialize_columns(
+    raw: Any,
+    *,
+    expected_collection: str = LEXICON_ID,
+) -> list[str] | dict[str, list[str]] | None:
+    """Strictly deserialize ATProto Lexicon ``columns`` union (``#columnList`` | ``#tableColumnCatalog``)."""
     if raw is None:
         return None
-    if isinstance(raw, list):
-        cleaned = _strict_str_list(
-            raw,
-            field_name="columns",
+    if not isinstance(raw, dict):
+        raise TypeError(
+            "columns must be a Lexicon union object with '$type' "
+            f"('{expected_collection}#columnList' or '{expected_collection}#tableColumnCatalog')."
+        )
+    union_type = raw.get("$type")
+    if not isinstance(union_type, str) or not union_type.strip():
+        raise ValueError("columns union object must include a non-empty '$type'.")
+
+    column_list_types = {f"{expected_collection}#columnList", f"{LEXICON_ID}#columnList"}
+    catalog_types = {
+        f"{expected_collection}#tableColumnCatalog",
+        f"{LEXICON_ID}#tableColumnCatalog",
+    }
+
+    if union_type in column_list_types:
+        unknown = set(raw.keys()) - {"$type", "items"}
+        if unknown:
+            bad = ", ".join(sorted(str(k) for k in unknown))
+            raise ValueError(f"Unsupported key(s) in columns: {bad}.")
+        if "items" not in raw or not isinstance(raw["items"], list):
+            raise ValueError("columns (#columnList) requires an 'items' array of strings.")
+        cleaned_items = _strict_str_list(
+            raw["items"],
+            field_name="columns.items",
             max_items=MAX_COLUMNS,
             max_item_bytes=MAX_TABLE_ITEM_BYTES,
         )
-        return cleaned or None
-    if isinstance(raw, dict):
-        union_type = raw.get("$type")
-        if union_type is not None and not isinstance(union_type, str):
-            raise ValueError("columns.$type must be a string.")
-        if union_type == f"{LEXICON_ID}#columnList" or (
-            not union_type and "items" in raw and isinstance(raw["items"], list)
-        ):
-            unknown = set(raw.keys()) - {"$type", "items"}
-            if unknown:
-                bad = ", ".join(sorted(str(k) for k in unknown))
-                raise ValueError(f"Unsupported key(s) in columns: {bad}.")
-            cleaned_items = _strict_str_list(
-                raw.get("items"),
-                field_name="columns.items",
-                max_items=MAX_COLUMNS,
+        return cleaned_items or None
+
+    if union_type in catalog_types:
+        unknown = set(raw.keys()) - {"$type", "tables"}
+        if unknown:
+            bad = ", ".join(sorted(str(k) for k in unknown))
+            raise ValueError(f"Unsupported key(s) in columns: {bad}.")
+        if "tables" not in raw or not isinstance(raw["tables"], list):
+            raise ValueError("columns (#tableColumnCatalog) requires a 'tables' array.")
+        entries = raw["tables"]
+        if len(entries) > MAX_TABLES:
+            raise ValueError(f"columns.tables exceeds maximum length ({MAX_TABLES}).")
+        catalog: dict[str, list[str]] = {}
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise TypeError("columns.tables entries must be objects.")
+            entry_unknown = set(entry.keys()) - {"table", "columns"}
+            if entry_unknown:
+                bad = ", ".join(sorted(str(k) for k in entry_unknown))
+                raise ValueError(f"Unsupported key(s) in columns.tables[{idx}]: {bad}.")
+            if "table" not in entry or "columns" not in entry:
+                raise ValueError(
+                    f"columns.tables[{idx}] requires both 'table' and 'columns' fields."
+                )
+            if not isinstance(entry["columns"], list):
+                raise TypeError(f"columns.tables[{idx}].columns must be an array of strings.")
+            tbl = _validate_bounded_str(
+                entry["table"],
+                field_name=f"columns.tables[{idx}].table",
+                max_bytes=MAX_TABLE_ITEM_BYTES,
+            )
+            if tbl in catalog:
+                raise ValueError(f"Duplicate table '{tbl}' in columns.tables.")
+            cleaned_cols = _strict_str_list(
+                entry["columns"],
+                field_name=f"columns.tables[{idx}].columns",
+                max_items=MAX_TABLE_CATALOG_COLUMNS,
                 max_item_bytes=MAX_TABLE_ITEM_BYTES,
             )
-            return cleaned_items or None
-        if union_type == f"{LEXICON_ID}#tableColumnCatalog" or (
-            not union_type and "tables" in raw and isinstance(raw["tables"], list)
-        ):
-            unknown = set(raw.keys()) - {"$type", "tables"}
-            if unknown:
-                bad = ", ".join(sorted(str(k) for k in unknown))
-                raise ValueError(f"Unsupported key(s) in columns: {bad}.")
-            entries = raw.get("tables")
-            if not isinstance(entries, list) or len(entries) > MAX_TABLES:
-                raise ValueError(f"columns.tables must be a list with at most {MAX_TABLES} items.")
-            catalog: dict[str, list[str]] = {}
-            for idx, entry in enumerate(entries):
-                if not isinstance(entry, dict):
-                    raise TypeError("columns.tables entries must be objects.")
-                entry_unknown = set(entry.keys()) - {"table", "columns"}
-                if entry_unknown:
-                    bad = ", ".join(sorted(str(k) for k in entry_unknown))
-                    raise ValueError(f"Unsupported key(s) in columns.tables[{idx}]: {bad}.")
-                tbl = _validate_bounded_str(
-                    entry.get("table"),
-                    field_name=f"columns.tables[{idx}].table",
-                    max_bytes=MAX_TABLE_ITEM_BYTES,
-                )
-                cleaned_cols = _strict_str_list(
-                    entry.get("columns"),
-                    field_name=f"columns.tables[{idx}].columns",
-                    max_items=MAX_TABLE_CATALOG_COLUMNS,
-                    max_item_bytes=MAX_TABLE_ITEM_BYTES,
-                )
-                catalog[tbl] = cleaned_cols
-            return catalog or None
-        # Fallback for plain per-table dict format
-        if not union_type:
-            if len(raw) > MAX_TABLES:
-                raise ValueError(f"columns mapping exceeds maximum table count ({MAX_TABLES}).")
-            catalog_fallback: dict[str, list[str]] = {}
-            for tbl, cols in raw.items():
-                tbl_clean = _validate_bounded_str(
-                    tbl, field_name="columns.table", max_bytes=MAX_TABLE_ITEM_BYTES
-                )
-                cleaned_cols = _strict_str_list(
-                    cols,
-                    field_name=f"columns[{tbl_clean}]",
-                    max_items=MAX_TABLE_CATALOG_COLUMNS,
-                    max_item_bytes=MAX_TABLE_ITEM_BYTES,
-                )
-                catalog_fallback[tbl_clean] = cleaned_cols
-            return catalog_fallback or None
-        raise ValueError(f"Unsupported columns union $type: '{union_type}'.")
-    raise ValueError("columns must be a lexicon union object, list, or mapping.")
+            catalog[tbl] = cleaned_cols
+        return catalog or None
+
+    raise ValueError(f"Unsupported columns union $type: '{union_type}'.")
 
 
 def compute_content_hash(payload: dict[str, Any]) -> str:
@@ -834,15 +862,16 @@ def entry_to_atproto_record(
     )
     raw_table_rules = entry.metadata.get("table_rules")
     table_rules = (
-        _deserialize_table_rules(raw_table_rules) if raw_table_rules is not None else {}
+        _parse_local_table_rules(raw_table_rules) if raw_table_rules is not None else {}
     )
     effective_tables = _merge_tables(tables, table_rules)
     _validate_guardrail_scoping(
         effective_tables, partition_by or None, required_filters or None, table_rules or None
     )
 
+    validated_collection = validate_collection(collection)
     record: dict[str, Any] = {
-        "$type": validate_collection(collection),
+        "$type": validated_collection,
         "type": valid_type,
         "domain": safe_domain,
         "title": title,
@@ -863,7 +892,7 @@ def entry_to_atproto_record(
         record["table_rules"] = _serialize_table_rules(table_rules)
 
     raw_columns = entry.metadata.get("columns")
-    serialized_columns = _serialize_columns(raw_columns)
+    serialized_columns = _serialize_columns(raw_columns, collection=validated_collection)
     if serialized_columns is not None:
         record["columns"] = serialized_columns
 
@@ -1057,7 +1086,7 @@ def validate_lexicon_record(
 
     if "columns" in record and record["columns"] is not None:
         try:
-            _deserialize_columns(record["columns"])
+            _deserialize_columns(record["columns"], expected_collection=expected_collection)
         except (ValueError, TypeError) as exc:
             errors.append(f"Invalid 'columns': {exc}")
 
@@ -1149,7 +1178,9 @@ def atproto_record_to_entry_parts(
     _validate_guardrail_scoping(
         effective_tables, partition_by or None, required_filters or None, table_rules or None
     )
-    columns = _deserialize_columns(record.get("columns"))
+    columns = _deserialize_columns(
+        record.get("columns"), expected_collection=verified_collection
+    )
 
     created = str(record.get("created") or date.today().isoformat()).strip()
     validated = (
@@ -1201,6 +1232,22 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return self._refuse(code)
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _safe_redacted_error_code(raw: Any, *, secrets: Iterable[str] = ()) -> str:
+    code = _safe_error_code(raw)
+    if not code:
+        return ""
+    for secret in secrets:
+        if isinstance(secret, str) and secret:
+            if secret in code:
+                return ""
+            stripped = secret.strip()
+            if stripped and stripped in code:
+                return ""
+    if _JWT_RE.search(code):
+        return ""
+    return code
 
 
 def urllib_xrpc_transport(
@@ -1261,17 +1308,19 @@ def urllib_xrpc_transport(
                 status_code=exc.code,
                 error_code="RedirectRefused",
             ) from None
+        if exc.code in (401, 403) or is_auth_endpoint:
+            # Never echo untrusted server error/message fields on authentication failures
+            raise AtprotoAuthError(
+                f"ATProto authentication failed (HTTP {exc.code})."
+            ) from None
         err_code = ""
         err_msg = f"HTTP {exc.code}"
         try:
             err_raw = exc.read(65536)
             err_json = json.loads(err_raw.decode("utf-8")) if err_raw else {}
             if isinstance(err_json, dict):
-                err_code = _safe_error_code(err_json.get("error"))
-                if exc.code in (401, 403) or is_auth_endpoint:
-                    # Never echo arbitrary raw server response bodies on auth failures
-                    err_msg = f"HTTP {exc.code}: {err_code}" if err_code else f"HTTP {exc.code}"
-                elif err_json.get("message"):
+                err_code = _safe_redacted_error_code(err_json.get("error"), secrets=secrets)
+                if err_json.get("message"):
                     clean_detail = _sanitize_error_text(
                         str(err_json["message"]), secrets=secrets
                     )
@@ -1280,10 +1329,9 @@ def urllib_xrpc_transport(
                     err_msg = f"HTTP {exc.code}: {err_code}"
         except Exception:
             pass
-        if exc.code in (401, 403) or is_auth_endpoint:
-            raise AtprotoAuthError(f"ATProto authentication failed ({err_msg}).") from None
+        safe_err_msg = _sanitize_error_text(err_msg, secrets=secrets)
         raise AtprotoTransportError(
-            f"ATProto XRPC error ({err_msg}).",
+            f"ATProto XRPC error ({safe_err_msg}).",
             status_code=exc.code,
             error_code=err_code,
         ) from None
@@ -1343,12 +1391,11 @@ class AtprotoXrpcClient:
                 error_code="RedirectRefused",
             )
         if resp.status_code in (401, 403) or (is_auth_call and resp.status_code >= 400):
-            err_code = _safe_error_code(resp.body.get("error") if isinstance(resp.body, dict) else "")
-            detail = f"HTTP {resp.status_code}: {err_code}" if err_code else f"HTTP {resp.status_code}"
-            raise AtprotoAuthError(f"ATProto authentication failed ({detail}).")
+            # Never echo untrusted server error/message fields on authentication failures
+            raise AtprotoAuthError(f"ATProto authentication failed (HTTP {resp.status_code}).")
         if resp.status_code < 200 or resp.status_code >= 300:
             body_dict = resp.body if isinstance(resp.body, dict) else {}
-            err_code = _safe_error_code(body_dict.get("error"))
+            err_code = _safe_redacted_error_code(body_dict.get("error"), secrets=secrets)
             raw_detail = body_dict.get("message") or err_code or f"HTTP {resp.status_code}"
             err_detail = _sanitize_error_text(str(raw_detail), secrets=secrets)
             raise AtprotoTransportError(
@@ -1512,23 +1559,59 @@ class AtprotoXrpcClient:
         record: dict[str, Any],
         *,
         access_jwt: str,
-        swap_record: str | None = None,
+        swap_record: Any = _UNSET,
     ) -> dict[str, Any]:
-        """Create or update a record via ``com.atproto.repo.putRecord``."""
+        """Create or update a record via ``com.atproto.repo.putRecord``.
+
+        Pass ``swap_record=None`` to assert create-only semantics (fails with
+        ``InvalidSwap`` if a record already exists at ``rkey``), or a CID string
+        to compare-and-swap against the previous record revision.
+        """
+        validated_repo = validate_did(repo)
+        validated_collection = validate_collection(collection)
+        validated_rkey = validate_rkey(rkey)
         payload: dict[str, Any] = {
-            "repo": validate_did(repo),
-            "collection": validate_collection(collection),
-            "rkey": validate_rkey(rkey),
+            "repo": validated_repo,
+            "collection": validated_collection,
+            "rkey": validated_rkey,
             "record": record,
         }
-        if swap_record:
-            payload["swapRecord"] = swap_record
-        return self._call(
+        if swap_record is None:
+            payload["swapRecord"] = None
+        elif swap_record is not _UNSET:
+            payload["swapRecord"] = validate_cid(swap_record)
+        resp = self._call(
             "POST",
             "com.atproto.repo.putRecord",
             json_body=payload,
             access_jwt=access_jwt,
         )
+        raw_uri = resp.get("uri")
+        if not isinstance(raw_uri, str) or not raw_uri.strip():
+            raise AtprotoTransportError(
+                "putRecord response is missing required 'uri' field."
+            )
+        try:
+            resp_did, resp_col, resp_rkey = parse_at_uri(raw_uri)
+        except (ValueError, AtprotoConfigError) as exc:
+            raise AtprotoTransportError(
+                f"putRecord returned invalid 'uri': {exc}"
+            ) from None
+        if (resp_did, resp_col, resp_rkey) != (
+            validated_repo,
+            validated_collection,
+            validated_rkey,
+        ):
+            raise AtprotoTransportError(
+                "putRecord response 'uri' does not match target repo/collection/rkey."
+            )
+        try:
+            validate_cid(resp.get("cid"), allow_empty=False)
+        except (ValueError, TypeError) as exc:
+            raise AtprotoTransportError(
+                f"putRecord returned missing or invalid CID: {exc}"
+            ) from None
+        return resp
 
     def delete_record(
         self,
@@ -1537,16 +1620,20 @@ class AtprotoXrpcClient:
         rkey: str,
         *,
         access_jwt: str,
+        swap_record: str | None = None,
     ) -> dict[str, Any]:
         """Delete a record via ``com.atproto.repo.deleteRecord``."""
+        payload: dict[str, Any] = {
+            "repo": validate_did(repo),
+            "collection": validate_collection(collection),
+            "rkey": validate_rkey(rkey),
+        }
+        if swap_record is not None:
+            payload["swapRecord"] = validate_cid(swap_record)
         return self._call(
             "POST",
             "com.atproto.repo.deleteRecord",
-            json_body={
-                "repo": validate_did(repo),
-                "collection": validate_collection(collection),
-                "rkey": validate_rkey(rkey),
-            },
+            json_body=payload,
             access_jwt=access_jwt,
         )
 
@@ -1613,7 +1700,8 @@ class AtprotoKnowledgeBackend:
             visibility=atproto_config.visibility,  # type: ignore[arg-type]
         )
         remote_policy = RemoteReadPolicy(
-            enabled=bool(atproto_config.enabled),
+            enabled=bool(atproto_config.enabled and atproto_config.pds_url),
+            pds_url=atproto_config.pds_url or None,
             allowed_dids=frozenset(atproto_config.allowed_dids),
             space=atproto_config.space or None,
             collection=atproto_config.collection or LEXICON_ID,
@@ -1635,6 +1723,26 @@ class AtprotoKnowledgeBackend:
     @property
     def local_store(self) -> LocalMarkdownBackend:
         return self._store
+
+    @property
+    def domains_dir(self) -> Path:
+        return self._store.domains_dir
+
+    @property
+    def staging_dir(self) -> Path:
+        return self._store.staging_dir
+
+    @property
+    def remote_policy(self) -> RemoteReadPolicy:
+        return self._store.remote_policy
+
+    def is_allowed_remote_entry(
+        self,
+        entry: KnowledgeEntry,
+        *,
+        rel_parts: tuple[str, ...] | None = None,
+    ) -> bool:
+        return self._store.is_allowed_remote_entry(entry, rel_parts=rel_parts)
 
     @property
     def remotes_dir(self) -> Path:
@@ -1950,7 +2058,7 @@ class AtprotoKnowledgeBackend:
         rkey: str,
         space: str | None = None,
     ) -> Path:
-        safe_pds = _safe_fs_slug(pds_url, max_len=48, prefix="pds")
+        safe_pds = pds_cache_key(pds_url)
         safe_did = _safe_fs_slug(repo_did, max_len=48, prefix="did")
         safe_col = _safe_fs_slug(collection, max_len=48, prefix="col")
         safe_domain = _sanitize_domain(domain)
@@ -1995,15 +2103,24 @@ class AtprotoKnowledgeBackend:
         allow_public: bool | None,
         report: SyncReport | None = None,
     ) -> str:
+        if allow_public is not None and not isinstance(allow_public, bool):
+            raise TypeError(
+                f"allow_public must be a bool or None (got {type(allow_public).__name__})."
+            )
+        if not isinstance(self._config.allow_public_push, bool):
+            raise TypeError(
+                "atproto.allow_public_push must be a bool "
+                f"(got {type(self._config.allow_public_push).__name__})."
+            )
         warning_msg = self._public_pds_warning(pds_url, dry_run=dry_run)
         if report is not None:
             report.warnings.append(warning_msg)
         logger.warning("{}", warning_msg)
 
         effective_allow_public = (
-            bool(self._config.allow_public_push)
+            self._config.allow_public_push is True
             if allow_public is None
-            else bool(allow_public)
+            else allow_public is True
         )
         if not dry_run and not effective_allow_public:
             raise PublicPublishConfirmationRequired(
@@ -2040,6 +2157,7 @@ class AtprotoKnowledgeBackend:
         _exclude_paths: set[str] | None = None,
         _exclude_rkeys: set[str] | None = None,
         _session: AtprotoSession | None = None,
+        _remote_cids: dict[str, str] | None = None,
     ) -> SyncReport:
         """Push locally authored active knowledge entries from ``domains/`` to ATProto."""
         self._require_enabled()
@@ -2048,8 +2166,8 @@ class AtprotoKnowledgeBackend:
         effective_scope = self._resolve_scope(space=space)
         public_pds = is_public_pds(pds_url, scope=effective_scope)
 
-        # Validate symlink safety before any reads, writes, or network calls
-        self._assert_safe_paths(check_remotes=False)
+        # Validate symlink safety (including remotes/) before any reads, writes, or network calls
+        self._assert_safe_paths(check_remotes=True)
 
         if include_staged and public_pds:
             raise PublicDraftPublishError(
@@ -2168,6 +2286,7 @@ class AtprotoKnowledgeBackend:
 
         # Phase 1: Validate all entries and detect duplicate/colliding rkeys BEFORE writing anything
         planned_items: list[tuple[str, KnowledgeEntry, dict[str, Any], str, str, dict[str, Any] | None]] = []
+        present_local_paths: set[str] = {rel for rel, _ in local_entries}
         seen_rkeys: set[str] = set()
         rkey_to_path: dict[str, str] = {}
 
@@ -2188,6 +2307,10 @@ class AtprotoKnowledgeBackend:
                 )
                 continue
             if status not in ("active", "deprecated"):
+                inventory_complete = False
+                report.errors.append(
+                    f"Unsupported status '{status}' in local file '{rel_path}'."
+                )
                 report.skipped.append(
                     SyncItem(
                         rkey="",
@@ -2341,11 +2464,33 @@ class AtprotoKnowledgeBackend:
 
             assert session is not None
             client = self._get_client()
-            swap_cid: str | None = None
+            swap_cid: Any
             if is_update and isinstance(prev, dict):
                 prev_cid = prev.get("cid")
-                if isinstance(prev_cid, str) and prev_cid:
-                    swap_cid = validate_cid(prev_cid)
+                if not isinstance(prev_cid, str) or not prev_cid.strip():
+                    conflict_msg = (
+                        f"Skipped push for '{rel_path}' ({rkey}): missing synced CID "
+                        "in local sync state (conflict). Pull before pushing."
+                    )
+                    report.warnings.append(conflict_msg)
+                    report.skipped.append(
+                        SyncItem(
+                            rkey=rkey,
+                            uri=str(prev.get("uri", "")),
+                            authority=repo_did,
+                            space=push_scope.space,
+                            domain=record["domain"],
+                            title=record["title"],
+                            filepath=rel_path,
+                            action="skipped",
+                            reason="missing synced CID in sync state (conflict)",
+                        )
+                    )
+                    continue
+                swap_cid = validate_cid(prev_cid)
+            else:
+                # Create-only CAS: swapRecord=null prevents silently overwriting an existing remote record
+                swap_cid = None
 
             try:
                 resp = client.put_record(
@@ -2360,7 +2505,7 @@ class AtprotoKnowledgeBackend:
                 if exc.error_code.lower() == "invalidswap":
                     conflict_msg = (
                         f"Skipped push for '{rel_path}' ({rkey}): remote record changed "
-                        "concurrently (InvalidSwap conflict). Pull and resolve before pushing."
+                        "or already exists (InvalidSwap conflict). Pull and resolve before pushing."
                     )
                     report.warnings.append(conflict_msg)
                     report.skipped.append(
@@ -2379,24 +2524,29 @@ class AtprotoKnowledgeBackend:
                     continue
                 raise
 
-            expected_uri = f"at://{repo_did}/{collection}/{rkey}"
             raw_resp_uri = resp.get("uri")
-            if raw_resp_uri is None or raw_resp_uri == "":
-                uri = expected_uri
-            else:
-                if not isinstance(raw_resp_uri, str):
-                    raise AtprotoTransportError("putRecord response 'uri' must be a string.")
+            if not isinstance(raw_resp_uri, str) or not raw_resp_uri.strip():
+                raise AtprotoTransportError(
+                    "putRecord response is missing required 'uri' field."
+                )
+            try:
                 resp_did, resp_col, resp_rkey = parse_at_uri(raw_resp_uri)
-                if (resp_did, resp_col, resp_rkey) != (repo_did, collection, rkey):
-                    raise AtprotoTransportError(
-                        "putRecord response 'uri' does not match target repo/collection/rkey."
-                    )
-                uri = raw_resp_uri
+            except (ValueError, AtprotoConfigError) as exc:
+                raise AtprotoTransportError(
+                    f"putRecord returned invalid 'uri': {exc}"
+                ) from None
+            if (resp_did, resp_col, resp_rkey) != (repo_did, collection, rkey):
+                raise AtprotoTransportError(
+                    "putRecord response 'uri' does not match target repo/collection/rkey."
+                )
+            uri = raw_resp_uri
 
             try:
-                cid = validate_cid(resp.get("cid"), allow_empty=True)
+                cid = validate_cid(resp.get("cid"), allow_empty=False)
             except (ValueError, TypeError) as exc:
-                raise AtprotoTransportError(f"putRecord returned invalid CID: {exc}") from None
+                raise AtprotoTransportError(
+                    f"putRecord returned missing or invalid CID: {exc}"
+                ) from None
 
             pushed_state[skey] = {
                 "rkey": rkey,
@@ -2445,8 +2595,68 @@ class AtprotoKnowledgeBackend:
                     ):
                         continue
                     rkey = str(meta.get("rkey", ""))
+                    meta_filepath = str(meta.get("filepath", ""))
                     if not rkey or rkey in seen_rkeys:
                         continue
+                    # Never delete a remote record whose local file still exists on disk
+                    # (e.g. status: deprecated, space-filtered, or conflict-excluded)
+                    if (
+                        meta_filepath in present_local_paths
+                        or meta_filepath in exclude_paths
+                        or rkey in exclude_rkeys
+                        or (meta_filepath and (self.root / meta_filepath).exists())
+                    ):
+                        continue
+
+                    raw_synced_cid = meta.get("cid")
+                    try:
+                        synced_cid = validate_cid(raw_synced_cid, allow_empty=False)
+                    except (ValueError, TypeError):
+                        conflict_msg = (
+                            f"Skipped remote delete for '{meta_filepath or rkey}' ({rkey}): "
+                            "missing synced CID in local sync state (conflict)."
+                        )
+                        report.warnings.append(conflict_msg)
+                        report.skipped.append(
+                            SyncItem(
+                                rkey=rkey,
+                                uri=str(meta.get("uri", "")),
+                                authority=str(meta.get("authority", push_scope.authority)),
+                                space=meta.get("space"),
+                                domain=str(meta.get("domain", "")),
+                                title=str(meta.get("title", rkey)),
+                                filepath=meta_filepath,
+                                action="skipped",
+                                reason="missing synced CID; refusing unsafe remote delete (conflict)",
+                            )
+                        )
+                        continue
+
+                    if (
+                        _remote_cids is not None
+                        and rkey in _remote_cids
+                        and _remote_cids[rkey] != synced_cid
+                    ):
+                        conflict_msg = (
+                            f"Skipped remote delete for '{meta_filepath or rkey}' ({rkey}): "
+                            "remote record changed concurrently (CID mismatch conflict)."
+                        )
+                        report.warnings.append(conflict_msg)
+                        report.skipped.append(
+                            SyncItem(
+                                rkey=rkey,
+                                uri=str(meta.get("uri", "")),
+                                authority=str(meta.get("authority", push_scope.authority)),
+                                space=meta.get("space"),
+                                domain=str(meta.get("domain", "")),
+                                title=str(meta.get("title", rkey)),
+                                filepath=meta_filepath,
+                                action="skipped",
+                                reason="remote record changed concurrently (CID mismatch conflict)",
+                            )
+                        )
+                        continue
+
                     if dry_run:
                         report.deleted.append(
                             SyncItem(
@@ -2456,19 +2666,43 @@ class AtprotoKnowledgeBackend:
                                 space=meta.get("space"),
                                 domain=str(meta.get("domain", "")),
                                 title=str(meta.get("title", rkey)),
-                                filepath=str(meta.get("filepath", "")),
+                                filepath=meta_filepath,
                                 action="dry_run_delete",
                             )
                         )
                     else:
                         assert session is not None
                         client = self._get_client()
-                        client.delete_record(
-                            repo=repo_did,
-                            collection=collection,
-                            rkey=rkey,
-                            access_jwt=session.access_jwt,
-                        )
+                        try:
+                            client.delete_record(
+                                repo=repo_did,
+                                collection=collection,
+                                rkey=rkey,
+                                access_jwt=session.access_jwt,
+                                swap_record=synced_cid,
+                            )
+                        except AtprotoTransportError as exc:
+                            if exc.error_code.lower() == "invalidswap":
+                                conflict_msg = (
+                                    f"Skipped remote delete for '{meta_filepath or rkey}' ({rkey}): "
+                                    "remote record changed concurrently (InvalidSwap conflict)."
+                                )
+                                report.warnings.append(conflict_msg)
+                                report.skipped.append(
+                                    SyncItem(
+                                        rkey=rkey,
+                                        uri=str(meta.get("uri", "")),
+                                        authority=repo_did,
+                                        space=meta.get("space"),
+                                        domain=str(meta.get("domain", "")),
+                                        title=str(meta.get("title", rkey)),
+                                        filepath=meta_filepath,
+                                        action="skipped",
+                                        reason="remote record changed concurrently (InvalidSwap conflict)",
+                                    )
+                                )
+                                continue
+                            raise
                         del pushed_state[skey]
                         report.deleted.append(
                             SyncItem(
@@ -2478,7 +2712,7 @@ class AtprotoKnowledgeBackend:
                                 space=meta.get("space"),
                                 domain=str(meta.get("domain", "")),
                                 title=str(meta.get("title", rkey)),
-                                filepath=str(meta.get("filepath", "")),
+                                filepath=meta_filepath,
                                 action="deleted",
                             )
                         )
@@ -2529,8 +2763,10 @@ class AtprotoKnowledgeBackend:
         dry_run: bool = False,
         space: str | None = None,
         access_jwt: str | None = None,
-    ) -> tuple[SyncReport, set[str], set[str]]:
-        """Pull remote records and return ``(report, conflict_paths, conflict_rkeys)``."""
+        _own_did: str | None = None,
+        _for_sync: bool = False,
+    ) -> tuple[SyncReport, set[str], set[str], dict[str, dict[str, str]]]:
+        """Pull remote records and return ``(report, conflict_paths, conflict_rkeys, remote_cids)``."""
         self._require_enabled()
         pds_url = validate_pds_url(self._config.pds_url)
         collection = validate_collection(self._config.collection or LEXICON_ID)
@@ -2566,13 +2802,40 @@ class AtprotoKnowledgeBackend:
         pushed_state: dict[str, dict[str, Any]] = state["pushed"]
         pulled_state: dict[str, dict[str, Any]] = state["pulled"]
 
+        own_did: str | None = _own_did
+        if own_did is None and self._config.did and self._config.did.strip():
+            own_did = validate_did(self._config.did)
+
+        # Build lookup of local authored files under domains/ by (space, rkey)
+        # during bidirectional sync so fresh checkouts without prior sync state
+        # detect pre-existing remote records before push() runs.
+        local_by_rkey: dict[tuple[str | None, str], tuple[str, KnowledgeEntry]] = {}
+        if _for_sync and own_did is not None and own_did in target_dids:
+            local_entries, _ = self._discover_local_authored_entries()
+            for rel_path, local_entry in local_entries:
+                local_space = effective_scope.space or local_entry.space
+                if effective_scope.space and local_entry.space and local_entry.space != effective_scope.space:
+                    continue
+                explicit_rkey = local_entry.metadata.get("atproto_rkey")
+                try:
+                    if explicit_rkey:
+                        derived = validate_rkey(str(explicit_rkey))
+                    else:
+                        local_domain = _sanitize_domain(local_entry.domain)
+                        derived = derive_rkey(rel_path, domain=local_domain, space=local_space)
+                except ValueError:
+                    continue
+                local_by_rkey[(local_space, derived)] = (rel_path, local_entry)
+
         conflict_paths: set[str] = set()
         conflict_rkeys: set[str] = set()
+        remote_cids_by_did: dict[str, dict[str, str]] = {}
 
         for target_did in target_dids:
             raw_items, listing_complete = client.fetch_all_records(
                 target_did, collection, access_jwt=access_jwt
             )
+            remote_cids_for_did = remote_cids_by_did.setdefault(target_did, {})
 
             # Pre-scan batch for duplicate rkeys BEFORE writing any files
             batch_rkeys: set[tuple[str, str, str]] = set()
@@ -2594,12 +2857,17 @@ class AtprotoKnowledgeBackend:
                     batch_rkeys.add(triple)
 
             seen_pulled_keys_for_did: set[str] = set()
+            malformed_items = 0
             for item in raw_items:
                 raw_uri = item.get("uri")
                 raw_cid_val = item.get("cid")
                 raw_value = item.get("value")
 
                 if not isinstance(raw_uri, str):
+                    malformed_items += 1
+                    report.errors.append(
+                        f"Malformed listRecords item for {target_did}: invalid AT-URI (must be a string)."
+                    )
                     report.skipped.append(
                         SyncItem(
                             rkey="",
@@ -2617,6 +2885,10 @@ class AtprotoKnowledgeBackend:
                 try:
                     uri_did, uri_collection, rkey = parse_at_uri(raw_uri)
                 except (ValueError, AtprotoConfigError) as exc:
+                    malformed_items += 1
+                    report.errors.append(
+                        f"Malformed listRecords item for {target_did}: invalid AT-URI ({exc})."
+                    )
                     report.skipped.append(
                         SyncItem(
                             rkey="",
@@ -2662,8 +2934,12 @@ class AtprotoKnowledgeBackend:
                     continue
 
                 try:
-                    validated_cid = validate_cid(raw_cid_val, allow_empty=True)
+                    validated_cid = validate_cid(raw_cid_val, allow_empty=False)
                 except (ValueError, TypeError) as exc:
+                    malformed_items += 1
+                    report.errors.append(
+                        f"Malformed listRecords item '{raw_uri}' for {target_did}: invalid CID ({exc})."
+                    )
                     report.skipped.append(
                         SyncItem(
                             rkey=rkey,
@@ -2679,6 +2955,10 @@ class AtprotoKnowledgeBackend:
                     continue
 
                 if not isinstance(raw_value, dict):
+                    malformed_items += 1
+                    report.errors.append(
+                        f"Malformed listRecords item '{raw_uri}' for {target_did}: record value is not an object."
+                    )
                     report.skipped.append(
                         SyncItem(
                             rkey=rkey,
@@ -2692,6 +2972,8 @@ class AtprotoKnowledgeBackend:
                         )
                     )
                     continue
+
+                remote_cids_for_did[rkey] = validated_cid
 
                 # Space filter when scoped to a specific ATProto Space
                 record_space = (
@@ -2764,6 +3046,7 @@ class AtprotoKnowledgeBackend:
                     if local_path.exists():
                         _assert_no_symlink_components(local_path, stop_at=self.root)
                         resolved_local = _ensure_within(local_path, self._store.domains_dir)
+                        local_parse_ok = True
                         try:
                             local_entry = _parse_md(
                                 str(resolved_local), strict_frontmatter=True
@@ -2779,9 +3062,13 @@ class AtprotoKnowledgeBackend:
                             )
                             local_hash = local_record["contentHash"]
                         except Exception:
+                            local_parse_ok = False
                             local_hash = ""
 
-                        if local_hash == remote_hash:
+                        if local_parse_ok and local_hash == remote_hash:
+                            if not dry_run:
+                                local_meta["content_hash"] = remote_hash
+                                local_meta["cid"] = validated_cid
                             report.skipped.append(
                                 SyncItem(
                                     rkey=rkey,
@@ -2796,7 +3083,37 @@ class AtprotoKnowledgeBackend:
                                 )
                             )
                             continue
-                        if local_hash == local_meta.get("content_hash"):
+
+                        synced_hash = local_meta.get("content_hash")
+                        synced_cid = local_meta.get("cid")
+                        local_changed = (not local_parse_ok) or (local_hash != synced_hash)
+                        if isinstance(synced_cid, str) and synced_cid:
+                            remote_changed = (
+                                validated_cid != synced_cid or remote_hash != synced_hash
+                            )
+                        else:
+                            remote_changed = remote_hash != synced_hash
+
+                        # Case A: ONLY local changed (remote unchanged since last sync) -> NOT a conflict!
+                        # Preserve local edits so push() can publish them cleanly.
+                        if local_changed and not remote_changed:
+                            report.skipped.append(
+                                SyncItem(
+                                    rkey=rkey,
+                                    uri=raw_uri,
+                                    authority=uri_did,
+                                    space=record_space,
+                                    domain=safe_domain,
+                                    title=title,
+                                    filepath=local_rel,
+                                    action="skipped",
+                                    reason="remote unchanged since last sync; preserving local edits for push",
+                                )
+                            )
+                            continue
+
+                        # Case B: ONLY remote changed (local unchanged since last sync) -> update local cleanly
+                        if not local_changed and remote_changed:
                             if dry_run:
                                 report.pulled.append(
                                     SyncItem(
@@ -2833,6 +3150,8 @@ class AtprotoKnowledgeBackend:
                                     )
                                 )
                             continue
+
+                        # Case C: BOTH local and remote changed since last sync -> REAL conflict!
                         conflict_paths.add(local_rel)
                         conflict_rkeys.add(rkey)
                         conflict_msg = (
@@ -2854,6 +3173,84 @@ class AtprotoKnowledgeBackend:
                             )
                         )
                         continue
+
+                # Fresh checkout with NO prior sync state: check if a local authored file in domains/
+                # maps to this exact (own_did, collection, space, rkey) to prevent silently overwriting
+                # a pre-existing remote record on first sync.
+                if (
+                    own_did is not None
+                    and uri_did == own_did
+                    and (record_space, rkey) in local_by_rkey
+                ):
+                    local_rel, local_entry = local_by_rkey[(record_space, rkey)]
+                    local_parse_ok = True
+                    try:
+                        local_record = entry_to_atproto_record(
+                            local_entry,
+                            scope=KnowledgeScope(
+                                authority=uri_did,
+                                space=record_space,
+                                visibility=effective_scope.visibility,
+                            ),
+                            collection=collection,
+                        )
+                        local_hash = local_record["contentHash"]
+                    except Exception:
+                        local_parse_ok = False
+                        local_hash = ""
+
+                    if local_parse_ok and local_hash == remote_hash:
+                        if not dry_run:
+                            pushed_state[skey] = {
+                                "rkey": rkey,
+                                "filepath": local_rel,
+                                "content_hash": remote_hash,
+                                "uri": raw_uri,
+                                "cid": validated_cid,
+                                "pds_url": pds_url,
+                                "collection": collection,
+                                "authority": uri_did,
+                                "space": record_space,
+                                "domain": safe_domain,
+                                "title": title,
+                                "updated_at": str(raw_value.get("updatedAt", "")),
+                            }
+                        report.skipped.append(
+                            SyncItem(
+                                rkey=rkey,
+                                uri=raw_uri,
+                                authority=uri_did,
+                                space=record_space,
+                                domain=safe_domain,
+                                title=title,
+                                filepath=local_rel,
+                                action="unchanged",
+                                reason="matches locally authored file",
+                            )
+                        )
+                        continue
+
+                    conflict_paths.add(local_rel)
+                    conflict_rkeys.add(rkey)
+                    conflict_msg = (
+                        f"Sync conflict for {raw_uri}: remote record already exists and differs "
+                        f"from untracked local file {local_rel}."
+                    )
+                    report.warnings.append(conflict_msg)
+                    report.skipped.append(
+                        SyncItem(
+                            rkey=rkey,
+                            uri=raw_uri,
+                            authority=uri_did,
+                            space=record_space,
+                            domain=safe_domain,
+                            title=title,
+                            filepath=local_rel,
+                            action="skipped",
+                            reason="remote record already exists with different content (conflict)",
+                        )
+                    )
+                    continue
 
                 dest = self._remote_cache_path(
                     pds_url=pds_url,
@@ -2952,12 +3349,18 @@ class AtprotoKnowledgeBackend:
                     )
                 )
 
-            # Prune cached remote files ONLY when pagination completed cleanly
-            if not listing_complete:
-                incomplete_msg = (
-                    f"Skipped remote cache pruning for {target_did}: remote listing "
-                    "did not complete cleanly (truncated or cursor loop)."
-                )
+            # Prune cached remote files ONLY when pagination completed cleanly AND zero malformed items occurred
+            if not listing_complete or malformed_items > 0:
+                if not listing_complete:
+                    incomplete_msg = (
+                        f"Skipped remote cache pruning for {target_did}: remote listing "
+                        "did not complete cleanly (truncated or cursor loop)."
+                    )
+                else:
+                    incomplete_msg = (
+                        f"Skipped remote cache pruning for {target_did}: encountered "
+                        f"{malformed_items} malformed record item(s) in listRecords response."
+                    )
                 report.warnings.append(incomplete_msg)
                 logger.warning("{}", incomplete_msg)
                 continue
@@ -3018,7 +3421,7 @@ class AtprotoKnowledgeBackend:
         if not dry_run:
             self._save_sync_state(state)
 
-        return report, conflict_paths, conflict_rkeys
+        return report, conflict_paths, conflict_rkeys, remote_cids_by_did
 
     def pull(
         self,
@@ -3028,7 +3431,7 @@ class AtprotoKnowledgeBackend:
         space: str | None = None,
     ) -> SyncReport:
         """Pull ATProto knowledge records into the offline local ``.sqlkeeper/`` cache."""
-        report, _, _ = self._pull_internal(dids=dids, dry_run=dry_run, space=space)
+        report, _, _, _ = self._pull_internal(dids=dids, dry_run=dry_run, space=space)
         return report
 
     def sync(
@@ -3050,8 +3453,8 @@ class AtprotoKnowledgeBackend:
         validate_collection(self._config.collection or LEXICON_ID)
         effective_scope = self._resolve_scope(space=space)
 
-        # Validate symlinks, confirmation, and push credentials BEFORE mutating local cache
-        self._assert_safe_paths(check_remotes=not push_only)
+        # Validate symlinks (including remotes/), confirmation, and push credentials BEFORE mutating local cache
+        self._assert_safe_paths(check_remotes=True)
 
         session: AtprotoSession | None = None
         if not pull_only:
@@ -3072,15 +3475,24 @@ class AtprotoKnowledgeBackend:
             dry_run=dry_run,
         )
 
+        own_did: str | None = None
+        if session is not None:
+            own_did = session.did
+        elif self._config.did and self._config.did.strip():
+            own_did = validate_did(self._config.did)
+
         conflict_paths: set[str] = set()
         conflict_rkeys: set[str] = set()
+        remote_cids_by_did: dict[str, dict[str, str]] = {}
 
         if not push_only:
-            pull_report, conflict_paths, conflict_rkeys = self._pull_internal(
+            pull_report, conflict_paths, conflict_rkeys, remote_cids_by_did = self._pull_internal(
                 dids=dids,
                 dry_run=dry_run,
                 space=space,
                 access_jwt=session.access_jwt if (session and effective_scope.is_private) else None,
+                _own_did=own_did,
+                _for_sync=not pull_only,
             )
             combined.pulled.extend(pull_report.pulled)
             combined.deleted.extend(pull_report.deleted)
@@ -3097,6 +3509,7 @@ class AtprotoKnowledgeBackend:
                 _exclude_paths=conflict_paths,
                 _exclude_rkeys=conflict_rkeys,
                 _session=session,
+                _remote_cids=remote_cids_by_did.get(own_did) if own_did else None,
             )
             combined.scope = push_report.scope
             combined.pushed.extend(push_report.pushed)

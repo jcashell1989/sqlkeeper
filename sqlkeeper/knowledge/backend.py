@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from sqlkeeper.assumptions import TableRule
@@ -100,6 +101,25 @@ class KnowledgeBackend(Protocol):
 
     @property
     def scope(self) -> KnowledgeScope: ...
+
+    @property
+    def root(self) -> Path: ...
+
+    @property
+    def domains_dir(self) -> Path: ...
+
+    @property
+    def staging_dir(self) -> Path: ...
+
+    @property
+    def remote_policy(self) -> RemoteReadPolicy: ...
+
+    def is_allowed_remote_entry(
+        self,
+        entry: KnowledgeEntry,
+        *,
+        rel_parts: tuple[str, ...] | None = None,
+    ) -> bool: ...
 
     def search(self, query: str) -> list[KnowledgeEntry]: ...
 
@@ -204,10 +224,11 @@ class SyncableKnowledgeBackend(KnowledgeBackend, Protocol):
 
 def remote_policy_from_config(config: Config) -> RemoteReadPolicy:
     """Derive the offline ``RemoteReadPolicy`` for ``.sqlkeeper/remotes/`` from ``Config``."""
-    if not config.atproto.enabled:
+    if not config.atproto.enabled or not config.atproto.pds_url:
         return RemoteReadPolicy(enabled=False)
     return RemoteReadPolicy(
         enabled=True,
+        pds_url=config.atproto.pds_url,
         allowed_dids=frozenset(config.atproto.allowed_dids),
         space=config.atproto.space or None,
         collection=config.atproto.collection or None,
