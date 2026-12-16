@@ -1400,6 +1400,25 @@ Fragment 0 [SINGLE]
         merged_cfg = load_config(str(merge_yaml))
         assert merged_cfg.backend.connect_args == {"http_scheme": "https", "verify": False}
 
+        # 5. Duplicate keys inside a YAML merge source (`<<: {enabled: true, enabled: false}`)
+        # and inside sequence merge sources are rejected
+        dup_merge_yaml = tmp_path / "dup_merge.yaml"
+        dup_merge_yaml.write_text(
+            "preflight:\n"
+            "  <<: {enabled: true, enabled: false}\n"
+            "  block_rows: 10\n"
+        )
+        with pytest.raises(ValueError, match="Duplicate YAML key"):
+            load_config(str(dup_merge_yaml))
+
+        dup_seq_merge_yaml = tmp_path / "dup_seq_merge.yaml"
+        dup_seq_merge_yaml.write_text(
+            "preflight:\n"
+            "  <<: [{warn_rows: 5}, {block_rows: 10, block_rows: 500}]\n"
+        )
+        with pytest.raises(ValueError, match="Duplicate YAML key"):
+            load_config(str(dup_seq_merge_yaml))
+
     @pytest.mark.asyncio
     async def test_trino_http_401_403_errors_propagate_auth_and_block_execution(self, tmp_path):
         from sqlalchemy.exc import OperationalError
@@ -1481,6 +1500,32 @@ Fragment 0 [SINGLE]
         assert elapsed_checkout < 0.25, f"Expected bounded checkout (~0.06s), took {elapsed_checkout:.3f}s"
         await asyncio.sleep(0.32)
         assert explain_submitted_after_checkout == []
+
+        # 0b. Boundary checkout equal to the deadline must also never submit EXPLAIN
+        boundary_submitted: list[str] = []
+
+        def _boundary_connect():
+            time.sleep(0.055)
+            mock_conn_b = MagicMock()
+            mock_conn_b.execute.side_effect = lambda stmt: boundary_submitted.append(str(stmt))
+            ctx_b = MagicMock()
+            ctx_b.__enter__.return_value = mock_conn_b
+            ctx_b.__exit__.return_value = False
+            return ctx_b
+
+        boundary_engine = MagicMock()
+        boundary_engine.dialect = SimpleNamespace(name="trino")
+        boundary_engine.connect.side_effect = _boundary_connect
+        boundary_backend = DirectBackend(
+            dsn="trino://user@trino.local:8080/iceberg",
+            engine=boundary_engine,
+            query_timeout_seconds=0.05,
+        )
+        est_boundary = await boundary_backend.estimate_query_cost("SELECT 1")
+        assert est_boundary.supported is False
+        assert "timed out" in est_boundary.diagnostic.lower()
+        await asyncio.sleep(0.08)
+        assert boundary_submitted == []
 
         # 1. Delayed initial HTTP response that ignores cancel() must still return near deadline
         calls_delayed: list[str] = []

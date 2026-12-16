@@ -1214,17 +1214,26 @@ class DirectBackend(ExecutionBackend):
                 res = conn.execute(text(explain_sql))
                 return list(res.fetchall())
 
+        assert deadline is not None
         timed_out = threading.Event()
         done = threading.Event()
         holder: dict[str, Any] = {}
         active: dict[str, Any] = {}
 
+        def _deadline_expired() -> bool:
+            if timed_out.is_set() or time.monotonic() >= deadline:
+                timed_out.set()
+                return True
+            return False
+
         def _worker() -> None:
             cur: Any = None
             try:
+                if _deadline_expired():
+                    return
                 with sa_engine.connect() as conn:
                     active["conn"] = conn
-                    if timed_out.is_set():
+                    if _deadline_expired():
                         return
                     raw_conn = (
                         getattr(getattr(conn, "connection", None), "dbapi_connection", None)
@@ -1242,7 +1251,7 @@ class DirectBackend(ExecutionBackend):
                             except Exception:
                                 pass
 
-                    if timed_out.is_set():
+                    if _deadline_expired():
                         return
 
                     if cur is not None:
@@ -1263,7 +1272,8 @@ class DirectBackend(ExecutionBackend):
 
         worker = threading.Thread(target=_worker, daemon=True)
         worker.start()
-        if not done.wait(remaining):
+        wait_remaining = max(0.0, deadline - time.monotonic())
+        if not done.wait(wait_remaining):
             timed_out.set()
 
             def _cancel_async() -> None:
@@ -1307,6 +1317,12 @@ class DirectBackend(ExecutionBackend):
                     else f"Pre-flight EXPLAIN timed out on Trino: {exc}"
                 ) from exc
             raise exc
+        if timed_out.is_set() and "rows" not in holder:
+            raise BackendTimeoutError(
+                f"Pre-flight EXPLAIN timed out after {timeout:g}s on Trino."
+                if timeout is not None
+                else "Pre-flight EXPLAIN timed out on Trino."
+            )
         return holder.get("rows", [])
 
     def _estimate_trino(self, sql: str, *, engine: str = "trino") -> PreflightEstimate:

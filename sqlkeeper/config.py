@@ -668,15 +668,33 @@ class _StrictSafeLoader(yaml.SafeLoader):
     """YAML SafeLoader that rejects duplicate keys within any mapping."""
 
 
-def _construct_mapping_no_duplicates(
+def _validate_mapping_node_no_duplicates(
     loader: _StrictSafeLoader,
     node: yaml.nodes.MappingNode,
+    *,
     deep: bool = False,
-) -> dict[Any, Any]:
+    visited: set[int] | None = None,
+) -> None:
+    """Reject duplicate keys within ``node`` and recursively within any ``<<`` merge sources."""
+    seen_nodes = visited if visited is not None else set()
+    node_id = id(node)
+    if node_id in seen_nodes:
+        return
+    seen_nodes.add(node_id)
+
     seen_keys: set[Any] = set()
-    for key_node, _ in node.value:
-        # Leave YAML merge directives (`<<: *anchor`) for flatten_mapping()
+    for key_node, value_node in node.value:
         if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
+            if isinstance(value_node, yaml.nodes.MappingNode):
+                _validate_mapping_node_no_duplicates(
+                    loader, value_node, deep=deep, visited=seen_nodes
+                )
+            elif isinstance(value_node, yaml.nodes.SequenceNode):
+                for item in value_node.value:
+                    if isinstance(item, yaml.nodes.MappingNode):
+                        _validate_mapping_node_no_duplicates(
+                            loader, item, deep=deep, visited=seen_nodes
+                        )
             continue
         key = loader.construct_object(key_node, deep=deep)
         try:
@@ -687,6 +705,14 @@ def _construct_mapping_no_duplicates(
             seen_keys.add(key)
         except TypeError:
             pass
+
+
+def _construct_mapping_no_duplicates(
+    loader: _StrictSafeLoader,
+    node: yaml.nodes.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    _validate_mapping_node_no_duplicates(loader, node, deep=deep)
     loader.flatten_mapping(node)
     return loader.construct_mapping(node, deep=deep)
 
