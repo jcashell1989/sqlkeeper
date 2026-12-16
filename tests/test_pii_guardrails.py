@@ -2789,3 +2789,453 @@ class TestCodexRound3PiiFixes:
         assert res.error is None
         assert res.columns == ["ID", "id"]
         assert res.rows == [[7, 8]]
+
+
+# ---------------------------------------------------------------------------
+# 9. Round-4 Review Regression Tests (5 P1 Findings)
+# ---------------------------------------------------------------------------
+
+
+class TestCodexRound4PiiFixes:
+    """Regression tests for all 5 P1 findings from Codex round-4 review on PR #49."""
+
+    @staticmethod
+    def _cfg(
+        restricted: dict[str, list[str]],
+        *,
+        enforcement: str = "warn",
+        redaction: str = "redact",
+    ) -> PiiConfig:
+        return PiiConfig(
+            enabled=True,
+            enforcement=enforcement,
+            redaction=redaction,
+            restricted_columns=restricted,
+        )
+
+    # P1 Finding 1: DuckDB quoted expression names bypass enforcement
+    def test_r4_f1_duckdb_quoted_expression_names(self):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        cases = [
+            (
+                'SELECT "lower(email)" AS c '
+                'FROM (SELECT lower("email") FROM users UNION ALL SELECT other FROM a) z'
+            ),
+            'SELECT "lower(email)" AS c FROM (SELECT lower("email") FROM users) z',
+            'SELECT "(email || \'\')" AS c FROM (SELECT "email" || \'\' FROM users) z',
+            'SELECT "cast(email as varchar)" AS c FROM (SELECT CAST("email" AS TEXT) FROM users) z',
+            'SELECT "lower(u.email)" AS c FROM (SELECT lower("u"."email") FROM users u) z',
+        ]
+        for sql in cases:
+            analysis = analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb")
+            assert len(analysis.violations) >= 1, f"Expected violation for: {sql}"
+            assert analysis.redacted_output_indices == {0}, f"Expected ordinal 0 for: {sql}"
+
+            checked = check_query(sql, Config(dialect="duckdb", pii=pii_block))
+            assert checked.error is not None
+            assert "Blocked by PII / restricted-column policy:" in checked.error
+
+            red_rows, _, red_cols = apply_redaction(
+                ["c"], [["canary@example.com"]], None, analysis, pii_redact
+            )
+            assert red_rows == [["[REDACTED]"]]
+            assert red_cols == ["c"]
+
+        # Safe control stays clean
+        a_safe = analyze_sql_pii(
+            'SELECT "lower(name)" AS c '
+            'FROM (SELECT lower("name") FROM users UNION ALL SELECT other FROM a) z',
+            pii_config=pii_block,
+            dialect="duckdb",
+        )
+        assert a_safe.violations == []
+
+    # P1 Finding 2: PostgreSQL generated expression names (CASE ELSE, Window, Filter, Subquery, etc.)
+    def test_r4_f2_postgres_generated_expression_names(self):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        must_flag = [
+            "SELECT email AS c FROM (SELECT CASE WHEN false THEN name ELSE email END FROM users) x",
+            "SELECT name AS c FROM (SELECT CASE WHEN true THEN email ELSE name END FROM users) x",
+            "SELECT lower AS c FROM (SELECT CASE WHEN false THEN name ELSE LOWER(email) END FROM users) x",
+            "SELECT max AS c FROM (SELECT MAX(email) OVER () FROM users) x",
+            "SELECT lower AS c FROM (SELECT (SELECT LOWER(email)) FROM users) x",
+            "SELECT lower AS c FROM (SELECT (SELECT LOWER(email) UNION ALL SELECT name) FROM users) x",
+            "SELECT max AS c FROM (SELECT MAX(email) FILTER (WHERE id > 0) FROM users) x",
+            "SELECT max AS c FROM (SELECT MAX(email) FILTER (WHERE id > 0) OVER () FROM users) x",
+            "SELECT first_value AS c FROM (SELECT FIRST_VALUE(email) IGNORE NULLS OVER () FROM users) x",
+            "SELECT percentile_disc AS c FROM (SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY email) FROM users) x",
+            'SELECT email AS c FROM (SELECT email COLLATE "C" FROM users) x',
+            "SELECT array AS c FROM (SELECT (ARRAY[email])[1] FROM users) x",
+            "SELECT \"?column?\" AS c FROM (SELECT to_jsonb(u) ->> 'email' FROM users u) x",
+        ]
+        for sql in must_flag:
+            analysis = analyze_sql_pii(sql, pii_config=pii_block, dialect="postgres")
+            assert len(analysis.violations) >= 1, f"Expected violation for: {sql}"
+            assert analysis.redacted_output_indices == {0}, f"Expected ordinal 0 for: {sql}"
+
+            checked = check_query(sql, Config(dialect="postgres", pii=pii_block))
+            assert checked.error is not None
+            assert "Blocked by PII / restricted-column policy:" in checked.error
+
+            red_rows, _, red_cols = apply_redaction(
+                ["c"], [["canary@example.com"]], None, analysis, pii_redact
+            )
+            assert red_rows == [["[REDACTED]"]]
+            assert red_cols == ["c"]
+
+        # Safe controls stay clean
+        must_be_clean = [
+            "SELECT name AS c FROM (SELECT CASE WHEN false THEN id ELSE name END FROM users) x",
+            "SELECT max AS c FROM (SELECT MAX(name) OVER () FROM users) x",
+            "SELECT lower AS c FROM (SELECT (SELECT LOWER(name)) FROM users) x",
+            "SELECT max AS c FROM (SELECT MAX(name) FILTER (WHERE id > 0) FROM users) x",
+        ]
+        for sql in must_be_clean:
+            a_safe = analyze_sql_pii(sql, pii_config=pii_block, dialect="postgres")
+            assert a_safe.violations == [], f"Unexpected violation for {sql}: {a_safe.violations}"
+
+    # P1 Finding 3: DuckDB implicit lateral correlation through nested CTEs
+    def test_r4_f3_duckdb_implicit_lateral_nested_ctes(self):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        must_flag = [
+            ("SELECT x.c FROM users u, (WITH t AS (SELECT u.email AS c) SELECT c FROM t) x", "duckdb"),
+            ("SELECT x.c FROM users u, (WITH t AS (SELECT email AS c) SELECT c FROM t) x", "duckdb"),
+            (
+                (
+                    "SELECT x.c FROM users u, "
+                    "(WITH t1 AS (SELECT u.email AS c), t2 AS (SELECT c FROM t1) SELECT c FROM t2) x"
+                ),
+                "duckdb",
+            ),
+            (
+                (
+                    "SELECT x.c FROM users u, "
+                    "(WITH t1 AS (WITH t0 AS (SELECT u.email AS c) SELECT c FROM t0) SELECT c FROM t1) x"
+                ),
+                "duckdb",
+            ),
+            (
+                "SELECT (WITH t AS (SELECT u.email AS c) SELECT c FROM t) AS c FROM users u",
+                "postgres",
+            ),
+            (
+                (
+                    "SELECT x.c FROM users u CROSS JOIN LATERAL "
+                    "(WITH t AS (SELECT u.email AS c) SELECT c FROM t) x"
+                ),
+                "postgres",
+            ),
+            (
+                (
+                    "SELECT x.c FROM users u, "
+                    "(WITH t AS (SELECT u.email AS c UNION ALL SELECT 'ok' AS c) SELECT c FROM t) x"
+                ),
+                "duckdb",
+            ),
+            (
+                (
+                    "SELECT x.c FROM users u, "
+                    "(WITH t AS (SELECT (SELECT u.email) AS c) SELECT c FROM t) x"
+                ),
+                "duckdb",
+            ),
+            (
+                (
+                    "SELECT x.c FROM users u, "
+                    "(WITH RECURSIVE t AS (SELECT u.email AS c UNION ALL SELECT c FROM t WHERE false) "
+                    "SELECT c FROM t) x"
+                ),
+                "duckdb",
+            ),
+        ]
+        for sql, dialect in must_flag:
+            analysis = analyze_sql_pii(sql, pii_config=pii_block, dialect=dialect)
+            assert len(analysis.violations) >= 1, f"Expected violation for: {sql}"
+            assert analysis.redacted_output_indices == {0}, f"Expected ordinal 0 for: {sql}"
+
+            checked = check_query(sql, Config(dialect=dialect, pii=pii_block))
+            assert checked.error is not None
+            assert "Blocked by PII / restricted-column policy:" in checked.error
+
+            red_rows, _, red_cols = apply_redaction(
+                ["c"], [["canary@example.com"]], None, analysis, pii_redact
+            )
+            assert red_rows == [["[REDACTED]"]]
+            assert red_cols == ["c"]
+
+        # Safe controls must not false-positive (top-level CTE isolation, owning FROM isolation, shadowing)
+        must_be_clean = [
+            ("WITH cte AS (SELECT email FROM a) SELECT cte.email FROM users u JOIN cte ON 1=1", "duckdb"),
+            (
+                (
+                    "SELECT x.c FROM a, "
+                    "(WITH t AS (SELECT email AS c FROM a) SELECT t.c FROM users u JOIN t ON 1=1) x"
+                ),
+                "duckdb",
+            ),
+            (
+                (
+                    "SELECT x.c FROM users u, "
+                    "(WITH s AS (SELECT id AS email FROM a), t AS (SELECT email AS c FROM s) SELECT c FROM t) x"
+                ),
+                "duckdb",
+            ),
+            ("SELECT x.c FROM users u, (WITH t AS (SELECT u.id AS c) SELECT c FROM t) x", "duckdb"),
+        ]
+        for sql, dialect in must_be_clean:
+            a_safe = analyze_sql_pii(sql, pii_config=pii_block, dialect=dialect)
+            assert a_safe.violations == [], f"Unexpected violation for {sql}: {a_safe.violations}"
+
+    # P1 Finding 4: DuckDB UNION BY NAME preserves distinct output columns (`lower` vs `lower(email)`)
+    def test_r4_f4_union_by_name_preserves_distinct_columns(self):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        sql = "SELECT id AS lower FROM users UNION ALL BY NAME SELECT lower(email) FROM users"
+        analysis = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        assert len(analysis.violations) == 1
+        assert len(analysis.output_slots) == 2
+        assert analysis.output_slots[0].output_name == "lower"
+        assert analysis.output_slots[0].is_restricted is False
+        assert analysis.output_slots[1].output_name is None
+        assert analysis.output_slots[1].is_restricted is True
+        assert analysis.redacted_output_indices == {1}
+
+        # Aligned DuckDB result: preserves `lower`, redacts ONLY `lower(email)`
+        red_aligned, _, red_cols_aligned = apply_redaction(
+            ["lower", "lower(email)"],
+            [[7, None], [None, "canary"]],
+            None,
+            analysis,
+            pii_redact,
+        )
+        assert red_aligned == [[7, None], [None, "[REDACTED]"]]
+        assert red_cols_aligned == ["lower(email)"]
+
+        # Reordered MCP result: still preserves `lower`, redacts ONLY `lower(email)`
+        red_reordered, _, red_cols_reordered = apply_redaction(
+            ["lower(email)", "lower"],
+            [["canary", None], [None, 7]],
+            None,
+            analysis,
+            pii_redact,
+        )
+        assert red_reordered == [["[REDACTED]", None], [None, 7]]
+        assert red_cols_reordered == ["lower(email)"]
+
+        # Reversed branch order: `lower(email)` first, `id AS lower` second
+        sql_rev = "SELECT lower(email) FROM users UNION ALL BY NAME SELECT id AS lower FROM users"
+        a_rev = analyze_sql_pii(sql_rev, pii_config=pii_redact, dialect="duckdb")
+        assert len(a_rev.output_slots) == 2
+        assert a_rev.output_slots[0].is_restricted is True
+        assert a_rev.output_slots[1].is_restricted is False
+        red_rev_ok, _, _ = apply_redaction(
+            ["lower(email)", "lower"],
+            [["canary", None], [None, 7]],
+            None,
+            a_rev,
+            pii_redact,
+        )
+        assert red_rev_ok == [["[REDACTED]", None], [None, 7]]
+        red_rev_swap, _, _ = apply_redaction(
+            ["lower", "lower(email)"],
+            [[7, None], [None, "canary"]],
+            None,
+            a_rev,
+            pii_redact,
+        )
+        assert red_rev_swap == [[7, None], [None, "[REDACTED]"]]
+
+        # Two distinct unaliased `lower(...)` expressions remain two distinct slots
+        sql_two = "SELECT lower(name) FROM users UNION ALL BY NAME SELECT lower(email) FROM users"
+        a_two = analyze_sql_pii(sql_two, pii_config=pii_redact, dialect="duckdb")
+        assert len(a_two.output_slots) == 2
+        assert a_two.output_slots[0].is_restricted is False
+        assert a_two.output_slots[1].is_restricted is True
+        red_two, _, red_cols_two = apply_redaction(
+            ["lower(name)", "lower(email)"],
+            [["alice", None], [None, "canary"]],
+            None,
+            a_two,
+            pii_redact,
+        )
+        assert red_two == [["alice", None], [None, "[REDACTED]"]]
+        assert red_cols_two == ["lower(email)"]
+
+        # Quoted expression inside UNION BY NAME stays distinct from `id AS lower`
+        sql_quoted = 'SELECT id AS lower FROM users UNION ALL BY NAME SELECT lower("email") FROM users'
+        a_q = analyze_sql_pii(sql_quoted, pii_config=pii_redact, dialect="duckdb")
+        assert len(a_q.output_slots) == 2
+        red_q, _, _ = apply_redaction(
+            ["lower", "lower(email)"],
+            [[7, None], [None, "canary"]],
+            None,
+            a_q,
+            pii_redact,
+        )
+        assert red_q == [[7, None], [None, "[REDACTED]"]]
+
+        # Explicit matching alias `"lower(email)"` still merges with `lower("email")`
+        sql_match = (
+            'SELECT other AS "lower(email)" FROM a '
+            'UNION ALL BY NAME SELECT lower("email") FROM users'
+        )
+        a_m = analyze_sql_pii(sql_match, pii_config=pii_redact, dialect="duckdb")
+        assert len(a_m.output_slots) == 1
+        assert a_m.output_slots[0].is_restricted is True
+
+        # Outer selection of `lower` stays clean while `"lower(email)"` is blocked
+        a_outer_safe = analyze_sql_pii(
+            f"SELECT lower FROM ({sql}) z", pii_config=pii_block, dialect="duckdb"
+        )
+        assert a_outer_safe.violations == []
+        a_outer_pii = analyze_sql_pii(
+            f'SELECT "lower(email)" FROM ({sql}) z', pii_config=pii_block, dialect="duckdb"
+        )
+        assert len(a_outer_pii.violations) == 1
+
+    # P1 Finding 5: Reordered MCP aliases (quoted vs unquoted, whitespace-distinct, duplicate dedup)
+    @pytest.mark.asyncio
+    async def test_r4_f5_reordered_mcp_aliases_quoted_whitespace_and_dedup(self):
+        pii = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        # 5a: Quoted vs unquoted case-folding (`SELECT id AS ID, email AS "ID" FROM users`)
+        sql_q = 'SELECT id AS ID, email AS "ID" FROM users'
+        a_q = analyze_sql_pii(sql_q, pii_config=pii, dialect="postgres")
+        assert a_q.output_slots[0].quoted is False
+        assert a_q.output_slots[1].quoted is True
+
+        # Aligned PG result `["id", "ID"]` redacts ONLY index 1 (`"ID"`)
+        red_q_aligned, _, red_q_cols = apply_redaction(
+            ["id", "ID"], [[7, "canary"]], None, a_q, pii
+        )
+        assert red_q_aligned == [[7, "[REDACTED]"]]
+        assert red_q_cols == ["ID"]
+
+        # Reversed MCP dict row `[{"ID": "canary", "id": 7}]` redacts ONLY `"ID"`
+        call_q_rev = SimpleNamespace(
+            content=[SimpleNamespace(text=json.dumps([{"ID": "canary", "id": 7}]))],
+            structured_content=None,
+            is_error=False,
+        )
+        parsed_q_rev = _parse_execution_result(call_q_rev, max_rows=100, elapsed_ms=1)
+        res_q_rev = await execute_query(
+            _StructuredResultBackend(parsed_q_rev),
+            sql_q,
+            Config(dialect="postgres", pii=pii),
+        )
+        assert res_q_rev.error is None
+        assert res_q_rev.columns == ["ID", "id"]
+        assert res_q_rev.rows == [["[REDACTED]", 7]]
+
+        # Mirror query `SELECT email AS ID, id AS "ID" FROM users`:
+        # Aligned PG redacts only ordinal 0; reversed MCP fails closed (no leak!)
+        sql_q_mirror = 'SELECT email AS ID, id AS "ID" FROM users'
+        a_qm = analyze_sql_pii(sql_q_mirror, pii_config=pii, dialect="postgres")
+        red_qm_ok, _, _ = apply_redaction(["id", "ID"], [["canary", 7]], None, a_qm, pii)
+        assert red_qm_ok == [["[REDACTED]", 7]]
+        red_qm_rev, _, _ = apply_redaction(["ID", "id"], [[7, "canary"]], None, a_qm, pii)
+        assert "canary" not in str(red_qm_rev)
+        assert red_qm_rev == [["[REDACTED]", "[REDACTED]"]]
+
+        # SQLite/Snowflake deduped `["ID_1", "ID"]` fails closed (no leak!)
+        red_q_dedup, _, _ = apply_redaction(["ID_1", "ID"], [["canary", 7]], None, a_q, pii)
+        assert "canary" not in str(red_q_dedup)
+        assert red_q_dedup == [["[REDACTED]", "[REDACTED]"]]
+
+        # 5b: Whitespace-distinct aliases (`SELECT id AS "email", email AS " email " FROM users`)
+        sql_ws = 'SELECT id AS "email", email AS " email " FROM users'
+        a_ws = analyze_sql_pii(sql_ws, pii_config=pii, dialect="postgres")
+        assert a_ws.output_slots[0].raw_name == "email"
+        assert a_ws.output_slots[1].raw_name == " email "
+
+        # Aligned `["email", " email "]` redacts ONLY index 1
+        red_ws_ok, _, red_ws_cols = apply_redaction(
+            ["email", " email "], [[7, "canary"]], None, a_ws, pii
+        )
+        assert red_ws_ok == [[7, "[REDACTED]"]]
+        assert red_ws_cols == [" email "]
+
+        # Reordered MCP `[{" email ": "canary", "email": 7}]` redacts ONLY `" email "`
+        call_ws_rev = SimpleNamespace(
+            content=[SimpleNamespace(text=json.dumps([{" email ": "canary", "email": 7}]))],
+            structured_content=None,
+            is_error=False,
+        )
+        parsed_ws_rev = _parse_execution_result(call_ws_rev, max_rows=100, elapsed_ms=1)
+        res_ws_rev = await execute_query(
+            _StructuredResultBackend(parsed_ws_rev),
+            sql_ws,
+            Config(dialect="postgres", pii=pii),
+        )
+        assert res_ws_rev.error is None
+        assert res_ws_rev.columns == [" email ", "email"]
+        assert res_ws_rev.rows == [["[REDACTED]", 7]]
+
+        # Proxy-stripped whitespace falls back fail-closed (no leak!)
+        red_ws_strip1, _, _ = apply_redaction(["email"], [["canary"]], None, a_ws, pii)
+        assert red_ws_strip1 == [["[REDACTED]"]]
+        red_ws_strip2, _, _ = apply_redaction(
+            ["email", "email_1"], [[7, "canary"]], None, a_ws, pii
+        )
+        assert "canary" not in str(red_ws_strip2)
+        assert red_ws_strip2 == [["[REDACTED]", "[REDACTED]"]]
+
+        # Subquery wrapper preserves whitespace-distinct quoted aliases
+        sql_ws_sub = 'SELECT * FROM (SELECT id AS "email", email AS " email " FROM users) x'
+        a_ws_sub = analyze_sql_pii(sql_ws_sub, pii_config=pii, dialect="postgres")
+        red_ws_sub, _, _ = apply_redaction(
+            [" email ", "email"], [["canary", 7]], None, a_ws_sub, pii
+        )
+        assert red_ws_sub == [["[REDACTED]", 7]]
+
+        # 5c: Reordered duplicate aliases with deduplication suffixes
+        sql_dup = "SELECT id AS c, email AS c FROM users"
+        a_dup = analyze_sql_pii(sql_dup, pii_config=pii, dialect="duckdb")
+
+        # Aligned exact `["c", "c"]` still redacts ONLY ordinal 1
+        red_dup_ok, _, _ = apply_redaction(["c", "c"], [[7, "canary"]], None, a_dup, pii)
+        assert red_dup_ok == [[7, "[REDACTED]"]]
+
+        # Reordered or dedup-suffixed MCP responses fail closed (no leak!)
+        for mcp_row in [
+            {"c_1": "canary", "c": 7},
+            {"c": "canary", "c_1": 7},
+            {"c:1": "canary", "c": 7},
+            {"c": "canary", "c:1": 7},
+            {"c (1)": "canary", "c": 7},
+        ]:
+            call_dup = SimpleNamespace(
+                content=[SimpleNamespace(text=json.dumps([mcp_row]))],
+                structured_content=None,
+                is_error=False,
+            )
+            parsed_dup = _parse_execution_result(call_dup, max_rows=100, elapsed_ms=1)
+            res_dup = await execute_query(
+                _StructuredResultBackend(parsed_dup),
+                sql_dup,
+                Config(dialect="duckdb", pii=pii),
+            )
+            assert res_dup.error is None
+            assert "canary" not in str(res_dup.rows), f"Leaked for {mcp_row}: {res_dup.rows}"
+            assert res_dup.rows == [["[REDACTED]", "[REDACTED]"]]
+
+        # Unrelated column alongside deduped duplicates remains preserved
+        sql_dup_extra = "SELECT name, id AS c, email AS c FROM users"
+        a_dup_extra = analyze_sql_pii(sql_dup_extra, pii_config=pii, dialect="duckdb")
+        red_dup_extra, _, _ = apply_redaction(
+            ["name", "c_1", "c"], [["Alice", "canary", 7]], None, a_dup_extra, pii
+        )
+        assert red_dup_extra == [["Alice", "[REDACTED]", "[REDACTED]"]]
+
+        # Quoted duplicate aliases with dedup suffixes also fail closed
+        sql_qdup = 'SELECT id AS "c", email AS "c" FROM users'
+        a_qdup = analyze_sql_pii(sql_qdup, pii_config=pii, dialect="duckdb")
+        red_qdup, _, _ = apply_redaction(["c_1", "c"], [["canary", 7]], None, a_qdup, pii)
+        assert red_qdup == [["[REDACTED]", "[REDACTED]"]]

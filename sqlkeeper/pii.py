@@ -49,6 +49,9 @@ class _SlotExpectation:
     generated_names: tuple[str, ...]
     is_restricted: bool
     is_dynamic_columns: bool = False
+    quoted: bool = False
+    raw_name: str | None = None
+    primary_generated_names: tuple[str, ...] = ()
 
 
 @dataclass
@@ -109,6 +112,8 @@ class _OutputSlot:
     from_end_offset: int | None = None
     is_dynamic_columns: bool = False
     generated_names: tuple[str, ...] = ()
+    quoted: bool = False
+    primary_generated_names: tuple[str, ...] = ()
 
 
 @dataclass
@@ -238,14 +243,23 @@ def _source_matches_qualifier(
     return qual_parts == [ref_name]
 
 
-def _explicit_alias_columns(node: exp.Expression | None) -> list[str]:
-    """Return explicit column alias list from a CTE/Subquery/Table alias (e.g. ``x(id, contact)``)."""
+def _explicit_alias_column_specs(node: exp.Expression | None) -> list[tuple[str, bool]]:
+    """Return ``(name, quoted)`` pairs from a CTE/Subquery/Table alias column list."""
     if node is None:
         return []
     alias = node.args.get("alias")
     if isinstance(alias, exp.TableAlias) and alias.columns:
-        return [c.name for c in alias.columns if getattr(c, "name", "")]
+        return [
+            (c.name, bool(getattr(c, "quoted", False)))
+            for c in alias.columns
+            if getattr(c, "name", "")
+        ]
     return []
+
+
+def _explicit_alias_columns(node: exp.Expression | None) -> list[str]:
+    """Return explicit column alias list from a CTE/Subquery/Table alias (e.g. ``x(id, contact)``)."""
+    return [name for name, _quoted in _explicit_alias_column_specs(node)]
 
 
 def _is_dynamic_columns_expr(node: exp.Expression) -> bool:
@@ -330,7 +344,10 @@ def _wildcards_to_direct_origins(wildcards: Iterable[_WildcardOrigin]) -> list[_
     return _dedup_origins(origins)
 
 
-def _apply_alias_columns(summary: _ScopeSummary, alias_cols: list[str]) -> _ScopeSummary:
+def _apply_alias_columns(
+    summary: _ScopeSummary,
+    alias_cols: list[str] | list[tuple[str, bool]],
+) -> _ScopeSummary:
     """Rename a scope summary's output slots when an explicit column alias list is present.
 
     - For non-wildcard scopes: apply partial or full alias lists positionally while
@@ -342,12 +359,17 @@ def _apply_alias_columns(summary: _ScopeSummary, alias_cols: list[str]) -> _Scop
     if not alias_cols:
         return summary
 
+    alias_specs: list[tuple[str, bool]] = [
+        item if isinstance(item, tuple) else (item, False) for item in alias_cols
+    ]
+
     if not summary.has_wildcard:
         new_slots: list[_OutputSlot] = []
         named_direct: dict[str, list[_PiiOrigin]] = {}
         for idx, slot in enumerate(summary.slots):
-            if idx < len(alias_cols):
-                alias_clean = alias_cols[idx].strip()
+            if idx < len(alias_specs):
+                raw_alias, is_quoted = alias_specs[idx]
+                alias_clean = raw_alias if is_quoted else raw_alias.strip()
                 alias_lower = alias_clean.lower()
                 renamed_slot = _OutputSlot(
                     ordinal=slot.ordinal,
@@ -360,6 +382,7 @@ def _apply_alias_columns(summary: _ScopeSummary, alias_cols: list[str]) -> _Scop
                     fixed_width=slot.fixed_width,
                     from_end_offset=slot.from_end_offset,
                     is_dynamic_columns=slot.is_dynamic_columns,
+                    quoted=is_quoted,
                 )
             else:
                 renamed_slot = _OutputSlot(
@@ -374,6 +397,8 @@ def _apply_alias_columns(summary: _ScopeSummary, alias_cols: list[str]) -> _Scop
                     from_end_offset=slot.from_end_offset,
                     is_dynamic_columns=slot.is_dynamic_columns,
                     generated_names=slot.generated_names,
+                    quoted=slot.quoted,
+                    primary_generated_names=slot.primary_generated_names,
                 )
             new_slots.append(renamed_slot)
             slot_origins = _dedup_origins(
@@ -420,8 +445,9 @@ def _apply_alias_columns(summary: _ScopeSummary, alias_cols: list[str]) -> _Scop
     new_slots = []
     named_direct = {}
     for idx, slot in enumerate(summary.slots):
-        if idx < first_wc_idx and idx < len(alias_cols):
-            alias_clean = alias_cols[idx].strip()
+        if idx < first_wc_idx and idx < len(alias_specs):
+            raw_alias, is_quoted = alias_specs[idx]
+            alias_clean = raw_alias if is_quoted else raw_alias.strip()
             alias_lower = alias_clean.lower()
             copied = _OutputSlot(
                 ordinal=slot.ordinal,
@@ -434,6 +460,7 @@ def _apply_alias_columns(summary: _ScopeSummary, alias_cols: list[str]) -> _Scop
                 fixed_width=slot.fixed_width,
                 from_end_offset=slot.from_end_offset,
                 is_dynamic_columns=slot.is_dynamic_columns,
+                quoted=is_quoted,
             )
         else:
             copied = _OutputSlot(
@@ -448,6 +475,8 @@ def _apply_alias_columns(summary: _ScopeSummary, alias_cols: list[str]) -> _Scop
                 from_end_offset=slot.from_end_offset,
                 is_dynamic_columns=slot.is_dynamic_columns,
                 generated_names=slot.generated_names,
+                quoted=slot.quoted,
+                primary_generated_names=slot.primary_generated_names,
             )
         new_slots.append(copied)
         copied_origins = _dedup_origins(
@@ -480,8 +509,8 @@ def _apply_alias_columns(summary: _ScopeSummary, alias_cols: list[str]) -> _Scop
     post_wc_origins = _dedup_origins(post_wc_origins)
 
     if post_wc_origins:
-        for raw_alias in alias_cols[first_wc_idx:]:
-            alias_clean = raw_alias.strip()
+        for raw_alias, is_quoted in alias_specs[first_wc_idx:]:
+            alias_clean = raw_alias if is_quoted else raw_alias.strip()
             alias_lower = alias_clean.lower()
             if not alias_lower:
                 continue
@@ -647,35 +676,64 @@ def _compact_identifier(name: str) -> str:
     return re.sub(r"\s+", "", name.strip()).lower()
 
 
-def _unaliased_expr_names(
+def _strip_identifier_quotes(node: exp.Expression) -> exp.Expression:
+    """Return a copy of ``node`` with ``quoted=False`` on all ``exp.Identifier`` nodes."""
+    cloned = node.copy()
+    for ident in cloned.find_all(exp.Identifier):
+        ident.set("quoted", False)
+    return cloned
+
+
+def _unaliased_expr_name_groups(
     expr: exp.Expression,
     dialect: str | None = None,
-) -> tuple[str, ...]:
-    """Return normalized candidate output names generated for an unaliased expression."""
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(primary_names, all_names)`` for an unaliased expression.
+
+    - ``primary_names`` contains direct expression SQL forms (original, unquoted-identifier,
+      whitespace-normalized, parenthesized, and unwrapped-column forms) used by DuckDB and
+      SQLite and for DuckDB ``UNION BY NAME`` column alignment.
+    - ``all_names`` additionally includes secondary dialect-generated names (such as
+      PostgreSQL's ``FigureColnameInternal`` function/CAST/CASE/Window/Filter/Subquery names).
+    """
+    primary: list[str] = []
+    primary_seen: set[str] = set()
     candidates: list[str] = []
     seen: set[str] = set()
 
-    def _add(name: str) -> None:
+    def _add_to(target: list[str], target_seen: set[str], name: str) -> None:
         norm = " ".join(name.strip().split()).lower()
-        if norm and norm not in seen:
-            seen.add(norm)
-            candidates.append(norm)
+        if norm and norm not in target_seen:
+            target_seen.add(norm)
+            target.append(norm)
         compact = _compact_identifier(name)
-        if compact and compact not in seen:
-            seen.add(compact)
-            candidates.append(compact)
+        if compact and compact not in target_seen:
+            target_seen.add(compact)
+            target.append(compact)
+
+    def _add_primary(name: str) -> None:
+        _add_to(primary, primary_seen, name)
+        _add_to(candidates, seen, name)
+
+    def _add_secondary(name: str) -> None:
+        _add_to(candidates, seen, name)
 
     def _add_sql_forms(node: exp.Expression) -> list[str]:
         raw_forms: list[str] = []
-        if dialect:
+        render_nodes: list[exp.Expression] = [node]
+        if any(getattr(ident, "quoted", False) for ident in node.find_all(exp.Identifier)):
+            render_nodes.append(_strip_identifier_quotes(node))
+
+        for rnode in render_nodes:
+            if dialect:
+                try:
+                    raw_forms.append(rnode.sql(dialect=dialect))
+                except Exception:
+                    pass
             try:
-                raw_forms.append(node.sql(dialect=dialect))
+                raw_forms.append(rnode.sql())
             except Exception:
                 pass
-        try:
-            raw_forms.append(node.sql())
-        except Exception:
-            pass
 
         expanded_forms = list(raw_forms)
         for form in raw_forms:
@@ -683,14 +741,26 @@ def _unaliased_expr_names(
             if lower_form.startswith("substring("):
                 expanded_forms.append("substr(" + form[len("substring(") :])
             if " as text)" in lower_form:
-                expanded_forms.append(re.sub(r"\s+as\s+text\)", " AS VARCHAR)", form, flags=re.IGNORECASE))
+                expanded_forms.append(
+                    re.sub(r"\s+as\s+text\)", " AS VARCHAR)", form, flags=re.IGNORECASE)
+                )
 
         for form in expanded_forms:
-            _add(form)
+            _add_primary(form)
             stripped = " ".join(form.strip().split())
             if stripped and not (stripped.startswith("(") and stripped.endswith(")")):
-                _add(f"({stripped})")
+                _add_primary(f"({stripped})")
         return expanded_forms
+
+    def _add_inner_secondary(inner_node: exp.Expression) -> None:
+        inner: exp.Expression = inner_node
+        while isinstance(inner, exp.Paren) and inner.this is not None:
+            inner = inner.this
+        if isinstance(inner, exp.Column) and inner.name:
+            _add_secondary(inner.name)
+        else:
+            for inner_name in _unaliased_expr_names(inner, dialect):
+                _add_secondary(inner_name)
 
     expanded = _add_sql_forms(expr)
 
@@ -701,96 +771,141 @@ def _unaliased_expr_names(
     if unwrapped is not expr:
         expanded.extend(_add_sql_forms(unwrapped))
         if isinstance(unwrapped, exp.Column) and unwrapped.name:
-            _add(unwrapped.name)
+            _add_primary(unwrapped.name)
 
-    if isinstance(unwrapped, exp.Cast):
+    if isinstance(unwrapped, (exp.Cast, exp.TryCast)):
         # PostgreSQL names CAST(col AS type) / col::type after the inner column/expression
         # or target type name.
-        inner = unwrapped.this
-        if inner is not None:
-            while isinstance(inner, exp.Paren) and inner.this is not None:
-                inner = inner.this
-            if isinstance(inner, exp.Column) and inner.name:
-                _add(inner.name)
-            else:
-                for inner_name in _unaliased_expr_names(inner, dialect):
-                    _add(inner_name)
+        if unwrapped.this is not None:
+            _add_inner_secondary(unwrapped.this)
         to = unwrapped.to
         if to is not None:
             if dialect:
                 try:
-                    _add(to.sql(dialect=dialect))
+                    _add_secondary(to.sql(dialect=dialect))
                 except Exception:
                     pass
             try:
-                _add(to.sql())
+                _add_secondary(to.sql())
             except Exception:
                 pass
             to_this = getattr(to, "this", None)
             if to_this is not None:
                 val = getattr(to_this, "value", None)
                 if isinstance(val, str) and val:
-                    _add(val)
+                    _add_secondary(val)
                     if val.lower() == "text":
-                        _add("varchar")
+                        _add_secondary("varchar")
                 elif isinstance(to_this, str) and to_this:
-                    _add(to_this)
+                    _add_secondary(to_this)
     elif isinstance(unwrapped, exp.Case):
-        _add("case")
+        # PostgreSQL FigureColnameInternal for CaseExpr uses ELSE (`default`) if it yields
+        # a name, falling back to `"case"`.
+        _add_secondary("case")
+        default_expr = unwrapped.args.get("default")
+        if default_expr is not None:
+            _add_inner_secondary(default_expr)
+    elif isinstance(
+        unwrapped,
+        (
+            exp.Window,
+            exp.Filter,
+            exp.WithinGroup,
+            exp.Order,
+            exp.Distinct,
+            exp.IgnoreNulls,
+            exp.RespectNulls,
+            exp.Collate,
+            exp.Bracket,
+        ),
+    ):
+        # PostgreSQL names Window (`MAX(x) OVER ()`), Filter (`MAX(x) FILTER (...)`),
+        # WithinGroup (`PERCENTILE_DISC(...) WITHIN GROUP (...)`), Collate, and subscript
+        # expressions after their inner expression/function.
+        if unwrapped.this is not None:
+            _add_inner_secondary(unwrapped.this)
+    elif isinstance(unwrapped, exp.Dot):
+        if unwrapped.expression is not None and getattr(unwrapped.expression, "name", ""):
+            _add_secondary(unwrapped.expression.name)
     elif isinstance(unwrapped, exp.Anonymous):
         if unwrapped.name:
-            _add(unwrapped.name)
+            _add_secondary(unwrapped.name)
     elif isinstance(unwrapped, exp.Func):
+        if isinstance(unwrapped, (exp.JSONExtract, exp.JSONExtractScalar)):
+            _add_secondary("?column?")
         fn_name = (unwrapped.sql_name() or "").strip().lower()
         if fn_name and fn_name != "anonymous":
-            _add(fn_name)
+            _add_secondary(fn_name)
             if fn_name == "substring":
-                _add("substr")
+                _add_secondary("substr")
             elif fn_name == "substr":
-                _add("substring")
+                _add_secondary("substring")
         for form in expanded:
             match = _LEADING_FUNC_RE.match(form.strip())
             if match:
                 lead = match.group(1).lower()
-                _add(lead)
+                _add_secondary(lead)
                 if lead == "substring":
-                    _add("substr")
+                    _add_secondary("substr")
                 elif lead == "substr":
-                    _add("substring")
-    elif isinstance(unwrapped, (exp.Binary, exp.DPipe, exp.Unary)):
-        _add("?column?")
+                    _add_secondary("substring")
+    elif isinstance(unwrapped, (exp.Binary, exp.DPipe, exp.Unary, exp.Predicate)):
+        _add_secondary("?column?")
     elif isinstance(unwrapped, exp.Subquery):
-        _add("?column?")
-        if isinstance(unwrapped.this, exp.Select) and len(unwrapped.this.expressions) == 1:
-            sub_proj = unwrapped.this.expressions[0]
+        _add_secondary("?column?")
+        sub_target: exp.Expression | None = unwrapped.this
+        while isinstance(sub_target, exp.Subquery) and sub_target.this is not None:
+            sub_target = sub_target.this
+        while isinstance(sub_target, exp.SetOperation) and sub_target.this is not None:
+            sub_target = sub_target.this
+        if isinstance(sub_target, exp.Select) and len(sub_target.expressions) == 1:
+            sub_proj = sub_target.expressions[0]
             if isinstance(sub_proj, exp.Alias) and sub_proj.alias:
-                _add(sub_proj.alias)
+                _add_secondary(sub_proj.alias)
             elif isinstance(sub_proj, exp.Column) and sub_proj.name:
-                _add(sub_proj.name)
+                _add_secondary(sub_proj.name)
+            else:
+                _add_inner_secondary(sub_proj)
 
-    return tuple(candidates)
+    return tuple(primary), tuple(candidates)
 
 
-def _can_correlate_to_parent(scope: Scope) -> bool:
-    """Return True if ``scope`` may correlate to its enclosing parent scope.
+def _unaliased_expr_names(
+    expr: exp.Expression,
+    dialect: str | None = None,
+) -> tuple[str, ...]:
+    """Return normalized candidate output names generated for an unaliased expression."""
+    _primary, all_names = _unaliased_expr_name_groups(expr, dialect)
+    return all_names
 
-    Covers standard correlated scopes (scalar subqueries, LATERAL, UDTFs) as well as
-    derived tables (and UNION branches inside them) for DuckDB's implicit lateral
-    correlation in FROM/JOIN subqueries. Excludes CTE scopes.
+
+def _correlation_target(scope: Scope) -> tuple[Scope | None, frozenset[int]]:
+    """Return ``(target_scope, excluded_scope_ids)`` for correlating out of ``scope``.
+
+    - Standard correlated scopes (scalar subqueries, LATERAL, UDTFs) and derived tables
+      (DuckDB implicit lateral correlation) correlate to ``scope.parent``.
+    - UNION branch scopes correlate to the enclosing correlation target of their UNION.
+    - CTE scopes cannot correlate to their owning query's own FROM clause, so they skip
+      ``scope.parent`` and inherit the owning scope's correlation target — returning ``None``
+      for top-level CTEs (preserving isolation) and the outer enclosing scope for CTEs
+      nested inside derived tables, LATERAL subqueries, or scalar subqueries.
+    - All skipped intermediate scopes are included in ``excluded_scope_ids`` so outer
+      unqualified resolution never re-enters the scope currently being summarized.
     """
-    if scope.parent is None:
-        return False
-    if scope.can_be_correlated:
-        return True
-    if scope.is_derived_table:
-        return True
-    if scope.is_union:
-        cur = scope.parent
-        while cur is not None and cur.is_union:
-            cur = cur.parent
-        if cur is not None and (cur.can_be_correlated or cur.is_derived_table):
-            return True
-    return False
+    excluded: set[int] = {id(scope)}
+    cur: Scope | None = scope
+    while cur is not None:
+        parent = cur.parent
+        if parent is None:
+            return None, frozenset()
+        if cur.is_cte or cur.is_union:
+            excluded.add(id(parent))
+            cur = parent
+            continue
+        if cur.can_be_correlated or cur.is_derived_table:
+            return parent, frozenset(excluded)
+        return None, frozenset()
+    return None, frozenset()
 
 
 def _select_has_column_collapsing_join(select_expr: exp.Select) -> bool:
@@ -868,7 +983,7 @@ class _PiiAnalyzer:
         summary = self._summarize_scope(source)
         # Apply consumer-side explicit column alias list (e.g. `FROM cte AS c(a, b)`)
         if node is not source.expression and node is not source.expression.parent:
-            consumer_alias_cols = _explicit_alias_columns(node)
+            consumer_alias_cols = _explicit_alias_column_specs(node)
             if consumer_alias_cols:
                 summary = _apply_alias_columns(summary, consumer_alias_cols)
         return summary
@@ -1052,23 +1167,26 @@ class _PiiAnalyzer:
                 return _dedup_origins(origins)
 
             # Correlated reference to an enclosing scope (scalar subquery, LATERAL,
-            # or DuckDB implicit lateral correlation in a FROM/JOIN derived table).
-            if scope.parent is not None and _can_correlate_to_parent(scope):
+            # DuckDB implicit lateral correlation in a FROM/JOIN derived table, or a CTE
+            # nested inside one of those).
+            corr_target, corr_excluded = _correlation_target(scope)
+            if corr_target is not None:
                 return self._resolve_column_origins(
                     col,
-                    scope.parent,
-                    _exclude_scope_ids=_exclude_scope_ids | {id(scope)},
+                    corr_target,
+                    _exclude_scope_ids=_exclude_scope_ids | corr_excluded,
                 )
             return []
 
         # Unqualified column or whole-row reference (e.g. `SELECT u FROM users u`, `TO_JSON(u)`)
         if not selected:
-            # FROM-less correlated subquery or derived table (e.g. `SELECT (SELECT email) FROM users`)
-            if scope.parent is not None and _can_correlate_to_parent(scope):
+            # FROM-less correlated subquery, derived table, or nested CTE
+            corr_target, corr_excluded = _correlation_target(scope)
+            if corr_target is not None:
                 return self._resolve_column_origins(
                     col,
-                    scope.parent,
-                    _exclude_scope_ids=_exclude_scope_ids | {id(scope)},
+                    corr_target,
+                    _exclude_scope_ids=_exclude_scope_ids | corr_excluded,
                 )
             return []
 
@@ -1103,18 +1221,15 @@ class _PiiAnalyzer:
         if local_origins:
             return local_origins
 
-        # Inside a correlated subquery or implicit-lateral derived table, an unqualified
-        # column that isn't known to be shadowed by an inner non-wildcard scope may resolve
-        # to an enclosing outer scope source.
-        if (
-            scope.parent is not None
-            and _can_correlate_to_parent(scope)
-            and not self._is_shadowed_by_known_scope(col_name, selected)
-        ):
+        # Inside a correlated subquery, implicit-lateral derived table, or nested CTE,
+        # an unqualified column that isn't known to be shadowed by an inner non-wildcard
+        # scope may resolve to an enclosing outer scope source.
+        corr_target, corr_excluded = _correlation_target(scope)
+        if corr_target is not None and not self._is_shadowed_by_known_scope(col_name, selected):
             return self._resolve_column_origins(
                 col,
-                scope.parent,
-                _exclude_scope_ids=_exclude_scope_ids | {id(scope)},
+                corr_target,
+                _exclude_scope_ids=_exclude_scope_ids | corr_excluded,
             )
 
         return []
@@ -1353,6 +1468,12 @@ class _PiiAnalyzer:
                                 is_wildcard=False,
                                 fixed_width=(not collapse_join_columns) and child_slot.fixed_width,
                                 generated_names=child_slot.generated_names,
+                                quoted=(
+                                    False
+                                    if (out_name and out_name in source_rename)
+                                    else child_slot.quoted
+                                ),
+                                primary_generated_names=child_slot.primary_generated_names,
                             )
                         )
                         ordinal += 1
@@ -1395,6 +1516,12 @@ class _PiiAnalyzer:
                                 is_wildcard=False,
                                 fixed_width=not collapse_join_columns,
                                 generated_names=child_slot.generated_names,
+                                quoted=(
+                                    False
+                                    if (out_name and out_name in source_rename)
+                                    else child_slot.quoted
+                                ),
+                                primary_generated_names=child_slot.primary_generated_names,
                             )
                         )
                         ordinal += 1
@@ -1443,6 +1570,12 @@ class _PiiAnalyzer:
                                 fixed_width=False,
                                 is_dynamic_columns=child_slot.is_dynamic_columns,
                                 generated_names=child_slot.generated_names,
+                                quoted=(
+                                    False
+                                    if (out_name and out_name in source_rename)
+                                    else child_slot.quoted
+                                ),
+                                primary_generated_names=child_slot.primary_generated_names,
                             )
                         )
                         ordinal += 1
@@ -1529,6 +1662,12 @@ class _PiiAnalyzer:
                                 is_wildcard=False,
                                 fixed_width=not collapse_join_columns,
                                 generated_names=child_slot.generated_names,
+                                quoted=(
+                                    False
+                                    if (out_name and out_name in source_rename)
+                                    else child_slot.quoted
+                                ),
+                                primary_generated_names=child_slot.primary_generated_names,
                             )
                         )
                         ordinal += 1
@@ -1550,7 +1689,9 @@ class _PiiAnalyzer:
         for rep_alias in replace_aliases:
             rep_direct, rep_wcs, _rep_dyn = self._collect_expr_origins(rep_alias.this, scope)
             if rep_direct or rep_wcs:
-                rep_name = rep_alias.alias.strip()
+                rep_alias_node = rep_alias.args.get("alias")
+                rep_quoted = bool(getattr(rep_alias_node, "quoted", False))
+                rep_name = rep_alias.alias if rep_quoted else rep_alias.alias.strip()
                 emitted_slots.append(
                     _OutputSlot(
                         ordinal=ordinal,
@@ -1561,6 +1702,7 @@ class _PiiAnalyzer:
                         wildcard_origins=rep_wcs,
                         is_wildcard=False,
                         fixed_width=False,
+                        quoted=rep_quoted,
                     )
                 )
                 ordinal += 1
@@ -1616,20 +1758,28 @@ class _PiiAnalyzer:
 
             # Regular projection expression
             if isinstance(proj, exp.Alias) and proj.alias:
-                display_name: str | None = proj.alias.strip()
+                alias_node = proj.args.get("alias")
+                is_quoted = bool(getattr(alias_node, "quoted", False))
+                display_name: str | None = proj.alias if is_quoted else proj.alias.strip()
                 output_name: str | None = display_name.lower() if display_name else None
                 target_expr = proj.this
+                primary_generated_names: tuple[str, ...] = ()
                 generated_names: tuple[str, ...] = ()
             elif isinstance(proj, exp.Column) and proj.name:
-                display_name = proj.name.strip()
+                is_quoted = bool(getattr(proj.this, "quoted", False))
+                display_name = proj.name if is_quoted else proj.name.strip()
                 output_name = display_name.lower() if display_name else None
                 target_expr = proj
+                primary_generated_names = ()
                 generated_names = ()
             else:
+                is_quoted = False
                 display_name = None
                 output_name = None
                 target_expr = proj
-                generated_names = _unaliased_expr_names(target_expr, self._dialect)
+                primary_generated_names, generated_names = _unaliased_expr_name_groups(
+                    target_expr, self._dialect
+                )
 
             direct_origins, expr_wildcards, has_dyn_cols = self._collect_expr_origins(
                 target_expr, scope
@@ -1648,6 +1798,8 @@ class _PiiAnalyzer:
                     fixed_width=not has_dyn_cols,
                     is_dynamic_columns=has_dyn_cols,
                     generated_names=generated_names,
+                    quoted=is_quoted,
+                    primary_generated_names=primary_generated_names,
                 )
             )
             ordinal += 1
@@ -1721,7 +1873,7 @@ class _PiiAnalyzer:
             unpositioned_spans=unpositioned_spans,
             has_unpositioned_taint=bool(unpositioned_spans),
         )
-        alias_cols = _explicit_alias_columns(expr.parent)
+        alias_cols = _explicit_alias_column_specs(expr.parent)
         if alias_cols:
             summary = _apply_alias_columns(summary, alias_cols)
         return summary
@@ -1746,8 +1898,10 @@ class _PiiAnalyzer:
         taints_all = left.taints_all_outputs or right.taints_all_outputs
 
         if by_name:
-            # Align by output column name (DuckDB UNION BY NAME), preserving unaliased
-            # expression generated names (e.g. `LOWER(email)` -> `"lower(email)"`)!
+            # Align by output column name (DuckDB UNION BY NAME), matching ONLY by explicit
+            # output names or primary expression SQL names (never secondary dialect aliases
+            # such as PostgreSQL's `"lower"` or `"?column?"`), so distinct columns like
+            # `id AS lower` and `lower(email)` stay separate slots.
             left_has_unnamed = any(not s.is_wildcard and not s.output_name for s in left.slots)
             left_names = [s.output_name for s in left.slots if not s.is_wildcard and s.output_name]
             has_dup_names = len(left_names) != len(set(left_names))
@@ -1756,7 +1910,7 @@ class _PiiAnalyzer:
 
             def _candidate_by_name_keys(s: _OutputSlot) -> list[str]:
                 keys: list[str] = []
-                raw = [s.output_name] if s.output_name else list(s.generated_names)
+                raw = [s.output_name] if s.output_name else list(s.primary_generated_names)
                 for item in raw:
                     if not item:
                         continue
@@ -1777,12 +1931,6 @@ class _PiiAnalyzer:
                         cand_existing = by_col.get(key)
                         if cand_existing is None:
                             continue
-                        if (
-                            slot.output_name is None
-                            and cand_existing.output_name is None
-                            and key == "?column?"
-                        ):
-                            continue
                         existing = cand_existing
                         break
 
@@ -1796,6 +1944,12 @@ class _PiiAnalyzer:
                         if existing.output_name is None and slot.output_name:
                             existing.output_name = slot.output_name
                             existing.display_name = slot.display_name
+                            existing.quoted = slot.quoted
+                        merged_prim = list(existing.primary_generated_names)
+                        for pgn in slot.primary_generated_names:
+                            if pgn not in merged_prim:
+                                merged_prim.append(pgn)
+                        existing.primary_generated_names = tuple(merged_prim)
                         merged_gen = list(existing.generated_names)
                         for gn in slot.generated_names:
                             if gn not in merged_gen:
@@ -1819,12 +1973,30 @@ class _PiiAnalyzer:
                             fixed_width=not slot.is_dynamic_columns,
                             is_dynamic_columns=slot.is_dynamic_columns,
                             generated_names=slot.generated_names,
+                            quoted=slot.quoted,
+                            primary_generated_names=slot.primary_generated_names,
                         )
                         slots.append(new_slot)
                         for key in cand_keys:
                             by_col[key] = new_slot
                         if (slot.direct_origins or slot.wildcard_origins) and not exact and not cand_keys:
                             taints_all = True
+
+            # Prevent secondary dialect names (e.g. PG `"lower"`) on an unaliased BY NAME
+            # expression slot (`lower(email)`) from colliding with a distinct explicit slot
+            # (`id AS lower`) in the same UNION BY NAME result.
+            explicit_by_name_cols = {
+                s.output_name for s in slots if not s.is_wildcard and s.output_name
+            }
+            if explicit_by_name_cols:
+                for slot in slots:
+                    if not slot.is_wildcard and slot.output_name is None and slot.primary_generated_names:
+                        prim_set = set(slot.primary_generated_names)
+                        slot.generated_names = tuple(
+                            gn
+                            for gn in slot.generated_names
+                            if gn in prim_set or gn not in explicit_by_name_cols
+                        )
 
             if merged_wildcards:
                 slots.append(
@@ -1875,6 +2047,16 @@ class _PiiAnalyzer:
                     if l_slot is not None
                     else (r_slot.display_name if r_slot is not None else None)
                 )
+                slot_quoted = (
+                    l_slot.quoted
+                    if l_slot is not None
+                    else (r_slot.quoted if r_slot is not None else False)
+                )
+                prim_gen_names = (
+                    l_slot.primary_generated_names
+                    if l_slot is not None
+                    else (r_slot.primary_generated_names if r_slot is not None else ())
+                )
                 gen_names = (
                     l_slot.generated_names
                     if l_slot is not None
@@ -1904,6 +2086,8 @@ class _PiiAnalyzer:
                         is_wildcard=False,
                         fixed_width=True,
                         generated_names=gen_names,
+                        quoted=slot_quoted,
+                        primary_generated_names=prim_gen_names,
                     )
                 )
 
@@ -1941,6 +2125,8 @@ class _PiiAnalyzer:
                                     fixed_width=False,
                                     from_end_offset=s.from_end_offset,
                                     generated_names=s.generated_names,
+                                    quoted=s.quoted,
+                                    primary_generated_names=s.primary_generated_names,
                                 )
                             )
                             if s.from_end_offset is None and not s.output_name:
@@ -1991,7 +2177,7 @@ class _PiiAnalyzer:
             taints_all_outputs=taints_all,
             has_unpositioned_taint=left.has_unpositioned_taint or right.has_unpositioned_taint,
         )
-        alias_cols = _explicit_alias_columns(expr.parent)
+        alias_cols = _explicit_alias_column_specs(expr.parent)
         if alias_cols:
             summary = _apply_alias_columns(summary, alias_cols)
         return summary
@@ -2012,7 +2198,7 @@ class _PiiAnalyzer:
 
         if inner_scope is not None:
             summary = self._summarize_scope(inner_scope)
-            alias_cols = _explicit_alias_columns(expr)
+            alias_cols = _explicit_alias_column_specs(expr)
             if alias_cols:
                 summary = _apply_alias_columns(summary, alias_cols)
             return summary
@@ -2143,7 +2329,7 @@ class _PiiAnalyzer:
             has_wildcard=bool(wildcards) or has_any_dyn,
             has_unpositioned_taint=has_any_dyn,
         )
-        alias_cols = _explicit_alias_columns(expr) or _explicit_alias_columns(expr.parent)
+        alias_cols = _explicit_alias_column_specs(expr) or _explicit_alias_column_specs(expr.parent)
         if alias_cols:
             summary = _apply_alias_columns(summary, alias_cols)
         return summary
@@ -2308,6 +2494,9 @@ class _PiiAnalyzer:
                         generated_names=slot.generated_names,
                         is_restricted=is_restricted,
                         is_dynamic_columns=slot.is_dynamic_columns,
+                        quoted=slot.quoted,
+                        raw_name=slot.display_name,
+                        primary_generated_names=slot.primary_generated_names,
                     )
                 )
                 if slot.has_exact_ordinal and slot.output_name:
@@ -2538,52 +2727,114 @@ def _column_matches_any_name(actual_lower: str, candidates: set[str]) -> bool:
     return _matches_wildcard_restricted_name(actual_lower, candidates)
 
 
+def _matches_exact_or_dedup(actual: str, target: str) -> bool:
+    """Return True if ``actual`` equals ``target`` or carries engine dedup suffixes on exact ``target``."""
+    if actual == target:
+        return True
+    cur = actual
+    while True:
+        match = _SINGLE_DEDUP_SUFFIX_RE.match(cur)
+        if not match:
+            return False
+        cur = match.group("base")
+        if cur == target:
+            return True
+
+
 def _slot_matches_runtime_col(
     spec: _SlotExpectation,
-    raw_col: str,
+    exact_col: str,
     norm_col: str,
     *,
     case_distinct_lowers: set[str],
-    raw_cols: list[str],
+    exact_cols: list[str],
+    norm_cols: list[str],
 ) -> bool:
-    """Return True if runtime column ``(raw_col, norm_col)`` matches ``spec`` at its expected slot."""
-    if spec.output_name:
+    """Return True if runtime column ``(exact_col, norm_col)`` matches ``spec`` at its expected slot.
+
+    Strict for positional alignment: rejects engine deduplication suffixes (`_1`, `:1`),
+    enforces exact case and whitespace for quoted aliases, and disambiguates case-distinct
+    unquoted aliases when runtime columns preserve case.
+    """
+    raw_target = spec.raw_name if spec.raw_name is not None else spec.display_name
+    if spec.output_name is not None:
+        if spec.quoted and raw_target is not None:
+            return exact_col == raw_target
+        if exact_col != exact_col.strip():
+            return False
         if (
             spec.output_name in case_distinct_lowers
-            and spec.display_name
-            and any(r == spec.display_name for r in raw_cols)
+            and raw_target is not None
+            and any(r == raw_target for r in exact_cols)
         ):
-            return raw_col == spec.display_name
-        return _matches_expected_col_name(norm_col, spec.output_name)
+            return exact_col == raw_target
+        return exact_col.lower() == spec.output_name
+    if spec.primary_generated_names:
+        primary_set = set(spec.primary_generated_names) | {
+            _compact_identifier(c) for c in spec.primary_generated_names
+        }
+        if any(n in primary_set or _compact_identifier(n) in primary_set for n in norm_cols):
+            return norm_col in primary_set or _compact_identifier(norm_col) in primary_set
     if spec.generated_names:
         cand_set = set(spec.generated_names) | {
             _compact_identifier(c) for c in spec.generated_names
         }
-        return _column_matches_any_name(norm_col, cand_set)
+        return norm_col in cand_set or _compact_identifier(norm_col) in cand_set
     return True
 
 
 def _match_slot_columns(
     spec: _SlotExpectation,
-    raw_cols: list[str],
+    exact_cols: list[str],
     norm_cols: list[str],
 ) -> set[int]:
-    """Find runtime column indices matching ``spec``, preferring exact case-sensitive match."""
-    if spec.display_name and spec.output_name:
-        exact = {i for i, raw in enumerate(raw_cols) if raw == spec.display_name}
-        if exact:
-            return exact
+    """Find runtime column indices matching ``spec`` when ordinals are misaligned or unpositioned.
+
+    - For quoted aliases (`spec.quoted=True`), matches exact case and whitespace (including
+      exact dedup suffixes like `ID_1` / `ID:1`) first, falling back to trimmed case-insensitive
+      matching only if no exact match exists (e.g. an upstream proxy stripped whitespace or folded case).
+    - For unquoted aliases (`spec.quoted=False`), matches all case-folded and dedup-suffixed
+      variants (fail-closed across dialect case-folding rules).
+    - For unaliased expressions, prefers primary expression SQL names before falling back
+      to secondary dialect-specific names.
+    """
+    raw_target = spec.raw_name if spec.raw_name is not None else spec.display_name
+    if spec.output_name is not None:
+        if spec.quoted and raw_target is not None:
+            exact = {
+                i
+                for i, col in enumerate(exact_cols)
+                if _matches_exact_or_dedup(col, raw_target)
+            }
+            if exact:
+                return exact
+            trimmed_lower = raw_target.strip().lower()
+            if trimmed_lower:
+                return {
+                    i
+                    for i, norm in enumerate(norm_cols)
+                    if _matches_expected_col_name(norm, trimmed_lower)
+                }
+            return set()
+        base_lower = spec.output_name.strip().lower()
+        if not base_lower:
+            return set()
         return {
             i
             for i, norm in enumerate(norm_cols)
-            if _matches_expected_col_name(norm, spec.output_name)
+            if _matches_expected_col_name(norm, base_lower)
         }
-    if spec.output_name:
-        return {
+    if spec.primary_generated_names:
+        primary_set = set(spec.primary_generated_names) | {
+            _compact_identifier(c) for c in spec.primary_generated_names
+        }
+        primary_matches = {
             i
             for i, norm in enumerate(norm_cols)
-            if _matches_expected_col_name(norm, spec.output_name)
+            if _column_matches_any_name(norm, primary_set)
         }
+        if primary_matches:
+            return primary_matches
     if spec.generated_names:
         cand_set = set(spec.generated_names) | {
             _compact_identifier(c) for c in spec.generated_names
@@ -2612,14 +2863,15 @@ def apply_redaction(
 
     if columns:
         num_cols = len(columns)
-        raw_cols = [col_name.strip() for col_name in columns]
-        norm_cols = [raw.lower() for raw in raw_cols]
+        exact_cols = list(columns)
+        norm_cols = [col_name.strip().lower() for col_name in columns]
 
-        # Detect case-distinct output aliases (e.g. `AS "ID"` vs `AS "id"`).
+        # Detect case-distinct output aliases (e.g. `AS "ID"` vs `AS "id"` or `AS ID` vs `AS id`).
         names_by_lower: dict[str, set[str]] = {}
         for spec in analysis.output_slots:
-            if spec.output_name and spec.display_name:
-                names_by_lower.setdefault(spec.output_name, set()).add(spec.display_name)
+            raw_target = spec.raw_name if spec.raw_name is not None else spec.display_name
+            if spec.output_name and raw_target is not None:
+                names_by_lower.setdefault(spec.output_name, set()).add(raw_target)
         case_distinct_lowers = {k for k, v in names_by_lower.items() if len(v) > 1}
 
         # Verify AST exact-ordinal alignment against runtime columns before trusting ordinals
@@ -2637,10 +2889,11 @@ def apply_redaction(
                         continue
                     if spec.ordinal < 0 or spec.ordinal >= num_cols or not _slot_matches_runtime_col(
                         spec,
-                        raw_cols[spec.ordinal],
+                        exact_cols[spec.ordinal],
                         norm_cols[spec.ordinal],
                         case_distinct_lowers=case_distinct_lowers,
-                        raw_cols=raw_cols,
+                        exact_cols=exact_cols,
+                        norm_cols=norm_cols,
                     ):
                         ordinals_aligned = False
                         break
@@ -2660,10 +2913,11 @@ def apply_redaction(
                 resolved = num_cols + spec.from_end_offset
                 if resolved < 0 or resolved >= num_cols or not _slot_matches_runtime_col(
                     spec,
-                    raw_cols[resolved],
+                    exact_cols[resolved],
                     norm_cols[resolved],
                     case_distinct_lowers=case_distinct_lowers,
-                    raw_cols=raw_cols,
+                    exact_cols=exact_cols,
+                    norm_cols=norm_cols,
                 ):
                     from_end_aligned = False
                     break
@@ -2701,6 +2955,11 @@ def apply_redaction(
         if analysis.redact_all_columns:
             target_indices.update(range(num_cols))
 
+        if analysis.output_slots:
+            for spec in analysis.output_slots:
+                if spec.is_restricted and spec.ordinal is None and spec.from_end_offset is None:
+                    target_indices.update(_match_slot_columns(spec, exact_cols, norm_cols))
+
         wildcard_matched_indices: set[int] = set()
         for idx, norm in enumerate(norm_cols):
             if _column_matches_any_name(norm, analysis.unpositioned_redacted_names):
@@ -2732,7 +2991,28 @@ def apply_redaction(
             if analysis.output_slots:
                 for spec in analysis.output_slots:
                     if spec.is_restricted:
-                        target_indices.update(_match_slot_columns(spec, raw_cols, norm_cols))
+                        target_indices.update(_match_slot_columns(spec, exact_cols, norm_cols))
+                if (
+                    analysis.expected_projection_count is not None
+                    and not analysis.has_wildcard_exposure
+                ):
+                    unrestricted_matched: set[int] = set()
+                    for spec in analysis.output_slots:
+                        if spec.is_restricted:
+                            continue
+                        for idx in range(num_cols):
+                            if _slot_matches_runtime_col(
+                                spec,
+                                exact_cols[idx],
+                                norm_cols[idx],
+                                case_distinct_lowers=case_distinct_lowers,
+                                exact_cols=exact_cols,
+                                norm_cols=norm_cols,
+                            ):
+                                unrestricted_matched.add(idx)
+                    for idx in range(num_cols):
+                        if idx not in unrestricted_matched:
+                            target_indices.add(idx)
                 if analysis.use_fallback_name_matching or analysis.has_wildcard_exposure:
                     for idx, norm in enumerate(norm_cols):
                         if _column_matches_any_name(norm, analysis.referenced_restricted_columns):
@@ -2769,7 +3049,7 @@ def apply_redaction(
                     ):
                         slot_matched.add(num_cols + spec.from_end_offset)
                     else:
-                        slot_matched.update(_match_slot_columns(spec, raw_cols, norm_cols))
+                        slot_matched.update(_match_slot_columns(spec, exact_cols, norm_cols))
                         if spec.is_dynamic_columns:
                             slot_matched.update(span_covered_indices)
                             slot_matched.update(wildcard_matched_indices)
@@ -2820,7 +3100,7 @@ def apply_redaction(
                             and not analysis.has_wildcard_exposure
                             and spec.output_name not in restricted_names_lower
                         ):
-                            for idx in _match_slot_columns(spec, raw_cols, norm_cols):
+                            for idx in _match_slot_columns(spec, exact_cols, norm_cols):
                                 if idx not in target_indices:
                                     provably_safe.add(idx)
                     for idx in range(num_cols):
