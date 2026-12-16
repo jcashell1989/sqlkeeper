@@ -5206,3 +5206,104 @@ class TestCodexRound15PiiFixes:
             "SELECT a FROM (SELECT * EXCLUDE(k) FROM q) d(a, b)"
         )
         assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+
+class TestCodexRound16PiiFixes:
+    """Regression tests for Codex round-16 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r16_finding1_literal_whitespace_keeps_by_name_columns_distinct(self):
+        """Whitespace inside quoted string literals is preserved so BY NAME does not conflate them."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            "SELECT c FROM ("
+            "  SELECT concat('a  b', id) FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT concat('a b', id), email FROM users"
+            ") z(a, b, c)"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        sql_ab = (
+            "SELECT a, b FROM ("
+            "  SELECT concat('a  b', id) FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT concat('a b', id), email FROM users"
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql_ab, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r16_finding2_nested_binary_duckdb_canonical_names(self):
+        """Bottom-up AST parenthesization preserves nested binary names like `((id + 1) > 0)`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "count() FILTER (WHERE ((id + 1) > 0)) OVER ()" '
+                "  UNION ALL BY NAME "
+                "  SELECT count(*) FILTER (WHERE id + 1 > 0) OVER (), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "count() FILTER (WHERE (((id + 1) + 2) > 0)) OVER ()" '
+                "  UNION ALL BY NAME "
+                "  SELECT count(*) FILTER (WHERE id + 1 + 2 > 0) OVER (), email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r16_finding3_exclude_unnamed_trailing_slot_invalidates_stale_offsets(self):
+        """Excluding an unnamed trailing slot does not leave `email` with a stale `from_end_offset`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            "SELECT b FROM ("
+            '  SELECT * EXCLUDE ("(id + 1)") '
+            "  FROM (SELECT t.*, email, id + 1 FROM t, users) q "
+            "  UNION ALL SELECT id, name FROM users"
+            ") d(a, b)"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [["canary"], ["alice"]], None, a_red, pii_redact)
+        assert red_rows == [["[REDACTED]"], ["[REDACTED]"]]
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [["canary"], ["alice"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[0][0]).startswith("sha256:")

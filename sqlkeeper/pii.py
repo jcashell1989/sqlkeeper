@@ -915,10 +915,65 @@ def _compact_identifier(name: str) -> str:
     return _compact_sql_outside_quotes(name)
 
 
+def _split_sql_quoted_segments(sql: str) -> list[tuple[bool, str]]:
+    """Split ``sql`` into ``(is_quoted, text)`` segments so rewrites never touch string literals."""
+    segments: list[tuple[bool, str]] = []
+    buf: list[str] = []
+    quote_char: str | None = None
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if quote_char is not None:
+            buf.append(ch)
+            if ch == quote_char:
+                if i + 1 < n and sql[i + 1] == quote_char:
+                    buf.append(sql[i + 1])
+                    i += 2
+                    continue
+                segments.append((True, "".join(buf)))
+                buf = []
+                quote_char = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            if buf:
+                segments.append((False, "".join(buf)))
+                buf = []
+            quote_char = ch
+            buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        segments.append((quote_char is not None, "".join(buf)))
+    return segments
+
+
+def _normalize_sql_whitespace_outside_quotes(name: str) -> str:
+    """Collapse runs of whitespace outside quoted segments while preserving quoted literals verbatim."""
+    parts: list[str] = []
+    for is_quoted, seg in _split_sql_quoted_segments(name):
+        if is_quoted:
+            parts.append(seg)
+        else:
+            parts.append(re.sub(r"\s+", " ", seg))
+    return "".join(parts).strip().lower()
+
+
 def _unquote_expr_name(name: str) -> str:
-    """Return lowercased, whitespace-normalized expression name with ``"`` and `` ` `` stripped."""
-    stripped = name.replace('"', "").replace("`", "")
-    return " ".join(stripped.strip().split()).lower()
+    """Return lowercased expression name with identifier quotes stripped and whitespace normalized outside quotes."""
+    parts: list[str] = []
+    for is_quoted, seg in _split_sql_quoted_segments(name):
+        if is_quoted:
+            if seg.startswith("'") and seg.endswith("'"):
+                parts.append(seg)
+            else:
+                parts.append(seg.replace('"', "").replace("`", ""))
+        else:
+            parts.append(re.sub(r"\s+", " ", seg.replace('"', "").replace("`", "")))
+    return "".join(parts).strip().lower()
 
 
 def _unquote_compact_expr_name(name: str) -> str:
@@ -930,7 +985,7 @@ def _expr_name_variants(name: str) -> tuple[str, ...]:
     """Return normalized lookup variants for an unaliased expression name."""
     variants: list[str] = []
     for cand in (
-        " ".join(name.strip().split()).lower(),
+        _normalize_sql_whitespace_outside_quotes(name),
         _compact_identifier(name),
         _unquote_expr_name(name),
         _unquote_compact_expr_name(name),
@@ -1097,53 +1152,39 @@ _DUCKDB_DECIMAL_SPACE_RE = re.compile(
 _DUCKDB_FILTER_SPACE_RE = re.compile(r"\bFILTER\s*\(", flags=re.IGNORECASE)
 
 
-def _split_sql_quoted_segments(sql: str) -> list[tuple[bool, str]]:
-    """Split ``sql`` into ``(is_quoted, text)`` segments so rewrites never touch string literals."""
-    segments: list[tuple[bool, str]] = []
-    buf: list[str] = []
-    quote_char: str | None = None
-    i = 0
-    n = len(sql)
-    while i < n:
-        ch = sql[i]
-        if quote_char is not None:
-            buf.append(ch)
-            if ch == quote_char:
-                if i + 1 < n and sql[i + 1] == quote_char:
-                    buf.append(sql[i + 1])
-                    i += 2
-                    continue
-                segments.append((True, "".join(buf)))
-                buf = []
-                quote_char = None
-            i += 1
-            continue
-        if ch in ("'", '"', "`"):
-            if buf:
-                segments.append((False, "".join(buf)))
-                buf = []
-            quote_char = ch
-            buf.append(ch)
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    if buf:
-        segments.append((quote_char is not None, "".join(buf)))
-    return segments
-
-
 def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
-    """Return an AST copy rewritten for DuckDB canonical unaliased expression naming.
+    """Return an AST copy rewritten bottom-up for DuckDB canonical unaliased expression naming.
 
     - Rewrites ``COUNT(*)`` / ``COUNT()`` to ``count_star()`` outside window functions and
       to ``COUNT()`` inside ``OVER (...)`` windows, without ever touching string literals.
-    - Unwraps redundant parentheses around columns/literals/calls/casts inside ``CAST`` /
-      ``TRY_CAST`` (e.g. ``(id)::int`` -> ``CAST(id AS INT)``).
+    - Unwraps redundant parentheses around columns/literals/calls/casts (e.g. ``(id)::int``).
+    - Parenthesizes nested binary expressions bottom-up (e.g. ``((id + 1) > 0)``).
     """
     cloned = node.copy()
 
-    def _transform(cur: exp.Expression) -> exp.Expression:
+    def _rewrite(cur: exp.Expression, *, in_window_target: bool = False) -> exp.Expression:
+        for arg_key, arg_val in list(cur.args.items()):
+            child_in_window = (isinstance(cur, exp.Window) and arg_key == "this") or (
+                in_window_target and isinstance(cur, exp.Filter) and arg_key == "this"
+            )
+            if isinstance(arg_val, exp.Expression):
+                new_child = _rewrite(arg_val, in_window_target=child_in_window)
+                if new_child is not arg_val:
+                    cur.set(arg_key, new_child)
+            elif isinstance(arg_val, list):
+                new_list = []
+                changed = False
+                for item in arg_val:
+                    if isinstance(item, exp.Expression):
+                        new_item = _rewrite(item, in_window_target=False)
+                        if new_item is not item:
+                            changed = True
+                        new_list.append(new_item)
+                    else:
+                        new_list.append(item)
+                if changed:
+                    cur.set(arg_key, new_list)
+
         if isinstance(cur, exp.Paren):
             inner = cur.this
             while isinstance(inner, exp.Paren) and inner.this is not None:
@@ -1154,18 +1195,14 @@ def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
             ):
                 return inner
         if isinstance(cur, exp.Count) and (cur.this is None or isinstance(cur.this, exp.Star)):
-            parent = cur.parent
-            in_window = isinstance(parent, exp.Window) or (
-                isinstance(parent, exp.Filter) and isinstance(parent.parent, exp.Window)
-            )
-            if in_window:
+            if in_window_target:
                 return exp.Count()
             return exp.Anonymous(this="count_star", expressions=[])
         if isinstance(cur, exp.Binary) and not isinstance(cur.parent, exp.Paren):
             return exp.Paren(this=cur)
         return cur
 
-    return cloned.transform(_transform, copy=False)
+    return _rewrite(cloned)
 
 
 def _canonicalize_duckdb_expr_name(form: str) -> str:
@@ -1208,7 +1245,7 @@ def _unaliased_expr_name_groups(
     seen: set[str] = set()
 
     def _add_to(target: list[str], target_seen: set[str], name: str) -> None:
-        norm = " ".join(name.strip().split()).lower()
+        norm = _normalize_sql_whitespace_outside_quotes(name)
         if norm and norm not in target_seen:
             target_seen.add(norm)
             target.append(norm)
@@ -1218,9 +1255,9 @@ def _unaliased_expr_name_groups(
             target.append(compact)
 
     def _add_primary(name: str) -> None:
-        # Preserve exact whitespace in `primary` so distinct aliases like
-        # `"replace(email,'a','o')"` are not conflated with `replace(email, 'a', 'o')`.
-        norm = " ".join(name.strip().split()).lower()
+        # Preserve exact whitespace inside quoted literals and exact spacing outside so
+        # distinct aliases like `"replace(email,'a','o')"` or `concat('a  b', id)` stay distinct.
+        norm = _normalize_sql_whitespace_outside_quotes(name)
         if norm and norm not in primary_seen:
             primary_seen.add(norm)
             primary.append(norm)
@@ -1280,7 +1317,7 @@ def _unaliased_expr_name_groups(
 
         for form in expanded_forms:
             _add_primary(form)
-            stripped = " ".join(form.strip().split())
+            stripped = _normalize_sql_whitespace_outside_quotes(form)
             if stripped and not (stripped.startswith("(") and stripped.endswith(")")):
                 _add_primary(f"({stripped})")
         return expanded_forms
@@ -2359,7 +2396,10 @@ class _PiiAnalyzer:
                                 direct_origins=list(child_slot.direct_origins),
                                 wildcard_origins=list(child_slot.wildcard_origins),
                                 is_wildcard=False,
-                                fixed_width=not collapse_join_columns,
+                                fixed_width=(
+                                    (not collapse_join_columns)
+                                    and not (out_name is None and source_excluded)
+                                ),
                                 generated_names=child_slot.generated_names,
                                 quoted=(
                                     False
