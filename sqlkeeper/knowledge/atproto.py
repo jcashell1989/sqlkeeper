@@ -1784,6 +1784,41 @@ def _state_key(
     )
 
 
+def _parse_state_key(key: str) -> tuple[str, str, str, str | None, str] | None:
+    """Parse a canonical v2 composite sync state key into ``(pds_url, did, collection, space, rkey)``."""
+    if not isinstance(key, str) or not key:
+        return None
+    try:
+        parsed = json.loads(key)
+    except Exception:
+        return None
+    if not isinstance(parsed, list) or len(parsed) != 5:
+        return None
+    k_pds, k_did, k_col, k_space, k_rkey = parsed
+    if not (
+        isinstance(k_pds, str)
+        and k_pds
+        and isinstance(k_did, str)
+        and k_did
+        and isinstance(k_col, str)
+        and k_col
+        and isinstance(k_space, str)
+        and isinstance(k_rkey, str)
+        and k_rkey
+    ):
+        return None
+    norm_space = k_space or None
+    if key != _state_key(
+        pds_url=k_pds,
+        did=k_did,
+        collection=k_col,
+        space=norm_space,
+        rkey=k_rkey,
+    ):
+        return None
+    return k_pds, k_did, k_col, norm_space, k_rkey
+
+
 def _assert_no_symlink_components(path: Path, *, stop_at: Path) -> None:
     """Reject symlinks on ``stop_at`` and any path component from ``stop_at`` down to ``path``."""
     _assert_no_symlink_path(stop_at, label="knowledge_dir")
@@ -2416,31 +2451,37 @@ class AtprotoKnowledgeBackend:
         self,
         pmeta: dict[str, Any],
         *,
+        key_identity: tuple[str, str, str, str | None, str] | None = None,
         skip_rel: str = "",
         report: SyncReport | None = None,
         handled_paths: set[Path] | None = None,
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, list[str]]:
         """Unlink both the primary cached file and any pending ``stale_filepaths`` for ``pmeta``.
 
-        Every manifest path is validated against ``pmeta``'s ``(pds_url, authority,
-        collection, space, rkey)`` identity before unlinking so a corrupted manifest can
-        never delete a cached file belonging to another space or record.
+        Every manifest path is validated against the canonical ``(pds_url, authority,
+        collection, space, rkey)`` identity (preferring ``key_identity`` parsed from the
+        manifest key when available) before unlinking so a corrupted manifest can never
+        delete a cached file belonging to another space or record.
 
-        Returns ``(all_ok, primary_valid)`` where ``all_ok`` is ``True`` only when every
-        valid tracked file for this entry has been removed (or skipped via ``skip_rel``),
-        and ``primary_valid`` is ``True`` iff the primary ``filepath`` passed identity
-        validation. Files whose ``unlink()`` fails with ``OSError`` stay tracked on
-        ``pmeta`` so a later pull/sync cleans them up once permissions recover.
+        Returns ``(all_ok, primary_valid, fallback_unlinked)`` where ``all_ok`` is ``True``
+        only when every valid tracked file for this entry has been removed (or skipped via
+        ``skip_rel``), ``primary_valid`` is ``True`` iff the primary ``filepath`` passed
+        identity validation, and ``fallback_unlinked`` lists any relative paths removed via
+        in-scope rkey scan when the manifest ``filepath`` was missing or out-of-scope.
         """
-        p_url = pmeta.get("pds_url")
-        p_auth = pmeta.get("authority")
-        p_col = pmeta.get("collection")
-        p_rkey = pmeta.get("rkey")
-        p_space = pmeta.get("space")
+        if key_identity is not None:
+            p_url, p_auth, p_col, p_space, p_rkey = key_identity
+        else:
+            p_url = pmeta.get("pds_url")
+            p_auth = pmeta.get("authority")
+            p_col = pmeta.get("collection")
+            p_rkey = pmeta.get("rkey")
+            p_space = pmeta.get("space")
 
         primary_rel = str(pmeta.get("filepath", ""))
         primary_ok = True
         primary_valid = False
+        fallback_unlinked: list[str] = []
         if primary_rel and primary_rel != skip_rel:
             try:
                 resolved_cached = self._validate_cached_path_for_record(
@@ -2471,15 +2512,102 @@ class AtprotoKnowledgeBackend:
                     handled_paths.add(self.root / primary_rel)
                     handled_paths.add(resolved_cached)
                 try:
-                    if resolved_cached.exists():
-                        resolved_cached.unlink()
-                        self._store._invalidate_path(resolved_cached)
+                    resolved_cached.unlink()
+                except FileNotFoundError:
+                    pass
                 except OSError as exc:
                     primary_ok = False
                     err_msg = f"Failed to remove cached remote file '{primary_rel}': {exc}"
                     if report is not None:
                         report.errors.append(err_msg)
                     logger.warning("{}", err_msg)
+                else:
+                    self._store._invalidate_path(resolved_cached)
+
+        # If the manifest entry's primary filepath was missing or corrupted out-of-scope
+        # (e.g. during a cross-space move), check the record's own scope directory for
+        # <domain>/<expected_rkey>.md so its real cached file is cleaned up without
+        # touching unrelated spaces or sibling records.
+        if (
+            primary_ok
+            and not primary_valid
+            and key_identity is not None
+            and isinstance(p_url, str)
+            and isinstance(p_auth, str)
+            and isinstance(p_col, str)
+            and isinstance(p_rkey, str)
+        ):
+            expected_filename = f"{_safe_fs_slug(p_rkey, max_len=80, prefix='rec')}.md"
+            expected_scope_dir = self._remote_cache_scope_dir(
+                pds_url=p_url,
+                repo_did=p_auth,
+                collection=p_col,
+                space=p_space,
+            )
+            try:
+                _assert_no_symlink_components(expected_scope_dir, stop_at=self.root)
+                resolved_scope = _ensure_within(expected_scope_dir, self.remotes_dir)
+                try:
+                    os.lstat(resolved_scope)
+                    scope_exists = True
+                except (FileNotFoundError, NotADirectoryError):
+                    scope_exists = False
+                if scope_exists:
+                    with os.scandir(resolved_scope) as domain_entries:
+                        for dom_entry in domain_entries:
+                            if not dom_entry.is_dir(follow_symlinks=False):
+                                continue
+                            cand_path = Path(dom_entry.path) / expected_filename
+                            cand_rel = cand_path.relative_to(self.root).as_posix()
+                            if cand_rel == skip_rel:
+                                continue
+                            try:
+                                cand_resolved = self._validate_cached_path_for_record(
+                                    cand_rel,
+                                    pds_url=p_url,
+                                    repo_did=p_auth,
+                                    collection=p_col,
+                                    rkey=p_rkey,
+                                    space=p_space,
+                                )
+                            except ValueError:
+                                continue
+                            except OSError as exc:
+                                primary_ok = False
+                                err_msg = (
+                                    f"Failed to remove cached remote file '{cand_rel}': {exc}"
+                                )
+                                if report is not None:
+                                    report.errors.append(err_msg)
+                                logger.warning("{}", err_msg)
+                                continue
+                            try:
+                                cand_resolved.unlink()
+                            except FileNotFoundError:
+                                pass
+                            except OSError as exc:
+                                primary_ok = False
+                                err_msg = (
+                                    f"Failed to remove cached remote file '{cand_rel}': {exc}"
+                                )
+                                if report is not None:
+                                    report.errors.append(err_msg)
+                                logger.warning("{}", err_msg)
+                            else:
+                                self._store._invalidate_path(cand_resolved)
+                                fallback_unlinked.append(cand_rel)
+                                if handled_paths is not None:
+                                    handled_paths.add(cand_resolved)
+            except ValueError:
+                pass
+            except OSError as exc:
+                primary_ok = False
+                err_msg = (
+                    f"Failed to inspect cached scope directory '{expected_scope_dir}': {exc}"
+                )
+                if report is not None:
+                    report.errors.append(err_msg)
+                logger.warning("{}", err_msg)
 
         prior_stale = (
             list(pmeta.get("stale_filepaths", []))
@@ -2520,15 +2648,17 @@ class AtprotoKnowledgeBackend:
                 handled_paths.add(self.root / stale_str)
                 handled_paths.add(stale_resolved)
             try:
-                if stale_resolved.exists():
-                    stale_resolved.unlink()
-                    self._store._invalidate_path(stale_resolved)
+                stale_resolved.unlink()
+            except FileNotFoundError:
+                pass
             except OSError as exc:
                 remaining_stale.append(stale_str)
                 err_msg = f"Failed to remove superseded cached file '{stale_str}': {exc}"
                 if report is not None:
                     report.errors.append(err_msg)
                 logger.warning("{}", err_msg)
+            else:
+                self._store._invalidate_path(stale_resolved)
 
         if remaining_stale:
             pmeta["stale_filepaths"] = remaining_stale
@@ -2537,7 +2667,7 @@ class AtprotoKnowledgeBackend:
         else:
             pmeta.pop("stale_filepaths", None)
 
-        return (primary_ok and not remaining_stale), primary_valid
+        return (primary_ok and not remaining_stale), primary_valid, fallback_unlinked
 
     def _remove_cached_remote_record(
         self,
@@ -2561,16 +2691,21 @@ class AtprotoKnowledgeBackend:
         handled_paths: set[Path] = set()
 
         for pkey, pmeta in list(pulled_state.items()):
-            if not self._is_valid_pulled_state_entry(pkey, pmeta):
+            if not isinstance(pmeta, dict):
                 continue
+            parsed_key = _parse_state_key(pkey)
+            if parsed_key is None:
+                continue
+            k_pds, k_did, k_col, _k_space, k_rkey = parsed_key
             if (
-                pmeta.get("pds_url") == pds_url
-                and pmeta.get("authority") == repo_did
-                and pmeta.get("collection") == collection
-                and str(pmeta.get("rkey", "")) == rkey
+                k_pds == pds_url
+                and k_did == repo_did
+                and k_col == collection
+                and k_rkey == rkey
             ):
-                removed_ok, _ = self._unlink_pulled_state_entry(
+                removed_ok, _, _ = self._unlink_pulled_state_entry(
                     pmeta,
+                    key_identity=parsed_key,
                     report=report,
                     handled_paths=handled_paths,
                 )
@@ -2591,12 +2726,24 @@ class AtprotoKnowledgeBackend:
                 )
             except ValueError:
                 derived_path = None
+            except OSError as exc:
+                derived_path = None
+                all_ok = False
+                err_msg = (
+                    f"Failed to remove cached remote file for '{repo_did}/{rkey}': {exc}"
+                )
+                if report is not None:
+                    report.errors.append(err_msg)
+                logger.warning("{}", err_msg)
             if derived_path is not None and derived_path not in handled_paths:
                 try:
                     _assert_no_symlink_components(derived_path, stop_at=self.root)
                     resolved_cached = _ensure_within(derived_path, self.remotes_dir)
-                    if resolved_cached.exists():
+                    try:
                         resolved_cached.unlink()
+                    except FileNotFoundError:
+                        pass
+                    else:
                         self._store._invalidate_path(resolved_cached)
                 except (ValueError, OSError) as exc:
                     all_ok = False
@@ -4151,15 +4298,27 @@ class AtprotoKnowledgeBackend:
                     continue
 
                 seen_pulled_keys_for_did.add(skey)
-                dest = self._remote_cache_path(
-                    pds_url=pds_url,
-                    repo_did=uri_did,
-                    collection=collection,
-                    domain=safe_domain,
-                    rkey=rkey,
-                    space=record_space,
-                )
-                seen_dest_paths_for_did.add(dest.resolve())
+                try:
+                    dest = self._remote_cache_path(
+                        pds_url=pds_url,
+                        repo_did=uri_did,
+                        collection=collection,
+                        domain=safe_domain,
+                        rkey=rkey,
+                        space=record_space,
+                    )
+                    dest_resolved = dest.resolve()
+                    try:
+                        os.lstat(dest_resolved)
+                        dest_exists = True
+                    except (FileNotFoundError, NotADirectoryError):
+                        dest_exists = False
+                except OSError as exc:
+                    err_msg = f"Failed to access cached remote path for '{raw_uri}': {exc}"
+                    report.errors.append(err_msg)
+                    logger.warning("{}", err_msg)
+                    continue
+                seen_dest_paths_for_did.add(dest_resolved)
                 rel_dest = dest.relative_to(self.root).as_posix()
                 prev_pulled = pulled_state.get(skey)
 
@@ -4203,9 +4362,9 @@ class AtprotoKnowledgeBackend:
                             logger.warning("{}", err_msg)
                             continue
                         try:
-                            if stale_resolved.exists():
-                                stale_resolved.unlink()
-                                self._store._invalidate_path(stale_resolved)
+                            stale_resolved.unlink()
+                        except FileNotFoundError:
+                            pass
                         except OSError as exc:
                             remaining_stale_paths.append(stale_str)
                             err_msg = (
@@ -4213,6 +4372,8 @@ class AtprotoKnowledgeBackend:
                             )
                             report.errors.append(err_msg)
                             logger.warning("{}", err_msg)
+                        else:
+                            self._store._invalidate_path(stale_resolved)
                     if isinstance(prev_pulled, dict):
                         if remaining_stale_paths:
                             prev_pulled["stale_filepaths"] = remaining_stale_paths
@@ -4220,21 +4381,25 @@ class AtprotoKnowledgeBackend:
                             prev_pulled.pop("stale_filepaths", None)
 
                     # Also clean up any superseded pulled_state entry for the same
-                    # (pds_url, did, collection, rkey) in a different space (even on retry!),
-                    # including any pending stale_filepaths recorded on that entry.
+                    # (pds_url, did, collection, rkey) in a different space (even on retry
+                    # or if metadata fields inside the old entry were corrupted!),
+                    # validating paths strictly against the canonical manifest key.
                     for old_pkey, old_pmeta in list(pulled_state.items()):
-                        if old_pkey == skey or not self._is_valid_pulled_state_entry(
-                            old_pkey, old_pmeta
-                        ):
+                        if old_pkey == skey or not isinstance(old_pmeta, dict):
                             continue
+                        parsed_old = _parse_state_key(old_pkey)
+                        if parsed_old is None:
+                            continue
+                        old_pds, old_did, old_col, _old_space, old_rkey = parsed_old
                         if (
-                            old_pmeta.get("pds_url") == pds_url
-                            and old_pmeta.get("authority") == uri_did
-                            and old_pmeta.get("collection") == collection
-                            and str(old_pmeta.get("rkey", "")) == rkey
+                            old_pds == pds_url
+                            and old_did == uri_did
+                            and old_col == collection
+                            and old_rkey == rkey
                         ):
-                            removed_ok, _ = self._unlink_pulled_state_entry(
+                            removed_ok, _, _ = self._unlink_pulled_state_entry(
                                 old_pmeta,
+                                key_identity=parsed_old,
                                 skip_rel=rel_dest,
                                 report=report,
                             )
@@ -4247,7 +4412,7 @@ class AtprotoKnowledgeBackend:
                     and not prev_pulled.get("write_pending")
                     and prev_pulled.get("content_hash") == remote_hash
                     and prev_pulled.get("filepath") == rel_dest
-                    and dest.exists()
+                    and dest_exists
                 ):
                     report.skipped.append(
                         SyncItem(
@@ -4264,7 +4429,7 @@ class AtprotoKnowledgeBackend:
                     )
                     continue
 
-                is_update = isinstance(prev_pulled, dict) or dest.exists()
+                is_update = isinstance(prev_pulled, dict) or dest_exists
                 if dry_run:
                     report.pulled.append(
                         SyncItem(
@@ -4312,15 +4477,17 @@ class AtprotoKnowledgeBackend:
                         logger.warning("{}", err_msg)
                     else:
                         try:
-                            if old_resolved.exists():
-                                old_resolved.unlink()
-                                self._store._invalidate_path(old_resolved)
+                            old_resolved.unlink()
+                        except FileNotFoundError:
+                            pass
                         except OSError as exc:
                             if old_rel not in remaining_stale_paths:
                                 remaining_stale_paths.append(old_rel)
                             err_msg = f"Failed to remove superseded cached file '{old_rel}': {exc}"
                             report.errors.append(err_msg)
                             logger.warning("{}", err_msg)
+                        else:
+                            self._store._invalidate_path(old_resolved)
 
                 new_pulled_entry: dict[str, Any] = {
                     "uri": raw_uri,
@@ -4396,23 +4563,51 @@ class AtprotoKnowledgeBackend:
             complete_listing_dids.add(target_did)
 
             for cached_key, meta in list(pulled_state.items()):
-                if not self._is_valid_pulled_state_entry(cached_key, meta):
+                parsed_key = _parse_state_key(cached_key)
+                if parsed_key is None:
+                    # Unparseable manifest key: never touch entries whose metadata
+                    # explicitly names another DID or space.
+                    if isinstance(meta, dict):
+                        m_pds = meta.get("pds_url")
+                        m_did = meta.get("authority")
+                        m_col = meta.get("collection")
+                        m_space = meta.get("space") or None
+                        if isinstance(m_pds, str) and m_pds and m_pds != pds_url:
+                            continue
+                        if isinstance(m_did, str) and m_did and m_did != target_did:
+                            continue
+                        if isinstance(m_col, str) and m_col and m_col != collection:
+                            continue
+                        if (
+                            effective_scope.space
+                            and isinstance(m_space, str)
+                            and m_space != effective_scope.space
+                        ):
+                            continue
                     if not dry_run:
                         warn_msg = (
                             f"Dropping corrupted pulled manifest entry '{cached_key}' "
-                            "with missing or inconsistent record identity."
+                            "with invalid manifest key."
                         )
                         report.warnings.append(warn_msg)
                         logger.warning("{}", warn_msg)
                         del pulled_state[cached_key]
                     continue
-                if (
-                    meta.get("pds_url") != pds_url
-                    or meta.get("authority") != target_did
-                    or meta.get("collection") != collection
-                ):
+
+                k_pds, k_did, k_col, k_space, k_rkey = parsed_key
+                if k_pds != pds_url or k_did != target_did or k_col != collection:
                     continue
-                if effective_scope.space and (meta.get("space") or None) != effective_scope.space:
+                if effective_scope.space and k_space != effective_scope.space:
+                    continue
+                if not isinstance(meta, dict):
+                    if not dry_run:
+                        warn_msg = (
+                            f"Dropping corrupted pulled manifest entry '{cached_key}' "
+                            "with non-object metadata."
+                        )
+                        report.warnings.append(warn_msg)
+                        logger.warning("{}", warn_msg)
+                        del pulled_state[cached_key]
                     continue
                 if cached_key in seen_pulled_keys_for_did:
                     continue
@@ -4422,11 +4617,11 @@ class AtprotoKnowledgeBackend:
                     try:
                         self._validate_cached_path_for_record(
                             rel_cached,
-                            pds_url=str(meta["pds_url"]),
-                            repo_did=str(meta["authority"]),
-                            collection=str(meta["collection"]),
-                            rkey=str(meta["rkey"]),
-                            space=meta.get("space"),
+                            pds_url=k_pds,
+                            repo_did=k_did,
+                            collection=k_col,
+                            rkey=k_rkey,
+                            space=k_space,
                         )
                     except ValueError as exc:
                         warn_msg = (
@@ -4446,10 +4641,10 @@ class AtprotoKnowledgeBackend:
                         continue
                     report.deleted.append(
                         SyncItem(
-                            rkey=str(meta.get("rkey", "")),
+                            rkey=k_rkey,
                             uri=cached_uri,
                             authority=target_did,
-                            space=meta.get("space"),
+                            space=k_space,
                             domain=str(meta.get("domain", "")),
                             title=str(meta.get("title", "")),
                             filepath=rel_cached,
@@ -4457,23 +4652,41 @@ class AtprotoKnowledgeBackend:
                         )
                     )
                     continue
-                removed_ok, primary_valid = self._unlink_pulled_state_entry(meta, report=report)
+                removed_ok, primary_valid, fallback_unlinked = self._unlink_pulled_state_entry(
+                    meta,
+                    key_identity=parsed_key,
+                    report=report,
+                )
                 if not removed_ok:
                     continue
                 del pulled_state[cached_key]
                 if primary_valid:
                     report.deleted.append(
                         SyncItem(
-                            rkey=str(meta.get("rkey", "")),
+                            rkey=k_rkey,
                             uri=cached_uri,
                             authority=target_did,
-                            space=meta.get("space"),
+                            space=k_space,
                             domain=str(meta.get("domain", "")),
                             title=str(meta.get("title", "")),
                             filepath=rel_cached,
                             action="deleted",
                         )
                     )
+                else:
+                    for fb_rel in fallback_unlinked:
+                        report.deleted.append(
+                            SyncItem(
+                                rkey=k_rkey,
+                                uri=cached_uri,
+                                authority=target_did,
+                                space=k_space,
+                                domain=Path(fb_rel).parent.name,
+                                title=str(meta.get("title", "")),
+                                filepath=fb_rel,
+                                action="deleted",
+                            )
+                        )
 
             # Reconcile on-disk cache subtree for (pds_url, target_did, collection[, space])
             # so any orphaned `.md` files left behind by a previous crash or failed manifest
@@ -4488,7 +4701,12 @@ class AtprotoKnowledgeBackend:
                 resolved_scope_dir: Path | None = None
                 try:
                     _assert_no_symlink_components(scope_cache_dir, stop_at=self.root)
-                    if scope_cache_dir.exists():
+                    try:
+                        os.lstat(scope_cache_dir)
+                        scope_exists = True
+                    except (FileNotFoundError, NotADirectoryError):
+                        scope_exists = False
+                    if scope_exists:
                         resolved_scope_dir = _ensure_within(scope_cache_dir, self.remotes_dir)
                 except ValueError as exc:
                     warn_msg = (
@@ -4508,21 +4726,20 @@ class AtprotoKnowledgeBackend:
                 if resolved_scope_dir is not None:
                     # Protect ONLY valid manifest entries belonging to this target scope
                     # (e.g. entries whose unlink failed this run); corrupted manifest
-                    # entries missing required identity fields or pointing out of scope
-                    # must NOT shield orphans.
+                    # entries belonging to THIS scope must NOT shield orphans, while
+                    # entries belonging to other DIDs/spaces are left untouched.
                     tracked_pending_paths: set[Path] = set()
                     for pkey, pmeta in list(pulled_state.items()):
-                        if not self._is_valid_pulled_state_entry(pkey, pmeta):
-                            del pulled_state[pkey]
+                        parsed_pk = _parse_state_key(pkey)
+                        if parsed_pk is None:
                             continue
-                        p_url = pmeta["pds_url"]
-                        p_auth = pmeta["authority"]
-                        p_col = pmeta["collection"]
-                        p_rkey = pmeta["rkey"]
-                        p_space = pmeta.get("space")
+                        p_url, p_auth, p_col, p_space, p_rkey = parsed_pk
                         if p_url != pds_url or p_auth != target_did or p_col != collection:
                             continue
-                        if effective_scope.space and (p_space or None) != effective_scope.space:
+                        if effective_scope.space and p_space != effective_scope.space:
+                            continue
+                        if not self._is_valid_pulled_state_entry(pkey, pmeta):
+                            del pulled_state[pkey]
                             continue
                         fp_rel = str(pmeta.get("filepath", ""))
                         if fp_rel:

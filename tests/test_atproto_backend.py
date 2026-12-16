@@ -5236,3 +5236,242 @@ class TestRound11ReviewRegressions:
         assert len(rules) == 1
         assert rules[0].table == "sales.new_orders"
         b2.close()
+
+
+class TestRound12ReviewRegressions:
+    """Regression tests for round-12 review findings on PR #48."""
+
+    def test_r12_finding2_locked_domain_on_unchanged_sibling_does_not_abort_pull(self, tmp_path):
+        """An unchanged sibling in a chmod-000 domain must not prevent caching other records."""
+        import os
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("chmod 000 does not restrict root")
+
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--rec-a",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Record A",
+                "tables": ["sales.a"],
+                "partition_by": ["dt"],
+                "status": "active",
+                "body": "Stays in sales.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds.seed_record(
+            bob,
+            "sales--rec-z",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Record Z",
+                "tables": ["sales.z"],
+                "partition_by": ["dt"],
+                "status": "active",
+                "body": "Moves to finance.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+
+        kdir = tmp_path / "k_r12_f2"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull()
+        by_rkey = {item.rkey: item.filepath for item in rep1.pulled}
+        sales_z_fp = b1.root / by_rkey["sales--rec-z"]
+        sales_dir = sales_z_fp.parent
+
+        # Move z to finance while leaving a unchanged in sales, then lock sales with 000
+        pds.seed_record(
+            bob,
+            "sales--rec-z",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "finance",
+                "title": "Record Z",
+                "tables": ["finance.z"],
+                "partition_by": ["dt"],
+                "status": "active",
+                "body": "Moved to finance.",
+                "updatedAt": "2026-03-02T00:00:00Z",
+            },
+        )
+        sales_dir.chmod(0o000)
+        try:
+            rep2 = b1.pull()
+            # z MUST be cached in finance despite a's domain directory being locked
+            assert any(item.rkey == "sales--rec-z" and item.domain == "finance" for item in rep2.pulled)
+            fin_z_fp = b1.root / next(
+                item.filepath for item in rep2.pulled if item.rkey == "sales--rec-z"
+            )
+            assert fin_z_fp.exists()
+            assert len(rep2.errors) >= 1
+        finally:
+            sales_dir.chmod(0o755)
+
+        # Restoring permissions cleans up z's old sales copy and leaves zero errors
+        rep3 = b1.pull()
+        assert rep3.errors == []
+        assert not sales_z_fp.exists()
+        assert fin_z_fp.exists()
+        b1.close()
+
+    def test_r12_finding3_prune_remote_cache_permission_error_persists_remote_delete(
+        self, tmp_path
+    ):
+        """A locked cache domain during prune_remote must still persist the remote deletion."""
+        import os
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("chmod 000 does not restrict root")
+
+        did = "did:plc:alice123456"
+        pds = MockPdsServer(valid_password="app-pw-r12", handle_to_did={"alice.test": did})
+        kdir = tmp_path / "k_r12_f3"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=did,
+            handle="alice.test",
+            app_password="app-pw-r12",
+            allowed_dids=[did],
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        entry = b1.save_active(
+            title="Prunable Rule",
+            domain="sales",
+            entry_type="gotcha",
+            content="Will be deleted locally and pruned.",
+            tables=["sales.prunable"],
+            partition_by=["dt"],
+        )
+        local_fp = Path(entry)
+        rep_push = b1.push(allow_public=True)
+        assert len(rep_push.pushed) == 1
+        rkey = rep_push.pushed[0].rkey
+
+        # Remove local file, then pull cached copy so remotes/ holds a copy
+        local_fp.unlink()
+        rep_pull = b1.pull()
+        assert len(rep_pull.pulled) == 1
+        cached_fp = b1.root / rep_pull.pulled[0].filepath
+        cached_domain_dir = cached_fp.parent
+
+        # Lock cached domain directory, then push with prune_remote=True
+        cached_domain_dir.chmod(0o000)
+        try:
+            rep_prune = b1.push(allow_public=True, prune_remote=True)
+            # Remote delete succeeded and was persisted without aborting
+            assert rkey not in pds.repos.get((did, LEXICON_ID), {})
+            assert any(item.rkey == rkey and item.action == "deleted" for item in rep_prune.deleted)
+            assert any("Failed to remove cached remote file" in e for e in rep_prune.errors)
+        finally:
+            cached_domain_dir.chmod(0o755)
+
+        # Retrying push + pull after restoring permissions produces NO InvalidSwap and removes cache
+        rep_retry_push = b1.push(allow_public=True, prune_remote=True)
+        assert rep_retry_push.errors == []
+        rep_retry_pull = b1.pull()
+        assert rep_retry_pull.errors == []
+        assert not cached_fp.exists()
+        assert b1.get_table_rules() == []
+        b1.close()
+
+    def test_r12_finding4_corrupted_metadata_direct_scoped_move_and_intervening_did_pull(
+        self, tmp_path
+    ):
+        """Corrupted rkey metadata must not survive a direct scoped move or unrelated DID pull."""
+        alice = "did:plc:alice111111"
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            alice,
+            "sales--alice-rule",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Alice Rule",
+                "tables": ["sales.alice_orders"],
+                "partition_by": ["alice_dt"],
+                "status": "active",
+                "body": "Unrelated DID.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds.seed_record(
+            bob,
+            "sales--direct-move",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Direct Move Rule",
+                "tables": ["sales.alpha_orders"],
+                "partition_by": ["alpha_dt"],
+                "space": "alpha",
+                "status": "active",
+                "body": "Alpha rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+
+        kdir = tmp_path / "k_r12_f4"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[alice, bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull(dids=[bob], space="alpha")
+        assert len(rep1.pulled) == 1
+        alpha_fp = b1.root / rep1.pulled[0].filepath
+        b1.close()
+
+        # Corrupt Bob's Alpha manifest metadata `rkey`
+        state_path = kdir / "_sync" / "atproto_state.json"
+        raw_state = json.loads(state_path.read_text())
+        for meta in raw_state["pulled"].values():
+            meta["rkey"] = "sales--corrupted-rkey"
+        state_path.write_text(json.dumps(raw_state))
+
+        # Intervening pull of an unrelated DID (Alice) MUST NOT discard Bob's Alpha manifest entry
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep_alice = b2.pull(dids=[alice])
+        assert rep_alice.errors == []
+
+        # Move Bob's record directly from Alpha to Beta WITHOUT pulling Alpha first, then pull Beta
+        pds.seed_record(
+            bob,
+            "sales--direct-move",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Direct Move Rule",
+                "tables": ["sales.beta_orders"],
+                "partition_by": ["beta_dt"],
+                "space": "beta",
+                "status": "active",
+                "body": "Beta rule.",
+                "updatedAt": "2026-03-02T00:00:00Z",
+            },
+        )
+        rep_b1 = b2.pull(dids=[bob], space="beta")
+        rep_b2 = b2.pull(dids=[bob], space="beta")
+        assert rep_b1.errors == []
+        assert rep_b2.errors == []
+        assert not alpha_fp.exists()
+        bob_rules = [r for r in b2.get_table_rules() if r.table != "sales.alice_orders"]
+        assert len(bob_rules) == 1
+        assert bob_rules[0].table == "sales.beta_orders"
+        b2.close()

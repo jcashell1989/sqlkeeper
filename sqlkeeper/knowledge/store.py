@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import stat
 import threading
 import urllib.parse
 from dataclasses import dataclass, field
@@ -120,7 +121,11 @@ def _assert_no_symlink_path(path: Path, *, label: str = "knowledge path") -> Non
 
 def _assert_no_symlink_inside(path: Path, *, root: Path, label: str = "knowledge store") -> None:
     """Reject symlinks on ``root`` or any component from ``root`` down to ``path``."""
-    if root.is_symlink():
+    try:
+        root_st = os.lstat(root)
+    except (FileNotFoundError, NotADirectoryError):
+        root_st = None
+    if root_st is not None and stat.S_ISLNK(root_st.st_mode):
         raise ValueError(f"Refusing to access symlinked {label}: {root}")
     base = root.resolve()
     try:
@@ -130,7 +135,11 @@ def _assert_no_symlink_inside(path: Path, *, root: Path, label: str = "knowledge
     current = base
     for part in rel.parts:
         current = current / part
-        if current.is_symlink():
+        try:
+            st = os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            break
+        if stat.S_ISLNK(st.st_mode):
             raise ValueError(f"Refusing to follow symlink inside {label}: {current}")
 
 
