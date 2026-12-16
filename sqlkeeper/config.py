@@ -368,9 +368,20 @@ class Config:
             elif self.trino_host:
                 self.dialect = "trino"
 
-        if not self.repo_root:
+        if self.repo_root is None:
+            self.repo_root = ""
+        if not isinstance(self.repo_root, str):
+            raise TypeError(f"repo_root must be a string (got {type(self.repo_root).__name__}).")
+        if self.knowledge_dir is None:
+            self.knowledge_dir = ""
+        if not isinstance(self.knowledge_dir, str):
+            raise TypeError(
+                f"knowledge_dir must be a string (got {type(self.knowledge_dir).__name__})."
+            )
+
+        if not self.repo_root.strip():
             self.repo_root = str(_find_repo_root())
-        if not self.knowledge_dir:
+        if not self.knowledge_dir.strip():
             self.knowledge_dir = os.path.join(self.repo_root, DEFAULT_KNOWLEDGE_DIRNAME)
 
 
@@ -423,7 +434,7 @@ def load_config(config_path: str | None = None) -> Config:
     # without collapsing `..` or following symlinks so downstream symlink guards see every segment.
     if resolved_config_file is not None:
         if isinstance(data.get("repo_root"), str) and data["repo_root"].strip():
-            yaml_rr = Path(data["repo_root"].strip()).expanduser()
+            yaml_rr = Path(data["repo_root"]).expanduser()
             if not yaml_rr.is_absolute():
                 data["repo_root"] = os.path.join(
                     str(resolved_config_file.parent), str(yaml_rr)
@@ -431,7 +442,7 @@ def load_config(config_path: str | None = None) -> Config:
             else:
                 data["repo_root"] = str(yaml_rr)
         if isinstance(data.get("knowledge_dir"), str) and data["knowledge_dir"].strip():
-            yaml_kdir = Path(data["knowledge_dir"].strip()).expanduser()
+            yaml_kdir = Path(data["knowledge_dir"]).expanduser()
             if not yaml_kdir.is_absolute():
                 data["knowledge_dir"] = os.path.join(
                     str(resolved_config_file.parent), str(yaml_kdir)

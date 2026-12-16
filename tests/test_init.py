@@ -891,3 +891,47 @@ class TestSqlkeeperInitExistingProject:
         merged_fm = yaml.safe_load(cat_path.read_text().split("---", 2)[1])
         assert merged_fm["columns"]["a"] == ["id"]
         assert cat_path.read_text().count("sqlkeeper:seeded_columns:") == 1
+
+    def test_round7_regressions_shared_knowledge_dir_symlink_checks(self, tmp_path, monkeypatch):
+        runner = CliRunner()
+        outside = tmp_path / "outside_r7"
+        outside.mkdir()
+
+        # 1. Empty SQLKEEPER_KNOWLEDGE_DIR + YAML knowledge_dir: safe + symlinked project .sqlkeeper
+        p1 = tmp_path / "proj_empty_env"
+        (p1 / "schema" / "sales").mkdir(parents=True)
+        (p1 / "schema" / "sales" / "orders.sql").write_text("CREATE TABLE sales.orders (id INT);")
+        (p1 / "sqlkeeper.yaml").write_text("knowledge_dir: safe\n")
+        (p1 / ".sqlkeeper").symlink_to(outside)
+        monkeypatch.setenv("SQLKEEPER_KNOWLEDGE_DIR", "")
+        res1 = runner.invoke(cli, ["init", str(p1)])
+        monkeypatch.delenv("SQLKEEPER_KNOWLEDGE_DIR", raising=False)
+        assert res1.exit_code == 1
+        assert "symlink" in res1.output.lower()
+        assert list(outside.iterdir()) == []
+
+        # 2. Whitespace-only YAML knowledge_dir with caller-side symlink of same name
+        caller = tmp_path / "caller_ws"
+        caller.mkdir()
+        (caller / "   ").symlink_to(outside)
+        monkeypatch.chdir(caller)
+        p2 = tmp_path / "proj_ws_yaml"
+        (p2 / "schema" / "sales").mkdir(parents=True)
+        (p2 / "schema" / "sales" / "orders.sql").write_text("CREATE TABLE sales.orders (id INT);")
+        (p2 / "sqlkeeper.yaml").write_text('knowledge_dir: "   "\n')
+        res2 = runner.invoke(cli, ["init", str(p2)])
+        assert res2.exit_code == 0, res2.output
+        assert list(outside.iterdir()) == []
+        assert (p2 / ".sqlkeeper" / "domains" / "sales.md").is_file()
+
+        # 3. Trailing-space env override pointing through a caller-side symlink
+        (caller / "link ").symlink_to(outside)
+        p3 = tmp_path / "proj_trailing_space"
+        (p3 / "schema" / "sales").mkdir(parents=True)
+        (p3 / "schema" / "sales" / "orders.sql").write_text("CREATE TABLE sales.orders (id INT);")
+        monkeypatch.setenv("SQLKEEPER_KNOWLEDGE_DIR", "link ")
+        res3 = runner.invoke(cli, ["init", str(p3)])
+        monkeypatch.delenv("SQLKEEPER_KNOWLEDGE_DIR", raising=False)
+        assert res3.exit_code == 1
+        assert "symlink" in res3.output.lower()
+        assert list(outside.iterdir()) == []

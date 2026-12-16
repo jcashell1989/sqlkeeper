@@ -386,32 +386,19 @@ def _assert_no_symlink_under(base: Path, target: Path, *, label: str) -> None:
             raise ValueError(f"Refusing to initialize through symlinked {label}: {cur}")
 
 
-def _resolve_raw_knowledge_dir(project_root: Path, raw_yaml_cfg: dict) -> Path:
-    """Compute the un-resolved knowledge_dir path honoring SQLKEEPER_KNOWLEDGE_DIR > YAML > repo_root > default."""
-    env_kdir = os.environ.get("SQLKEEPER_KNOWLEDGE_DIR")
-    if env_kdir is not None and env_kdir.strip():
-        return Path(env_kdir.strip()).expanduser()
-    yaml_kdir = raw_yaml_cfg.get("knowledge_dir")
-    if yaml_kdir is not None:
-        if not isinstance(yaml_kdir, str):
-            raise TypeError(
-                f"knowledge_dir in sqlkeeper.yaml must be a string (got {type(yaml_kdir).__name__})."
-            )
-        if yaml_kdir.strip():
-            candidate = Path(yaml_kdir.strip()).expanduser()
-            return candidate if candidate.is_absolute() else Path(os.path.join(str(project_root), str(candidate)))
-    yaml_repo_root = raw_yaml_cfg.get("repo_root")
-    if yaml_repo_root is not None:
-        if not isinstance(yaml_repo_root, str):
-            raise TypeError(
-                f"repo_root in sqlkeeper.yaml must be a string (got {type(yaml_repo_root).__name__})."
-            )
-        if yaml_repo_root.strip():
-            base = Path(yaml_repo_root.strip()).expanduser()
-            if not base.is_absolute():
-                base = Path(os.path.join(str(project_root), str(base)))
-            return base / DEFAULT_KNOWLEDGE_DIRNAME
-    return project_root / DEFAULT_KNOWLEDGE_DIRNAME
+def _validate_knowledge_dir_safety(project_root: Path, knowledge_dir_str: str) -> Path:
+    """Validate symlink safety on the exact knowledge_dir path resolved by ``load_config``."""
+    raw_kdir = Path(knowledge_dir_str).expanduser()
+    _assert_no_symlink_under(project_root, raw_kdir, label="knowledge_dir")
+    raw_domains_dir = raw_kdir / "domains"
+    _assert_no_symlink_under(project_root, raw_domains_dir, label="domains directory")
+    if raw_domains_dir.is_dir():
+        for existing_md in raw_domains_dir.glob("*.md"):
+            if existing_md.is_symlink():
+                raise ValueError(
+                    f"Refusing to initialize with symlinked domain catalog: {existing_md}"
+                )
+    return raw_kdir
 
 
 def init_project(
@@ -431,8 +418,6 @@ def init_project(
     repeat runs, strips inline credentials from DSNs before writing config, and
     reuses the existing DDL/dbt/SQLMesh seeders when local sources are present.
     """
-    from sqlkeeper.config import _load_yaml_dict
-
     if path is not None and config_path is not None:
         raise ValueError(
             "Cannot specify both --config and PATH with `sqlkeeper init`; pass one or the other."
@@ -453,39 +438,22 @@ def init_project(
     if project_root.exists() and not project_root.is_dir():
         raise ValueError(f"Target path is not a directory: {project_root}")
 
+    if target_config.exists() and target_config.is_dir():
+        raise ValueError(f"Config path is a directory, not a file: {target_config}")
+
     # Validate ALL inputs (CLI flags, env vars, existing YAML, symlink safety, explicit source paths)
-    # BEFORE creating or modifying any directories or files on disk.
+    # using the shared load_config() resolution BEFORE creating or writing anything on disk.
     sanitized_dsn, credentials_redacted = sanitize_dsn_for_config(dsn) if dsn else ("", False)
     resolved_dialect = validate_dialect(dialect) if dialect else ""
     if not resolved_dialect and sanitized_dsn:
         inferred = infer_dialect_from_dsn(sanitized_dsn)
         resolved_dialect = validate_dialect(inferred) if inferred else ""
 
-    env_dialect = os.environ.get("SQLKEEPER_DIALECT", "").strip()
-    if env_dialect:
-        validate_dialect(env_dialect)
+    preview_cfg = load_config(str(target_config))
+    if preview_cfg.dialect:
+        validate_dialect(preview_cfg.dialect)
 
-    raw_yaml_cfg: dict = {}
-    if target_config.exists():
-        if target_config.is_dir():
-            raise ValueError(f"Config path is a directory, not a file: {target_config}")
-        raw_yaml_cfg = _load_yaml_dict(target_config)
-        existing_cfg = load_config(str(target_config))
-        if existing_cfg.dialect:
-            validate_dialect(existing_cfg.dialect)
-
-    # Check symlink safety on un-resolved knowledge_dir, domains, and existing catalog files
-    # BEFORE creating or writing any configuration or directories.
-    raw_kdir = _resolve_raw_knowledge_dir(project_root, raw_yaml_cfg)
-    _assert_no_symlink_under(project_root, raw_kdir, label="knowledge_dir")
-    raw_domains_dir = raw_kdir / "domains"
-    _assert_no_symlink_under(project_root, raw_domains_dir, label="domains directory")
-    if raw_domains_dir.is_dir():
-        for existing_md in raw_domains_dir.glob("*.md"):
-            if existing_md.is_symlink():
-                raise ValueError(
-                    f"Refusing to initialize with symlinked domain catalog: {existing_md}"
-                )
+    raw_kdir = _validate_knowledge_dir_safety(project_root, preview_cfg.knowledge_dir)
 
     sources = detect_local_sources(
         project_root,
@@ -505,15 +473,15 @@ def init_project(
         )
         config_created = True
 
-    # Share config/path resolution and env precedence with all other commands
     effective_cfg = load_config(str(target_config))
-    kdir_path = Path(effective_cfg.knowledge_dir).expanduser().resolve()
+    raw_kdir = _validate_knowledge_dir_safety(project_root, effective_cfg.knowledge_dir)
+    kdir_path = raw_kdir.resolve()
 
     knowledge_dir_created = not kdir_path.exists()
     has_existing_knowledge = (kdir_path / "domains").is_dir() and any(
         (kdir_path / "domains").rglob("*.md")
     )
-    KnowledgeStore(str(kdir_path))
+    KnowledgeStore(str(raw_kdir))
 
     effective_dialect = resolved_dialect or effective_cfg.dialect or ""
     if effective_dialect:
@@ -549,18 +517,18 @@ def init_project(
         if sources.schema_dir is not None:
             result.seeded_schema_domains = seed_from_schema(
                 str(sources.schema_dir),
-                str(kdir_path),
+                str(raw_kdir),
                 dialect=seed_dialect,
             )
         if sources.dbt_dir is not None:
             result.seeded_dbt_models = seed_from_dbt(
                 str(sources.dbt_dir),
-                str(kdir_path),
+                str(raw_kdir),
             )
         if sources.sqlmesh_dir is not None:
             result.seeded_sqlmesh_models = seed_from_sqlmesh(
                 str(sources.sqlmesh_dir),
-                str(kdir_path),
+                str(raw_kdir),
                 dialect=seed_dialect,
             )
 
