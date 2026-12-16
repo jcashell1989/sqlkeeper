@@ -659,17 +659,22 @@ def _emit_sql(stmt: exp.Expression, dialect: str | None) -> str:
             # Preserve `SUBSTR(...)` vs `SUBSTRING(...)` spelling across dialects so LIMIT
             # rewriting never breaks outer references to unaliased `substr(...)` columns.
             orig_substring = gen.TRANSFORMS.get(exp.Substring)
+            orig_handler = getattr(gen, "substring_sql", None)
+
+            def _render_substring(self, e: exp.Substring) -> str:
+                if "start" in (e.meta or {}):
+                    return self.func(
+                        "SUBSTR", e.this, e.args.get("start"), e.args.get("length")
+                    )
+                if orig_substring is not None:
+                    return orig_substring(self, e)
+                if orig_handler is not None:
+                    return orig_handler(e)
+                return self.function_fallback_sql(e)
+
             gen.TRANSFORMS = {
                 **gen.TRANSFORMS,
-                exp.Substring: lambda self, e: (
-                    self.func("SUBSTR", e.this, e.args.get("start"), e.args.get("length"))
-                    if "start" in (e.meta or {})
-                    else (
-                        orig_substring(self, e)
-                        if orig_substring is not None
-                        else self.substring_sql(e)
-                    )
-                ),
+                exp.Substring: _render_substring,
             }
         return gen.sql(stmt)
     return stmt.sql(dialect=dialect)

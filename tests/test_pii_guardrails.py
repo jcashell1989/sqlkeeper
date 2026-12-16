@@ -5761,3 +5761,138 @@ class TestCodexRound20PiiFixes:
             a_res_hash = analyze_sql_pii(sql_restricted, pii_config=pii_hash, dialect=dialect)
             hash_res, _, _ = apply_redaction(["é"], [["canary"]], None, a_res_hash, pii_hash)
             assert "canary" not in str(hash_res)
+
+
+class TestCodexRound21PiiFixes:
+    """Regression tests for Codex round-21 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r21_finding1_string_literal_only_and_scientific_notation_in_by_name(self):
+        """String-literal-only expressions, qualified calls, and scientific notation align in BY NAME."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(\'x\' != \'y\')" '
+                "  UNION ALL BY NAME "
+                "  SELECT NOT ('x' = 'y'), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "main.""trim""(\'a\')" '
+                "  UNION ALL BY NAME "
+                "  SELECT TRIM('a'), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id + 100.0)" '
+                "  UNION ALL BY NAME "
+                "  SELECT id + 1e2, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id + 0.01)" '
+                "  UNION ALL BY NAME "
+                "  SELECT id + 1e-2, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "main.date_part(\'year\', CAST(\'2024-01-01\' AS DATE))" '
+                "  UNION ALL BY NAME "
+                "  SELECT EXTRACT(YEAR FROM DATE '2024-01-01'), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "to_days(CAST(trunc(CAST(1 AS DOUBLE)) AS INTEGER))" '
+                "  UNION ALL BY NAME "
+                "  SELECT INTERVAL 1 DAY, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "CASE  WHEN (CAST(\'t\' AS BOOLEAN)) THEN (NULL) ELSE NULL END" '
+                "  UNION ALL BY NAME "
+                "  SELECT CASE WHEN TRUE THEN NULL END, email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r21_finding2_validator_mixed_substr_and_substring_across_dialects(self):
+        """`inject_limit` handles queries containing both `substr(...)` and `substring(...)`."""
+        from sqlkeeper.validator import inject_limit
+
+        for sql in (
+            "SELECT substr('ab', 1), substring('ab', 2)",
+            "SELECT substr('ab', 1, 1), substring('ab' FROM 2 FOR 1)",
+        ):
+            for dialect in (None, "duckdb", "sqlite", "postgres"):
+                rewritten = inject_limit(sql, 10, dialect=dialect)
+                assert "SUBSTR(" in rewritten.upper()
+                assert "SUBSTRING(" in rewritten.upper()
+                assert "LIMIT 10" in rewritten.upper()
+
+    def test_r21_finding3_distinct_literal_arguments_do_not_conflate_in_by_name(self):
+        """`substr(email, 2)` and `substr(email, 1)` stay distinct in BY NAME (no false positive)."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql, col in (
+            (
+                (
+                    'SELECT "substr(email, 2)" FROM ('
+                    '  SELECT 1 AS "substr(email, 2)" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT substr(email, 1) FROM users"
+                    ") z"
+                ),
+                "substr(email, 2)",
+            ),
+            (
+                (
+                    'SELECT "replace(email, \'a\', \'b\')" FROM ('
+                    '  SELECT 1 AS "replace(email, \'a\', \'b\')" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT replace(email, 'x', 'y') FROM users"
+                    ") z"
+                ),
+                "replace(email, 'a', 'b')",
+            ),
+        ):
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col], [[1], [None]], None, a_red, pii_redact)
+            assert red_rows == [[1], [None]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([col], [[1], [None]], None, a_hash, pii_hash)
+            assert hash_rows == [[1], [None]]

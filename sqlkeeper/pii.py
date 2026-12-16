@@ -7,6 +7,7 @@ import itertools
 import os
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, DecimalException
 from typing import TYPE_CHECKING, Any
 
 import sqlglot
@@ -871,7 +872,15 @@ _ASCII_LOWER_TABLE = str.maketrans(
     "abcdefghijklmnopqrstuvwxyz",
 )
 _PLAIN_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
-_EXPR_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+_EXPR_TOKEN_RE = re.compile(r"\w+")
+_SQL_NUMERIC_LITERAL_RE = re.compile(
+    r"(?<!\w)"
+    r"(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+(?:_\d+)*)"
+    r"(?:[eE][+-]?\d+(?:_\d+)*)?"
+    r"(?!\w)"
+)
+_DUCKDB_BOOL_CAST_PREFIX_RE = re.compile(r"\bcast\s*\(\s*$", re.IGNORECASE)
+_DUCKDB_BOOL_CAST_SUFFIX_RE = re.compile(r"^\s+as\s+boolean\s*\)", re.IGNORECASE)
 
 
 def _ascii_lower(text: str) -> str:
@@ -987,6 +996,8 @@ _DUCKDB_RENAMEABLE_FUNCS: frozenset[str] = frozenset(
         "btrim",
         "count",
         "count_star",
+        "date_part",
+        "extract",
         "ltrim",
         "pow",
         "power",
@@ -998,41 +1009,98 @@ _DUCKDB_RENAMEABLE_FUNCS: frozenset[str] = frozenset(
 )
 
 
-def _expr_column_and_literal_tokens(text: str) -> tuple[frozenset[str], frozenset[str]]:
-    """Return ``(column_ident_tokens, normalized_numeric_tokens)`` outside single-quoted literals.
+def _normalize_sql_number(raw: str) -> str:
+    """Normalize a numeric SQL literal (integers, decimals, underscores, scientific notation)."""
+    cleaned = raw.replace("_", "")
+    try:
+        val = Decimal(cleaned)
+        if val.is_zero():
+            return "0"
+        return str(val.normalize())
+    except (DecimalException, ValueError, OverflowError):
+        return _ascii_lower(cleaned)
+
+
+def _expr_column_and_literal_tokens(
+    text: str,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+    """Return ``(column_ident_tokens, normalized_numeric_tokens, string_literal_tokens, bool_literal_tokens)``.
 
     Excludes SQL keywords/type names, function names immediately followed by ``(``, and
     schema/catalog qualifiers preceding a function call (e.g. ``main.`` in ``main."trim"(email)``).
-    Integer numeric literals are normalized (e.g. ``01`` -> ``1``) for literal-only fallback.
+    Numeric literals (including decimals and scientific notation such as ``1e2`` / ``100.0``)
+    are normalized via :class:`decimal.Decimal`. DuckDB's synthetic ``CAST('t'/'f' AS BOOLEAN)``
+    casts and bare ``TRUE``/``FALSE`` keywords normalize into ``bool_literal_tokens``.
     """
-    # Strip single-quoted string literals while keeping identifier quotes intact so
-    # lookaheads across `main."trim"(email)` see the full qualified function call.
-    masked = "".join(
-        " " if (is_quoted and seg.startswith("'") and seg.endswith("'")) else seg
-        for is_quoted, seg in _split_sql_quoted_segments(text)
-    )
-    col_tokens: set[str] = set()
+    segments = _split_sql_quoted_segments(text)
+    str_tokens: set[str] = set()
+    bool_tokens: set[str] = set()
+    masked_parts: list[str] = []
+    for idx, (is_quoted, seg) in enumerate(segments):
+        if is_quoted and seg.startswith("'") and seg.endswith("'"):
+            low_seg = _ascii_lower(seg)
+            if low_seg in ("'t'", "'f'") and idx > 0 and idx + 1 < len(segments):
+                prev_q, prev_seg = segments[idx - 1]
+                next_q, next_seg = segments[idx + 1]
+                if (
+                    not prev_q
+                    and not next_q
+                    and _DUCKDB_BOOL_CAST_PREFIX_RE.search(prev_seg)
+                    and _DUCKDB_BOOL_CAST_SUFFIX_RE.match(next_seg)
+                ):
+                    bool_tokens.add("true" if low_seg == "'t'" else "false")
+                    masked_parts.append(" ")
+                    continue
+            str_tokens.add(low_seg)
+            masked_parts.append(" ")
+        else:
+            masked_parts.append(seg)
+    masked = "".join(masked_parts)
+
+    # Extract numeric literals first (including decimals and scientific notation like `1e2`)
+    # and blank them out so tokens like `1e2` are never misclassified as column identifiers.
     num_tokens: set[str] = set()
-    seg_n = len(masked)
-    for match in _EXPR_TOKEN_RE.finditer(masked):
+
+    def _consume_number(match: re.Match[str]) -> str:
+        num_tokens.add(_normalize_sql_number(match.group(0)))
+        return " " * (match.end() - match.start())
+
+    masked_no_nums = _SQL_NUMERIC_LITERAL_RE.sub(_consume_number, masked)
+
+    col_tokens: set[str] = set()
+    seg_n = len(masked_no_nums)
+    for match in _EXPR_TOKEN_RE.finditer(masked_no_nums):
         raw_tok = match.group(0)
         tok = _ascii_lower(raw_tok)
-        if tok.isdigit():
-            num_tokens.add(str(int(tok)))
-            continue
+        if tok in ("true", "false"):
+            # Unquoted TRUE / FALSE outside member access or calls are boolean literals.
+            start = match.start()
+            prev_char = masked_no_nums[start - 1] if start > 0 else ""
+            if prev_char not in ('"', "`", "."):
+                bool_tokens.add(tok)
+                continue
         if tok in _SQL_EXPR_NON_VALUE_KEYWORDS:
             continue
         pos = match.end()
-        if pos < seg_n and masked[pos] in ('"', "`"):
+        if pos < seg_n and masked_no_nums[pos] in ('"', "`"):
             pos += 1
-        while pos < seg_n and masked[pos].isspace():
+        while pos < seg_n and masked_no_nums[pos].isspace():
             pos += 1
-        if pos < seg_n and masked[pos] == "(":
+        if pos < seg_n and masked_no_nums[pos] == "(":
             continue
-        if pos < seg_n and masked[pos] == "." and _SCHEMA_QUAL_FUNC_LOOKAHEAD_RE.match(masked, pos):
+        if (
+            pos < seg_n
+            and masked_no_nums[pos] == "."
+            and _SCHEMA_QUAL_FUNC_LOOKAHEAD_RE.match(masked_no_nums, pos)
+        ):
             continue
         col_tokens.add(tok)
-    return frozenset(col_tokens), frozenset(num_tokens)
+    return (
+        frozenset(col_tokens),
+        frozenset(num_tokens),
+        frozenset(str_tokens),
+        frozenset(bool_tokens),
+    )
 
 
 def _leading_func_name(text: str) -> str | None:
@@ -1056,14 +1124,17 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
     """Return True if an expression-shaped explicit alias could plausibly be DuckDB's name for ``expr_sql``."""
     if _is_whitespace_only_mismatch(alias_key, expr_sql):
         return False
-    alias_cols, alias_nums = _expr_column_and_literal_tokens(alias_key)
-    expr_cols, expr_nums = _expr_column_and_literal_tokens(expr_sql)
-    if alias_cols or expr_cols:
-        if alias_cols != expr_cols:
-            return False
-    else:
-        if not alias_nums or alias_nums != expr_nums:
-            return False
+    alias_cols, alias_nums, alias_strs, alias_bools = _expr_column_and_literal_tokens(alias_key)
+    expr_cols, expr_nums, expr_strs, expr_bools = _expr_column_and_literal_tokens(expr_sql)
+    if not (alias_cols or alias_nums or alias_strs or alias_bools):
+        return False
+    if (
+        alias_cols != expr_cols
+        or alias_nums != expr_nums
+        or alias_strs != expr_strs
+        or alias_bools != expr_bools
+    ):
+        return False
     f_alias = _leading_func_name(alias_key)
     f_expr = _leading_func_name(expr_sql)
     return not (
@@ -1382,6 +1453,26 @@ _DUCKDB_DECIMAL_SPACE_RE = re.compile(
 _DUCKDB_FILTER_SPACE_RE = re.compile(r"\bFILTER\s*\(", flags=re.IGNORECASE)
 
 
+_DUCKDB_INTERVAL_FUNCS: dict[str, tuple[str, str | None]] = {
+    "year": ("to_years", "INTEGER"),
+    "years": ("to_years", "INTEGER"),
+    "month": ("to_months", "INTEGER"),
+    "months": ("to_months", "INTEGER"),
+    "day": ("to_days", "INTEGER"),
+    "days": ("to_days", "INTEGER"),
+    "hour": ("to_hours", "BIGINT"),
+    "hours": ("to_hours", "BIGINT"),
+    "minute": ("to_minutes", "BIGINT"),
+    "minutes": ("to_minutes", "BIGINT"),
+    "second": ("to_seconds", None),
+    "seconds": ("to_seconds", None),
+    "millisecond": ("to_milliseconds", None),
+    "milliseconds": ("to_milliseconds", None),
+    "microsecond": ("to_microseconds", "BIGINT"),
+    "microseconds": ("to_microseconds", "BIGINT"),
+}
+
+
 def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
     """Return an AST copy rewritten bottom-up for DuckDB canonical unaliased expression naming.
 
@@ -1426,6 +1517,34 @@ def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
                 this=exp.Literal.string("t" if cur.this else "f"),
                 to=exp.DataType.build("BOOLEAN"),
             )
+        if isinstance(cur, exp.Extract) and cur.this is not None and cur.expression is not None:
+            return exp.Dot(
+                this=exp.Identifier(this="main"),
+                expression=exp.Anonymous(
+                    this="date_part",
+                    expressions=[
+                        exp.Literal.string(_ascii_lower(cur.this.name)),
+                        cur.expression,
+                    ],
+                ),
+            )
+        if isinstance(cur, exp.Interval) and cur.this is not None and cur.unit is not None:
+            unit_key = _ascii_lower(cur.unit.name)
+            interval_spec = _DUCKDB_INTERVAL_FUNCS.get(unit_key)
+            if interval_spec is not None and isinstance(cur.this, exp.Literal):
+                raw_n = cur.this.this
+                if isinstance(raw_n, str) and raw_n.strip().lstrip("+-").isdigit():
+                    func_name, cast_type = interval_spec
+                    num_lit = exp.Literal.number(raw_n.strip())
+                    dbl = exp.Cast(this=num_lit, to=exp.DataType.build("DOUBLE"))
+                    if cast_type is not None:
+                        inner = exp.Cast(
+                            this=exp.Anonymous(this="trunc", expressions=[dbl]),
+                            to=exp.DataType.build(cast_type),
+                        )
+                    else:
+                        inner = dbl
+                    return exp.Anonymous(this=func_name, expressions=[inner])
         if isinstance(cur, exp.Count) and (cur.this is None or isinstance(cur.this, exp.Star)):
             if in_window_target:
                 return exp.Count()
