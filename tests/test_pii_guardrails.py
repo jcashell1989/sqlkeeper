@@ -4219,3 +4219,210 @@ class TestCodexRound10PiiFixes:
             ") z(a, b, c)"
         )
         assert len(analyze_sql_pii(sql_left, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+
+class TestCodexRound11PiiFixes:
+    """Regression tests for all 4 Codex round-11 review findings on PR #49."""
+
+    def test_r11_finding1_restricted_column_following_by_name_star(self):
+        """A restricted column after `q.*` where `q` has BY NAME width slack must cover `b`."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(id)" FROM users '
+            "  UNION ALL BY NAME SELECT abs(id) FROM users"
+            ") "
+            "SELECT b FROM ("
+            "  SELECT q.*, users.email FROM q CROSS JOIN users"
+            ") z(a, b)"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [["canary"]], None, a_red, pii_redact)
+        assert red_rows == [["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[0][0]).startswith("sha256:")
+
+        # Leading safe column `a` remains unrestricted
+        sql_a = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(id)" FROM users '
+            "  UNION ALL BY NAME SELECT abs(id) FROM users"
+            ") "
+            "SELECT a FROM ("
+            "  SELECT q.*, users.email FROM q CROSS JOIN users"
+            ") z(a, b)"
+        )
+        assert analyze_sql_pii(sql_a, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r11_finding2_subsequent_union_by_name_inherits_inner_width_slack(self):
+        """Outer UNION ALL BY NAME must inherit inner BY NAME width slack for later columns."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(id)" FROM users '
+            "  UNION ALL BY NAME SELECT abs(id) FROM users"
+            ") "
+            "SELECT b FROM ("
+            "  SELECT * FROM q "
+            "  UNION ALL BY NAME SELECT email FROM users"
+            ") z(a, b)"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r11_finding3_left_by_name_branch_aligns_merged_positional_sibling(self):
+        """Left-hand BY NAME branch + right positional UNION ALL protects `name` (index 1)."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql_outer = (
+            "SELECT name FROM ("
+            "  ("
+            '    SELECT id AS "abs(id)" FROM users '
+            "    UNION ALL BY NAME SELECT abs(id), name FROM users"
+            "  ) "
+            "  UNION ALL SELECT id, email FROM users"
+            ") z"
+        )
+        assert len(analyze_sql_pii(sql_outer, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        a_red = analyze_sql_pii(sql_outer, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["name"], [[None], ["alice"], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"], ["[REDACTED]"]]
+
+        # Direct union masks `name` (index 1) and leaves `abs(id)` (index 0) visible
+        sql_direct = (
+            "("
+            '  SELECT id AS "abs(id)" FROM users '
+            "  UNION ALL BY NAME SELECT abs(id), name FROM users"
+            ") "
+            "UNION ALL SELECT id, email FROM users"
+        )
+        a_dir_red = analyze_sql_pii(sql_direct, pii_config=pii_redact, dialect="duckdb")
+        dir_red, _, dir_cols = apply_redaction(
+            ["abs(id)", "name"],
+            [[42, None], [42, "alice"], [42, "canary"]],
+            None,
+            a_dir_red,
+            pii_redact,
+        )
+        assert dir_red == [[42, None], [42, "[REDACTED]"], [42, "[REDACTED]"]]
+        assert dir_cols == ["name"]
+
+        a_dir_hash = analyze_sql_pii(sql_direct, pii_config=pii_hash, dialect="duckdb")
+        dir_hash, _, _ = apply_redaction(
+            ["abs(id)", "name"],
+            [[42, None], [42, "alice"], [42, "canary"]],
+            None,
+            a_dir_hash,
+            pii_hash,
+        )
+        assert "canary" not in str(dir_hash)
+        assert dir_hash[2][0] == 42
+
+    def test_r11_finding4_unnamed_first_by_name_branch_preserves_right_positional_restriction(self):
+        """Unnamed first projection in right BY NAME branch must not drop `email` alignment with `w`."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql_w = (
+            "SELECT w FROM ("
+            "  SELECT 1 AS x, 2 AS w "
+            "  UNION ALL ("
+            "    SELECT abs(id) FROM users "
+            "    UNION ALL BY NAME SELECT email FROM users"
+            "  )"
+            ") z"
+        )
+        assert len(analyze_sql_pii(sql_w, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        a_red = analyze_sql_pii(sql_w, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["w"], [[2], [None], ["canary"]], None, a_red, pii_redact)
+        assert "canary" not in str(red_rows)
+        assert red_rows[2] == ["[REDACTED]"]
+
+        a_hash = analyze_sql_pii(sql_w, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["w"], [[2], [None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[2][0]).startswith("sha256:")
+
+        # Safe first column `x` stays unrestricted
+        sql_x = (
+            "SELECT x FROM ("
+            "  SELECT 1 AS x, 2 AS w "
+            "  UNION ALL ("
+            "    SELECT abs(id) FROM users "
+            "    UNION ALL BY NAME SELECT email FROM users"
+            "  )"
+            ") z"
+        )
+        assert analyze_sql_pii(sql_x, pii_config=pii_block, dialect="duckdb").violations == []

@@ -134,6 +134,7 @@ class _ScopeSummary:
     unpositioned_spans: list[tuple[int, int]] = field(default_factory=list)
     has_unpositioned_taint: bool = False
     by_name_positional_slots: list[_OutputSlot] | None = None
+    by_name_width_slack: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -1609,10 +1610,10 @@ class _PiiAnalyzer:
         next_ordinal: int,
         collapse_join_columns: bool = False,
         use_positional_by_name: bool = False,
-    ) -> tuple[list[_OutputSlot], bool, int, bool, bool]:
+    ) -> tuple[list[_OutputSlot], bool, int, bool, bool, int]:
         """Expand ``*`` or ``t.*`` across ``target_sources``, honoring EXCLUDE/EXCEPT/REPLACE/RENAME.
 
-        Returns ``(emitted_slots, has_unknown_wc, next_ordinal, taints_all, saw_by_name_positional)``.
+        Returns ``(emitted_slots, has_unknown_wc, next_ordinal, taints_all, saw_by_name_positional, by_name_slack)``.
         """
         (
             unqualified_except,
@@ -1628,6 +1629,7 @@ class _PiiAnalyzer:
         ordinal = next_ordinal
         taints_all = False
         saw_by_name_positional = False
+        by_name_slack = 0
 
         if not target_sources:
             has_unknown_wc = True
@@ -1746,6 +1748,7 @@ class _PiiAnalyzer:
                     taints_all = True
                 if child_summary.by_name_positional_slots is not None:
                     saw_by_name_positional = True
+                    by_name_slack += child_summary.by_name_width_slack
                 if not child_summary.has_wildcard:
                     # Child scope has fully known explicit slots -> expand each slot cleanly!
                     source_child_slots = (
@@ -2018,7 +2021,14 @@ class _PiiAnalyzer:
                 )
                 ordinal += 1
 
-        return emitted_slots, has_unknown_wc, ordinal, taints_all, saw_by_name_positional
+        return (
+            emitted_slots,
+            has_unknown_wc,
+            ordinal,
+            taints_all,
+            saw_by_name_positional,
+            by_name_slack,
+        )
 
     def _summarize_select(self, scope: Scope) -> _ScopeSummary:
         expr = scope.expression
@@ -2029,22 +2039,39 @@ class _PiiAnalyzer:
 
         def _build_select_slots(
             *, use_positional_by_name: bool
-        ) -> tuple[list[_OutputSlot], bool, bool, bool]:
+        ) -> tuple[list[_OutputSlot], bool, bool, bool, int]:
             built_slots: list[_OutputSlot] = []
             local_unknown_wc = False
             local_taints_all = False
             local_saw_by_name_pos = False
             local_ordinal = 0
+            cumulative_slack = 0
+
+            def _propagate_slot_across_slack(slot_ord: int, src_slot: _OutputSlot) -> None:
+                if cumulative_slack <= 0 or src_slot.is_wildcard:
+                    return
+                if not (src_slot.direct_origins or src_slot.wildcard_origins):
+                    return
+                for t_ord in range(max(0, slot_ord - cumulative_slack), slot_ord):
+                    if 0 <= t_ord < len(built_slots):
+                        built_slots[t_ord].direct_origins = _dedup_origins(
+                            [*built_slots[t_ord].direct_origins, *src_slot.direct_origins]
+                        )
+                        built_slots[t_ord].wildcard_origins = _merge_wildcards(
+                            [*built_slots[t_ord].wildcard_origins, *src_slot.wildcard_origins]
+                        )
 
             for proj in expr.expressions:
                 if isinstance(proj, exp.Star):
                     star_targets = [(key, node, src) for key, (node, src) in selected.items()]
+                    start_ord = local_ordinal
                     (
                         star_slots,
                         local_unknown_wc,
                         local_ordinal,
                         star_taints_all,
                         star_by_name_pos,
+                        star_slack,
                     ) = self._expand_star_into_slots(
                         proj,
                         star_targets,
@@ -2057,6 +2084,10 @@ class _PiiAnalyzer:
                     local_taints_all = local_taints_all or star_taints_all
                     local_saw_by_name_pos = local_saw_by_name_pos or star_by_name_pos
                     built_slots.extend(star_slots)
+                    if use_positional_by_name and cumulative_slack > 0:
+                        for offset, s_slot in enumerate(star_slots):
+                            _propagate_slot_across_slack(start_ord + offset, s_slot)
+                    cumulative_slack += star_slack
                     continue
 
                 if isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
@@ -2066,12 +2097,14 @@ class _PiiAnalyzer:
                         for key, (node, src) in selected.items()
                         if qual_parts and _source_matches_qualifier(key, node, src, qual_parts)
                     ]
+                    start_ord = local_ordinal
                     (
                         star_slots,
                         local_unknown_wc,
                         local_ordinal,
                         star_taints_all,
                         star_by_name_pos,
+                        star_slack,
                     ) = self._expand_star_into_slots(
                         proj.this,
                         matched_sources,
@@ -2083,6 +2116,10 @@ class _PiiAnalyzer:
                     local_taints_all = local_taints_all or star_taints_all
                     local_saw_by_name_pos = local_saw_by_name_pos or star_by_name_pos
                     built_slots.extend(star_slots)
+                    if use_positional_by_name and cumulative_slack > 0:
+                        for offset, s_slot in enumerate(star_slots):
+                            _propagate_slot_across_slack(start_ord + offset, s_slot)
+                    cumulative_slack += star_slack
                     continue
 
                 # Regular projection expression
@@ -2115,32 +2152,43 @@ class _PiiAnalyzer:
                 )
                 if has_dyn_cols:
                     local_unknown_wc = True
-                built_slots.append(
-                    _OutputSlot(
-                        ordinal=local_ordinal,
-                        has_exact_ordinal=(not local_unknown_wc) and (not has_dyn_cols),
-                        output_name=output_name,
-                        display_name=display_name,
-                        direct_origins=direct_origins,
-                        wildcard_origins=expr_wildcards,
-                        is_wildcard=False,
-                        fixed_width=not has_dyn_cols,
-                        is_dynamic_columns=has_dyn_cols,
-                        generated_names=generated_names,
-                        quoted=is_quoted,
-                        primary_generated_names=primary_generated_names,
-                    )
+                new_slot = _OutputSlot(
+                    ordinal=local_ordinal,
+                    has_exact_ordinal=(not local_unknown_wc) and (not has_dyn_cols),
+                    output_name=output_name,
+                    display_name=display_name,
+                    direct_origins=direct_origins,
+                    wildcard_origins=expr_wildcards,
+                    is_wildcard=False,
+                    fixed_width=not has_dyn_cols,
+                    is_dynamic_columns=has_dyn_cols,
+                    generated_names=generated_names,
+                    quoted=is_quoted,
+                    primary_generated_names=primary_generated_names,
                 )
+                built_slots.append(new_slot)
+                if use_positional_by_name:
+                    _propagate_slot_across_slack(local_ordinal, new_slot)
                 local_ordinal += 1
-            return built_slots, local_unknown_wc, local_taints_all, local_saw_by_name_pos
+            return (
+                built_slots,
+                local_unknown_wc,
+                local_taints_all,
+                local_saw_by_name_pos,
+                cumulative_slack,
+            )
 
-        slots, saw_unknown_wc, taints_all, saw_by_name_pos = _build_select_slots(
+        slots, saw_unknown_wc, taints_all, saw_by_name_pos, _ = _build_select_slots(
             use_positional_by_name=False
         )
         select_by_name_positional_slots: list[_OutputSlot] | None = None
+        select_by_name_slack = 0
         if saw_by_name_pos:
-            pos_slots, _, pos_taints, _ = _build_select_slots(use_positional_by_name=True)
+            pos_slots, _, pos_taints, _, pos_slack = _build_select_slots(
+                use_positional_by_name=True
+            )
             select_by_name_positional_slots = pos_slots
+            select_by_name_slack = max(pos_slack, max(0, len(pos_slots) - len(slots)))
             taints_all = taints_all or pos_taints
         wildcards: list[_WildcardOrigin] = []
 
@@ -2205,6 +2253,7 @@ class _PiiAnalyzer:
             unpositioned_spans=unpositioned_spans,
             has_unpositioned_taint=bool(unpositioned_spans),
             by_name_positional_slots=select_by_name_positional_slots,
+            by_name_width_slack=select_by_name_slack,
         )
         alias_cols = _explicit_alias_column_specs(expr.parent)
         if alias_cols:
@@ -2251,13 +2300,13 @@ class _PiiAnalyzer:
         opaque_wildcards = _merge_wildcards([w for b in branches for w in b.opaque_wildcards])
         taints_all = any(b.taints_all_outputs for b in branches)
         by_name_positional_slots: list[_OutputSlot] | None = None
+        by_name_width_slack = 0
 
         if by_name:
             # Align by output column name (DuckDB UNION BY NAME), matching ONLY by explicit
             # output names or primary expression SQL names (never secondary dialect aliases
             # such as PostgreSQL's `"lower"` or `"?column?"`), so distinct columns like
             # `id AS lower` and `lower(email)` stay separate slots.
-            left_has_unnamed = any(not s.is_wildcard and not s.output_name for s in left.slots)
             left_names = [s.output_name for s in left.slots if not s.is_wildcard and s.output_name]
             has_dup_names = len(left_names) != len(set(left_names))
 
@@ -2407,11 +2456,7 @@ class _PiiAnalyzer:
                                 amb_before,
                             )
                         else:
-                            exact = (
-                                (not any_wc)
-                                and (b_idx == 0 or not left_has_unnamed)
-                                and (not has_dup_names)
-                            )
+                            exact = (not any_wc) and (not has_dup_names)
                             new_slot = _OutputSlot(
                                 ordinal=len(built),
                                 has_exact_ordinal=exact,
@@ -2446,6 +2491,10 @@ class _PiiAnalyzer:
                             ):
                                 local_taints_all = True
                             slot_trace[(b_idx, s_idx)] = ([new_slot.ordinal], False, amb_before)
+                    # Carry forward any internal BY NAME width slack from this branch
+                    # (e.g. `SELECT * FROM q` where `q` is an inner UNION BY NAME) so all
+                    # slots added by subsequent branches inherit its positional uncertainty.
+                    ambiguous_merges_so_far += branch.by_name_width_slack
                 return built, local_taints_all, slot_trace, built_amb_before, amb_before_branch
 
             slots, local_taints, merged_trace, merged_amb_before, merged_amb_before_branch = (
@@ -2528,6 +2577,7 @@ class _PiiAnalyzer:
                                     ]
                                 )
                 by_name_positional_slots = unmerged_slots
+                by_name_width_slack = max(0, len(unmerged_slots) - len(slots))
                 local_taints = local_taints or unmerged_taints
             if local_taints:
                 taints_all = True
@@ -2563,23 +2613,20 @@ class _PiiAnalyzer:
         else:
             # Standard positional SQL UNION / INTERSECT / EXCEPT:
             # output names come from the leftmost branch, origins merge by ordinal.
-            # When either branch carries ambiguous UNION BY NAME positional slots,
-            # use the full interval-propagated positional layout so shifted restricted
-            # columns align with sibling positional branches (e.g. `SELECT 1, 2, 3 UNION ALL SELECT * FROM q`).
-            left_source_slots = (
-                left.by_name_positional_slots
-                if left.by_name_positional_slots is not None
-                else left.slots
-            )
-            right_source_slots = (
-                right.by_name_positional_slots
+            def _positional_branch_slots(
+                branch_summary: _ScopeSummary, source_slots: list[_OutputSlot]
+            ) -> list[_OutputSlot]:
+                if not branch_summary.has_wildcard:
+                    return [s for s in source_slots if not s.is_wildcard]
+                return [s for s in source_slots if s.has_exact_ordinal and not s.is_wildcard]
+
+            left_exact = _positional_branch_slots(left, left.slots)
+            right_exact = _positional_branch_slots(right, right.slots)
+            right_pos_exact = (
+                _positional_branch_slots(right, right.by_name_positional_slots)
                 if right.by_name_positional_slots is not None
-                else right.slots
+                else []
             )
-            left_exact = [s for s in left_source_slots if s.has_exact_ordinal and not s.is_wildcard]
-            right_exact = [
-                s for s in right_source_slots if s.has_exact_ordinal and not s.is_wildcard
-            ]
             max_exact = max(len(left_exact), len(right_exact))
 
             # If ANY branch carries an unexpanded wildcard from a restricted table,
@@ -2601,6 +2648,7 @@ class _PiiAnalyzer:
             for idx in range(max_exact):
                 l_slot = left_exact[idx] if idx < len(left_exact) else None
                 r_slot = right_exact[idx] if idx < len(right_exact) else None
+                r_pos_slot = right_pos_exact[idx] if idx < len(right_pos_exact) else None
                 exact_here = l_slot is not None or r_slot is not None
                 out_name = (
                     l_slot.output_name
@@ -2631,12 +2679,14 @@ class _PiiAnalyzer:
                     [
                         *(l_slot.direct_origins if l_slot else []),
                         *(r_slot.direct_origins if r_slot else []),
+                        *(r_pos_slot.direct_origins if r_pos_slot else []),
                     ]
                 )
                 slot_wcs = _merge_wildcards(
                     [
                         *(l_slot.wildcard_origins if l_slot else []),
                         *(r_slot.wildcard_origins if r_slot else []),
+                        *(r_pos_slot.wildcard_origins if r_pos_slot else []),
                         *merged_wildcards,
                     ]
                 )
@@ -2656,8 +2706,78 @@ class _PiiAnalyzer:
                     )
                 )
 
+            # When either branch carries ambiguous UNION BY NAME positional slots, also build
+            # `by_name_positional_slots` over the expanded layouts so outer positional aliases
+            # `z(a, b, c)` or outer `SELECT *` preserve every shifted restricted column.
+            if (
+                left.by_name_positional_slots is not None
+                or right.by_name_positional_slots is not None
+            ):
+                left_pos = _positional_branch_slots(
+                    left,
+                    left.by_name_positional_slots
+                    if left.by_name_positional_slots is not None
+                    else left.slots,
+                )
+                right_pos = _positional_branch_slots(
+                    right,
+                    right.by_name_positional_slots
+                    if right.by_name_positional_slots is not None
+                    else right.slots,
+                )
+                max_pos = max(len(left_pos), len(right_pos))
+                pos_slots: list[_OutputSlot] = []
+                for idx in range(max_pos):
+                    lp = left_pos[idx] if idx < len(left_pos) else None
+                    rp = right_pos[idx] if idx < len(right_pos) else None
+                    pos_slots.append(
+                        _OutputSlot(
+                            ordinal=idx,
+                            has_exact_ordinal=True,
+                            output_name=lp.output_name if lp is not None else (rp.output_name if rp is not None else None),
+                            display_name=lp.display_name if lp is not None else (rp.display_name if rp is not None else None),
+                            direct_origins=_dedup_origins(
+                                [
+                                    *(lp.direct_origins if lp else []),
+                                    *(rp.direct_origins if rp else []),
+                                ]
+                            ),
+                            wildcard_origins=_merge_wildcards(
+                                [
+                                    *(lp.wildcard_origins if lp else []),
+                                    *(rp.wildcard_origins if rp else []),
+                                    *merged_wildcards,
+                                ]
+                            ),
+                            is_wildcard=False,
+                            fixed_width=True,
+                            generated_names=lp.generated_names if lp is not None else (rp.generated_names if rp is not None else ()),
+                            quoted=lp.quoted if lp is not None else (rp.quoted if rp is not None else False),
+                            primary_generated_names=lp.primary_generated_names if lp is not None else (rp.primary_generated_names if rp is not None else ()),
+                        )
+                    )
+                if left.by_name_width_slack > 0:
+                    for r_idx, rp in enumerate(right_pos):
+                        if not (rp.direct_origins or rp.wildcard_origins):
+                            continue
+                        for t_ord in range(r_idx, min(len(pos_slots), r_idx + left.by_name_width_slack + 1)):
+                            pos_slots[t_ord].direct_origins = _dedup_origins(
+                                [*pos_slots[t_ord].direct_origins, *rp.direct_origins]
+                            )
+                            pos_slots[t_ord].wildcard_origins = _merge_wildcards(
+                                [*pos_slots[t_ord].wildcard_origins, *rp.wildcard_origins]
+                            )
+                by_name_positional_slots = pos_slots
+                by_name_width_slack = max(
+                    left.by_name_width_slack,
+                    right.by_name_width_slack,
+                    max(0, len(pos_slots) - len(slots)),
+                )
+
             # Carry forward any non-exact direct slots (after a wildcard in either branch)
             for branch in (left, right):
+                if not branch.has_wildcard:
+                    continue
                 for s in branch.slots:
                     if (
                         not s.has_exact_ordinal
@@ -2694,8 +2814,12 @@ class _PiiAnalyzer:
                                     primary_generated_names=s.primary_generated_names,
                                 )
                             )
-                            if s.from_end_offset is None and not s.output_name:
+                            if s.from_end_offset is None:
                                 taints_all = True
+                                if s.direct_origins:
+                                    opaque_origins = _dedup_origins(
+                                        [*opaque_origins, *s.direct_origins]
+                                    )
 
             if merged_wildcards:
                 slots.append(
@@ -2772,6 +2896,7 @@ class _PiiAnalyzer:
             taints_all_outputs=taints_all,
             has_unpositioned_taint=any(b.has_unpositioned_taint for b in branches),
             by_name_positional_slots=by_name_positional_slots,
+            by_name_width_slack=by_name_width_slack,
         )
         alias_cols = _explicit_alias_column_specs(expr.parent)
         if alias_cols:
