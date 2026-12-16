@@ -866,6 +866,29 @@ _FUNC_NAME_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+_ASCII_LOWER_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+_PLAIN_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_EXPR_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+
+
+def _ascii_lower(text: str) -> str:
+    """Lowercase ASCII letters A-Z only, matching DuckDB's ASCII case-insensitive column matching."""
+    return text.translate(_ASCII_LOWER_TABLE)
+
+
+def _is_expr_shaped_alias(name: str) -> bool:
+    """Return True if an explicit alias contains non-identifier syntax (parens, spaces, operators)."""
+    return bool(name) and _PLAIN_SQL_IDENT_RE.match(name) is None
+
+
+def _expr_tokens(text: str) -> frozenset[str]:
+    """Return ASCII-lowercased alphanumeric tokens from an expression or alias string."""
+    return frozenset(_ascii_lower(tok) for tok in _EXPR_TOKEN_RE.findall(text))
+
+
 def _compact_sql_outside_quotes(name: str) -> str:
     """Strip whitespace ONLY outside quoted segments (``"..."``, `` `...` ``, ``'...'``).
 
@@ -907,7 +930,7 @@ def _compact_sql_outside_quotes(name: str) -> str:
             continue
         out.append(ch)
         i += 1
-    return "".join(out).lower()
+    return _ascii_lower("".join(out))
 
 
 def _compact_identifier(name: str) -> str:
@@ -952,18 +975,21 @@ def _split_sql_quoted_segments(sql: str) -> list[tuple[bool, str]]:
 
 
 def _normalize_sql_whitespace_outside_quotes(name: str) -> str:
-    """Collapse runs of whitespace outside quoted segments while preserving quoted literals verbatim."""
+    """Collapse runs of whitespace outside quoted segments while preserving quoted literals verbatim.
+
+    Uses ASCII-only lowercasing so non-ASCII Unicode literals (e.g. ``'É'`` vs ``'é'``) stay distinct.
+    """
     parts: list[str] = []
     for is_quoted, seg in _split_sql_quoted_segments(name):
         if is_quoted:
             parts.append(seg)
         else:
             parts.append(re.sub(r"\s+", " ", seg))
-    return "".join(parts).strip().lower()
+    return _ascii_lower("".join(parts).strip())
 
 
 def _unquote_expr_name(name: str) -> str:
-    """Return lowercased expression name with identifier quotes stripped and whitespace normalized outside quotes."""
+    """Return ASCII-lowercased expression name with identifier quotes stripped and whitespace normalized outside quotes."""
     parts: list[str] = []
     for is_quoted, seg in _split_sql_quoted_segments(name):
         if is_quoted:
@@ -973,7 +999,7 @@ def _unquote_expr_name(name: str) -> str:
                 parts.append(seg.replace('"', "").replace("`", ""))
         else:
             parts.append(re.sub(r"\s+", " ", seg.replace('"', "").replace("`", "")))
-    return "".join(parts).strip().lower()
+    return _ascii_lower("".join(parts).strip())
 
 
 def _unquote_compact_expr_name(name: str) -> str:
@@ -1189,16 +1215,13 @@ def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
             inner = cur.this
             while isinstance(inner, exp.Paren) and inner.this is not None:
                 inner = inner.this
-            if isinstance(
-                inner,
-                (exp.Column, exp.Literal, exp.Cast, exp.TryCast, exp.Func, exp.Anonymous),
-            ):
+            if inner is not None:
                 return inner
         if isinstance(cur, exp.Count) and (cur.this is None or isinstance(cur.this, exp.Star)):
             if in_window_target:
                 return exp.Count()
             return exp.Anonymous(this="count_star", expressions=[])
-        if isinstance(cur, exp.Binary) and not isinstance(cur.parent, exp.Paren):
+        if isinstance(cur, exp.Binary):
             return exp.Paren(this=cur)
         return cur
 
@@ -1206,7 +1229,7 @@ def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
 
 
 def _canonicalize_duckdb_expr_name(form: str) -> str:
-    """Normalize unquoted SQL segments to DuckDB's canonical CAST/DECIMAL/FILTER formatting."""
+    """Normalize unquoted SQL segments to DuckDB's canonical CAST/DECIMAL/FILTER/operator formatting."""
 
     def _replace_cast_type(match: re.Match[str]) -> str:
         prefix, type_name, suffix = match.group(1), match.group(2), match.group(3)
@@ -1223,6 +1246,7 @@ def _canonicalize_duckdb_expr_name(form: str) -> str:
         out = _DUCKDB_CAST_AS_TYPE_RE.sub(_replace_cast_type, seg)
         out = _DUCKDB_DECIMAL_SPACE_RE.sub(r"\1,\2", out)
         out = _DUCKDB_FILTER_SPACE_RE.sub("FILTER (", out)
+        out = out.replace("<>", "!=")
         rebuilt.append(out)
     return "".join(rebuilt)
 
@@ -2810,10 +2834,16 @@ class _PiiAnalyzer:
             # Align by output column name (DuckDB UNION BY NAME), tracking all concrete
             # runtime layouts whenever an explicit alias could ambiguously merge with an
             # unaliased expression (or when an input branch already carries multiple layouts).
+            def _explicit_by_name_key(s: _OutputSlot) -> str | None:
+                raw = s.display_name if s.display_name is not None else s.output_name
+                if not raw:
+                    return None
+                return _ascii_lower(raw)
+
             def _exact_unaliased_forms(s: _OutputSlot) -> list[str]:
                 forms: list[str] = []
                 for item in s.primary_generated_names:
-                    norm = item.lower()
+                    norm = _ascii_lower(item)
                     if norm and norm not in forms:
                         forms.append(norm)
                 return forms
@@ -2837,6 +2867,7 @@ class _PiiAnalyzer:
                 __slots__ = (
                     "built",
                     "by_explicit",
+                    "by_explicit_unicode",
                     "by_explicit_unquoted",
                     "by_unaliased",
                     "by_unaliased_exact",
@@ -2847,6 +2878,7 @@ class _PiiAnalyzer:
                 def __init__(self) -> None:
                     self.built: list[_OutputSlot] = []
                     self.by_explicit: dict[str, int] = {}
+                    self.by_explicit_unicode: dict[str, list[int]] = {}
                     self.by_explicit_unquoted: dict[str, list[int]] = {}
                     self.by_unaliased_exact: dict[str, int] = {}
                     self.by_unaliased: dict[str, list[int]] = {}
@@ -2857,6 +2889,9 @@ class _PiiAnalyzer:
                     copy = _ByNameState()
                     copy.built = [_clone_slot(s) for s in self.built]
                     copy.by_explicit = dict(self.by_explicit)
+                    copy.by_explicit_unicode = {
+                        k: list(v) for k, v in self.by_explicit_unicode.items()
+                    }
                     copy.by_explicit_unquoted = {
                         k: list(v) for k, v in self.by_explicit_unquoted.items()
                     }
@@ -2890,11 +2925,13 @@ class _PiiAnalyzer:
                         if gn not in merged_gen:
                             merged_gen.append(gn)
                     existing.generated_names = tuple(merged_gen)
-                    if slot.output_name:
-                        self.by_explicit.setdefault(slot.output_name, target_ord)
+                    exp_key = _explicit_by_name_key(slot)
+                    if exp_key:
+                        self.by_explicit.setdefault(exp_key, target_ord)
+                        _register_ord(self.by_explicit_unicode, exp_key.lower(), target_ord)
                         _register_ord(
                             self.by_explicit_unquoted,
-                            _unquote_expr_name(slot.output_name),
+                            _unquote_expr_name(exp_key),
                             target_ord,
                         )
                     un_forms = _exact_unaliased_forms(slot)
@@ -2921,11 +2958,13 @@ class _PiiAnalyzer:
                         primary_generated_names=slot.primary_generated_names,
                     )
                     self.built.append(new_slot)
-                    if slot.output_name:
-                        self.by_explicit[slot.output_name] = new_ord
+                    exp_key = _explicit_by_name_key(slot)
+                    if exp_key:
+                        self.by_explicit[exp_key] = new_ord
+                        _register_ord(self.by_explicit_unicode, exp_key.lower(), new_ord)
                         _register_ord(
                             self.by_explicit_unquoted,
-                            _unquote_expr_name(slot.output_name),
+                            _unquote_expr_name(exp_key),
                             new_ord,
                         )
                     un_forms = _exact_unaliased_forms(slot)
@@ -2964,8 +3003,8 @@ class _PiiAnalyzer:
             overflowed = False
             local_taints = False
             left_has_dup = any(
-                len([s.output_name for s in lay if not s.is_wildcard and s.output_name])
-                != len({s.output_name for s in lay if not s.is_wildcard and s.output_name})
+                len([k for s in lay if not s.is_wildcard and (k := _explicit_by_name_key(s))])
+                != len({k for s in lay if not s.is_wildcard and (k := _explicit_by_name_key(s))})
                 for lay in branch_layout_lists[0]
             )
             exact = (not any_wc) and (not left_has_dup)
@@ -2987,23 +3026,46 @@ class _PiiAnalyzer:
                         for slot in branch_slots:
                             if slot.is_wildcard:
                                 continue
+                            slot_is_unrestricted = not (
+                                slot.direct_origins or slot.wildcard_origins
+                            )
                             next_slot_states: list[_ByNameState] = []
                             for st in cur_states:
-                                if slot.output_name:
-                                    exact_ord = st.by_explicit.get(slot.output_name)
+                                exp_key = _explicit_by_name_key(slot)
+                                if exp_key:
+                                    exact_ord = st.by_explicit.get(exp_key)
                                     if exact_ord is not None:
                                         st.merge_into(exact_ord, slot)
                                         next_slot_states.append(st)
                                         continue
                                     cand_ords: list[int] = []
-                                    for cand in st.by_unaliased.get(slot.output_name, []):
+                                    for cand in st.by_explicit_unicode.get(exp_key.lower(), []):
+                                        if cand not in cand_ords:
+                                            cand_ords.append(cand)
+                                    for cand in st.by_unaliased.get(exp_key, []):
                                         if cand not in cand_ords:
                                             cand_ords.append(cand)
                                     for cand in st.by_unaliased_unquoted.get(
-                                        _unquote_expr_name(slot.output_name), []
+                                        _unquote_expr_name(exp_key), []
                                     ):
                                         if cand not in cand_ords:
                                             cand_ords.append(cand)
+                                    if slot_is_unrestricted and _is_expr_shaped_alias(exp_key):
+                                        exp_toks = _expr_tokens(exp_key)
+                                        if exp_toks:
+                                            for ex_slot in st.built:
+                                                if (
+                                                    ex_slot.ordinal in cand_ords
+                                                    or ex_slot.output_name is not None
+                                                    or not ex_slot.primary_generated_names
+                                                    or ex_slot.direct_origins
+                                                    or ex_slot.wildcard_origins
+                                                ):
+                                                    continue
+                                                if exp_toks & _expr_tokens(
+                                                    ex_slot.primary_generated_names[0]
+                                                ):
+                                                    cand_ords.append(ex_slot.ordinal)
                                     if cand_ords:
                                         for c_ord in cand_ords:
                                             merged_st = st.clone()
@@ -3040,6 +3102,21 @@ class _PiiAnalyzer:
                                         for cand in st.by_unaliased_unquoted.get(uform, []):
                                             if cand not in cand_ords:
                                                 cand_ords.append(cand)
+                                    if slot_is_unrestricted and un_forms:
+                                        un_toks = _expr_tokens(un_forms[0])
+                                        if un_toks:
+                                            for ex_slot in st.built:
+                                                ex_key = _explicit_by_name_key(ex_slot)
+                                                if (
+                                                    ex_slot.ordinal in cand_ords
+                                                    or not ex_key
+                                                    or not _is_expr_shaped_alias(ex_key)
+                                                    or ex_slot.direct_origins
+                                                    or ex_slot.wildcard_origins
+                                                ):
+                                                    continue
+                                                if un_toks & _expr_tokens(ex_key):
+                                                    cand_ords.append(ex_slot.ordinal)
                                     if cand_ords:
                                         for c_ord in cand_ords:
                                             merged_st = st.clone()

@@ -5307,3 +5307,125 @@ class TestCodexRound16PiiFixes:
         hash_rows, _, _ = apply_redaction(["b"], [["canary"], ["alice"]], None, a_hash, pii_hash)
         assert "canary" not in str(hash_rows)
         assert str(hash_rows[0][0]).startswith("sha256:")
+
+
+class TestCodexRound17PiiFixes:
+    """Regression tests for Codex round-17 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r17_finding1_redundant_parens_and_duckdb_operators_align_by_name(self):
+        """Redundant parens around binary ops, `!=`, and DuckDB operator forms align in BY NAME."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "count() FILTER (WHERE ((id + 1) > 0)) OVER ()" '
+                "  UNION ALL BY NAME "
+                "  SELECT count(*) FILTER (WHERE ((id + 1)) > 0) OVER (), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id != 1)" '
+                "  UNION ALL BY NAME "
+                "  SELECT id != 1, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id != 1)" '
+                "  UNION ALL BY NAME "
+                "  SELECT id <> 1, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(""name"" ~~ \'a%\')" '
+                "  UNION ALL BY NAME "
+                "  SELECT name LIKE 'a%', email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id <= 0)" '
+                "  UNION ALL BY NAME "
+                "  SELECT NOT (id > 0), email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r17_finding2_unicode_case_folding_keeps_non_ascii_columns_distinct(self):
+        """DuckDB ASCII-only case folding keeps `É` and `é` distinct in BY NAME."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT c FROM ("
+                "  SELECT concat('É', id) FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT concat('é', id), email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT c FROM ("
+                '  SELECT 1 AS "É" '
+                "  UNION ALL BY NAME "
+                '  SELECT 2 AS "é", email FROM users'
+                ") z(a, b, c)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # Safe columns `a, b` remain unrestricted for distinct Unicode unaliased expressions
+        sql_ab = (
+            "SELECT a, b FROM ("
+            "  SELECT concat('É', id) FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT concat('é', id), email FROM users"
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql_ab, pii_config=pii_block, dialect="duckdb").violations == []
+
+        # ASCII case differences (`'A'` vs `'a'`) still merge in DuckDB
+        sql_ascii = (
+            "SELECT b FROM ("
+            "  SELECT concat('A', id) FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT concat('a', id), email FROM users"
+            ") z(a, b)"
+        )
+        assert len(analyze_sql_pii(sql_ascii, pii_config=pii_block, dialect="duckdb").violations) == 1
