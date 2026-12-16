@@ -4888,3 +4888,160 @@ class TestCodexRound13PiiFixes:
         a_joined_ov = analyze_sql_pii(sql_joined_ov, pii_config=pii_redact, dialect="duckdb")
         red_joined_ov, _, _ = apply_redaction(["c"], [["canary"]], None, a_joined_ov, pii_redact)
         assert red_joined_ov == [["[REDACTED]"]]
+
+
+class TestCodexRound14bPiiFixes:
+    """Regression tests for Codex round-14b findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r14b_finding1_self_joined_cte_consumer_aliases_preserve_alignment(self):
+        """Self-joined CTE with consumer alias list on either side keeps full layout alignment."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for join_clause in (
+            "FROM q l(x, y, z) CROSS JOIN q r CROSS JOIN users",
+            "FROM q l CROSS JOIN q r(x, y, z) CROSS JOIN users",
+        ):
+            sql = (
+                "WITH q AS ("
+                '  SELECT 1 AS "(abs(1))", 2 AS "(abs(2))" '
+                "  UNION ALL BY NAME SELECT abs(1), abs(2)"
+                ") "
+                "SELECT i FROM ("
+                f"  SELECT l.*, r.*, email {join_clause}"
+                ") d(a, b, c, d, e, f, g, h, i)"
+            )
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["i"], [["canary"]], None, a_red, pii_redact)
+            assert red_rows == [["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["i"], [["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[0][0]).startswith("sha256:")
+
+    def test_r14b_finding2_positional_union_resolves_left_wildcard_trailing_slot(self):
+        """Positional UNION with left wildcard + trailing restricted column resolves to exact slot."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql_b = (
+            "WITH q(a, b) AS ("
+            "  SELECT t.*, email FROM t CROSS JOIN users "
+            "  UNION ALL SELECT id, name FROM users"
+            ") "
+            "SELECT b FROM q"
+        )
+        sql_star = (
+            "WITH q(a, b) AS ("
+            "  SELECT t.*, email FROM t CROSS JOIN users "
+            "  UNION ALL SELECT id, name FROM users"
+            ") "
+            "SELECT * FROM q"
+        )
+        sql_a = (
+            "WITH q(a, b) AS ("
+            "  SELECT t.*, email FROM t CROSS JOIN users "
+            "  UNION ALL SELECT id, name FROM users"
+            ") "
+            "SELECT a FROM q"
+        )
+
+        for dialect in ("duckdb", "sqlite", "postgres"):
+            assert len(analyze_sql_pii(sql_b, pii_config=pii_block, dialect=dialect).violations) == 1
+            a_red = analyze_sql_pii(sql_b, pii_config=pii_redact, dialect=dialect)
+            red_b, _, _ = apply_redaction(["b"], [["canary"]], None, a_red, pii_redact)
+            assert red_b == [["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql_b, pii_config=pii_hash, dialect=dialect)
+            hash_b, _, _ = apply_redaction(["b"], [["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_b)
+
+            assert (
+                len(analyze_sql_pii(sql_star, pii_config=pii_block, dialect=dialect).violations)
+                == 1
+            )
+            a_star_red = analyze_sql_pii(sql_star, pii_config=pii_redact, dialect=dialect)
+            red_star, _, _ = apply_redaction(
+                ["a", "b"], [[1, "canary"]], None, a_star_red, pii_redact
+            )
+            assert red_star == [[1, "[REDACTED]"]]
+            a_star_hash = analyze_sql_pii(sql_star, pii_config=pii_hash, dialect=dialect)
+            hash_star, _, _ = apply_redaction(
+                ["a", "b"], [[1, "canary"]], None, a_star_hash, pii_hash
+            )
+            assert hash_star[0][0] == 1
+            assert str(hash_star[0][1]).startswith("sha256:")
+
+            # Leading column `a` (from unrestricted `t.*` / `users.id`) stays unrestricted
+            assert analyze_sql_pii(sql_a, pii_config=pii_block, dialect=dialect).violations == []
+
+    def test_r14b_finding3_duckdb_canonical_cast_and_count_star_names(self):
+        """DuckDB canonical names `CAST(... AS INTEGER)` and `count_star()` merge in BY NAME."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT 1 AS "CAST(id AS INTEGER)" '
+                "  UNION ALL BY NAME SELECT id::int, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT 1 AS "count_star()" '
+                "  UNION ALL BY NAME SELECT count(*), email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [["canary"]], None, a_red, pii_redact)
+            assert red_rows == [["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[0][0]).startswith("sha256:")
+
+        sql_safe = (
+            "SELECT a FROM ("
+            '  SELECT 1 AS "CAST(id AS INTEGER)" '
+            "  UNION ALL BY NAME SELECT id::int, email FROM users"
+            ") z(a, b)"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r14b_finding4_repeated_by_name_branches_stay_linear(self):
+        """Branch-by-branch state folding bounds repeated UNION ALL BY NAME branches."""
+        import time
+
+        pii_block, _, _ = self._configs()
+        branches_14 = " UNION ALL BY NAME ".join(["SELECT * FROM q"] * 14)
+        sql = (
+            "WITH q AS ("
+            '  SELECT 1 AS "abs(1)" '
+            "  UNION ALL BY NAME SELECT abs(1)"
+            ") "
+            f"{branches_14}"
+        )
+        t0 = time.monotonic()
+        analysis = analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb")
+        elapsed = time.monotonic() - t0
+        assert analysis.violations == []
+        assert elapsed < 1.0

@@ -630,14 +630,27 @@ def _apply_alias_columns(
             extra_named_all[k] = _dedup_origins([*extra_named_all.get(k, []), *v])
         extra_unrestricted_all.update(extra_unrestricted)
 
-    renamed_layouts = _dedup_layouts(renamed_layouts)
+    unique_renamed = _dedup_layouts(renamed_layouts)
+    # Preserve 1-to-1 layout index alignment with `summary.possible_layouts` whenever
+    # multiple distinct layouts remain, so self-joined CTE references with different
+    # consumer alias lists (e.g. `FROM q l(x, y, z) CROSS JOIN q r`) stay aligned.
+    if len(unique_renamed) <= 1:
+        kept_layouts = unique_renamed
+        out_possible_layouts: list[list[_OutputSlot]] | None = None
+    elif len(source_layouts) > 1 and len(renamed_layouts) <= _MAX_BY_NAME_LAYOUTS:
+        kept_layouts = renamed_layouts
+        out_possible_layouts = renamed_layouts
+    else:
+        kept_layouts = unique_renamed
+        out_possible_layouts = unique_renamed if len(unique_renamed) > 1 else None
+
     (
         named_direct,
         generated_direct,
         known_unrestricted_explicit,
         known_unrestricted_generated,
         unaliased_restricted_expr_origins,
-    ) = _build_scope_slot_indices_from_layouts(renamed_layouts)
+    ) = _build_scope_slot_indices_from_layouts(kept_layouts)
 
     for k, v in extra_named_all.items():
         named_direct[k] = _dedup_origins([*named_direct.get(k, []), *v])
@@ -645,7 +658,7 @@ def _apply_alias_columns(
     known_unrestricted_explicit.difference_update(named_direct.keys())
 
     return _ScopeSummary(
-        slots=renamed_layouts[0],
+        slots=kept_layouts[0],
         named_direct=named_direct,
         generated_direct=generated_direct,
         known_unrestricted_explicit=known_unrestricted_explicit,
@@ -658,7 +671,7 @@ def _apply_alias_columns(
         taints_all_outputs=summary.taints_all_outputs,
         unpositioned_spans=list(summary.unpositioned_spans),
         has_unpositioned_taint=summary.has_unpositioned_taint,
-        possible_layouts=renamed_layouts if len(renamed_layouts) > 1 else None,
+        possible_layouts=out_possible_layouts,
     )
 
 
@@ -1039,6 +1052,56 @@ def _strip_identifier_quotes(node: exp.Expression) -> exp.Expression:
     return cloned
 
 
+_DUCKDB_CAST_TYPE_ALIASES: dict[str, str] = {
+    "int": "INTEGER",
+    "int4": "INTEGER",
+    "signed": "INTEGER",
+    "int1": "TINYINT",
+    "int2": "SMALLINT",
+    "short": "SMALLINT",
+    "int8": "BIGINT",
+    "long": "BIGINT",
+    "uint1": "UTINYINT",
+    "uint2": "USMALLINT",
+    "uint4": "UINTEGER",
+    "uint8": "UBIGINT",
+    "bool": "BOOLEAN",
+    "logical": "BOOLEAN",
+    "text": "VARCHAR",
+    "string": "VARCHAR",
+    "char": "VARCHAR",
+    "bpchar": "VARCHAR",
+    "float4": "FLOAT",
+    "real": "FLOAT",
+    "float8": "DOUBLE",
+    "bytea": "BLOB",
+    "binary": "BLOB",
+    "varbinary": "BLOB",
+    "timestamptz": "TIMESTAMP WITH TIME ZONE",
+    "numeric": "DECIMAL",
+}
+
+_DUCKDB_CAST_AS_TYPE_RE = re.compile(
+    r"(\bAS\s+)([a-zA-Z_][a-zA-Z0-9_]*)(\s*(?:\(|[\)\s,]|$))",
+    flags=re.IGNORECASE,
+)
+_DUCKDB_COUNT_STAR_RE = re.compile(r"\bcount\s*\(\s*\*?\s*\)", flags=re.IGNORECASE)
+
+
+def _canonicalize_duckdb_expr_name(form: str) -> str:
+    """Normalize SQLGlot expression SQL to DuckDB's canonical unaliased column name."""
+    out = _DUCKDB_COUNT_STAR_RE.sub("count_star()", form)
+
+    def _replace_cast_type(match: re.Match[str]) -> str:
+        prefix, type_name, suffix = match.group(1), match.group(2), match.group(3)
+        canonical = _DUCKDB_CAST_TYPE_ALIASES.get(type_name.lower())
+        if canonical is None:
+            return match.group(0)
+        return f"{prefix}{canonical}{suffix}"
+
+    return _DUCKDB_CAST_AS_TYPE_RE.sub(_replace_cast_type, out)
+
+
 def _unaliased_expr_name_groups(
     expr: exp.Expression,
     dialect: str | None = None,
@@ -1101,13 +1164,17 @@ def _unaliased_expr_name_groups(
             lower_form = form.lower()
             if is_substr_call and lower_form.startswith("substring("):
                 # Preserve exact SUBSTR(...) spelling without cross-polluting SUBSTRING(...)
-                expanded_forms.append("substr(" + form[len("substring(") :])
+                base_form = "substr(" + form[len("substring(") :]
             else:
-                expanded_forms.append(form)
-            if " as text)" in lower_form:
-                expanded_forms.append(
-                    re.sub(r"\s+as\s+text\)", " AS VARCHAR)", form, flags=re.IGNORECASE)
-                )
+                base_form = form
+            expanded_forms.append(base_form)
+
+            # DuckDB canonicalizes type aliases in CAST(... AS <type>) and names COUNT(*)
+            # as `count_star()`. Include the DuckDB-canonicalized spelling as a primary form
+            # so UNION BY NAME and quoted references align with DuckDB runtime column names.
+            duckdb_form = _canonicalize_duckdb_expr_name(base_form)
+            if duckdb_form.lower() != base_form.lower():
+                expanded_forms.append(duckdb_form)
 
         for form in expanded_forms:
             _add_primary(form)
@@ -1790,7 +1857,7 @@ class _PiiAnalyzer:
         saw_unknown_wildcard: bool,
         next_ordinal: int,
         collapse_join_columns: bool = False,
-        layout_choice: dict[int, int] | None = None,
+        layout_choice: dict[tuple[int, int], int] | None = None,
     ) -> tuple[list[_OutputSlot], bool, int, bool, list[_PiiOrigin]]:
         """Expand ``*`` or ``t.*`` across ``target_sources``, honoring EXCLUDE/EXCEPT/REPLACE/RENAME.
 
@@ -1929,9 +1996,11 @@ class _PiiAnalyzer:
                 if (
                     layout_choice is not None
                     and child_summary.possible_layouts is not None
-                    and id(src) in layout_choice
+                    and (id(src), len(child_summary.possible_layouts)) in layout_choice
                 ):
-                    source_child_slots = child_summary.possible_layouts[layout_choice[id(src)]]
+                    source_child_slots = child_summary.possible_layouts[
+                        layout_choice[(id(src), len(child_summary.possible_layouts))]
+                    ]
                 else:
                     source_child_slots = child_summary.slots
                 child_opaque_direct = _dedup_origins(
@@ -2235,8 +2304,9 @@ class _PiiAnalyzer:
         collapse_join_cols = _select_has_column_collapsing_join(expr)
 
         # Collect any star-expanded child scopes that carry multiple possible BY NAME layouts.
-        varying_sources: list[tuple[int, int]] = []
-        seen_varying_ids: set[int] = set()
+        varying_sources: list[tuple[tuple[int, int], int]] = []
+        seen_varying_keys: set[tuple[int, int]] = set()
+        seen_varying_src_ids: set[int] = set()
         for proj in expr.expressions:
             if isinstance(proj, exp.Star):
                 targets = [(key, node, src) for key, (node, src) in selected.items()]
@@ -2250,17 +2320,20 @@ class _PiiAnalyzer:
             else:
                 continue
             for _key, node, src in targets:
-                if isinstance(src, Scope) and id(src) not in seen_varying_ids:
+                if isinstance(src, Scope):
                     child_summary = self._source_summary(node, src)
                     if (
                         child_summary.possible_layouts is not None
                         and len(child_summary.possible_layouts) > 1
                     ):
-                        seen_varying_ids.add(id(src))
-                        varying_sources.append((id(src), len(child_summary.possible_layouts)))
+                        v_key = (id(src), len(child_summary.possible_layouts))
+                        if v_key not in seen_varying_keys:
+                            seen_varying_keys.add(v_key)
+                            seen_varying_src_ids.add(id(src))
+                            varying_sources.append((v_key, len(child_summary.possible_layouts)))
 
         def _build_select_slots(
-            *, layout_choice: dict[int, int] | None
+            *, layout_choice: dict[tuple[int, int], int] | None
         ) -> tuple[list[_OutputSlot], bool, bool, list[_PiiOrigin]]:
             built_slots: list[_OutputSlot] = []
             local_unknown_wc = False
@@ -2399,9 +2472,16 @@ class _PiiAnalyzer:
                 opaque_origins = _dedup_origins([*opaque_origins, *single_opaque])
         else:
             overflowed = False
-            for combo in itertools.product(*(range(cnt) for _sid, cnt in varying_sources)):
+            max_combo_steps = _MAX_BY_NAME_LAYOUTS * 4
+            for combos_checked, combo in enumerate(
+                itertools.product(*(range(cnt) for _vkey, cnt in varying_sources)),
+                start=1,
+            ):
+                if combos_checked > max_combo_steps:
+                    overflowed = True
+                    break
                 choice = {
-                    sid: idx for (sid, _cnt), idx in zip(varying_sources, combo, strict=True)
+                    vkey: idx for (vkey, _cnt), idx in zip(varying_sources, combo, strict=True)
                 }
                 layout_slots, l_wc, l_taints, l_opaque = _build_select_slots(layout_choice=choice)
                 saw_unknown_wc = saw_unknown_wc or l_wc
@@ -2423,7 +2503,7 @@ class _PiiAnalyzer:
                         all_select_direct.extend(s.direct_origins)
                         all_select_wcs.extend(s.wildcard_origins)
                 for node, src in selected.values():
-                    if isinstance(src, Scope) and id(src) in seen_varying_ids:
+                    if isinstance(src, Scope) and id(src) in seen_varying_src_ids:
                         cs = self._source_summary(node, src)
                         all_select_direct.extend(cs.opaque_origins)
                         all_select_wcs.extend(cs.wildcards)
@@ -2696,111 +2776,137 @@ class _PiiAnalyzer:
                     ):
                         self.local_taints_all = True
 
+            def _dedup_states(cand_states: list[_ByNameState]) -> list[_ByNameState]:
+                if len(cand_states) <= 1:
+                    return cand_states
+                seen_keys: set[tuple[Any, ...]] = set()
+                deduped: list[_ByNameState] = []
+                for st in cand_states:
+                    key = (
+                        _layout_signature(st.built),
+                        st.local_taints_all,
+                        tuple(sorted(st.by_explicit.items())),
+                        tuple(sorted(st.by_unaliased.items())),
+                    )
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        deduped.append(st)
+                return deduped
+
             branch_layout_lists = [_summary_layouts(b) for b in branches]
             overflowed = False
             local_taints = False
+            left_has_dup = any(
+                len([s.output_name for s in lay if not s.is_wildcard and s.output_name])
+                != len({s.output_name for s in lay if not s.is_wildcard and s.output_name})
+                for lay in branch_layout_lists[0]
+            )
+            exact = (not any_wc) and (not left_has_dup)
 
-            for combo in itertools.product(*branch_layout_lists):
-                left_names = [
-                    s.output_name for s in combo[0] if not s.is_wildcard and s.output_name
-                ]
-                has_dup_names = len(left_names) != len(set(left_names))
-                exact = (not any_wc) and (not has_dup_names)
-                states: list[_ByNameState] = [_ByNameState()]
-
-                for branch_slots in combo:
-                    for slot in branch_slots:
-                        if slot.is_wildcard:
-                            continue
-                        next_states: list[_ByNameState] = []
-                        for st in states:
-                            if slot.output_name:
-                                exact_ord = st.by_explicit.get(slot.output_name)
-                                if exact_ord is not None:
-                                    st.merge_into(exact_ord, slot)
-                                    next_states.append(st)
-                                    continue
-                                cand_ords: list[int] = []
-                                un_ord = st.by_unaliased.get(slot.output_name)
-                                if un_ord is not None:
-                                    cand_ords.append(un_ord)
-                                for cand in st.by_unaliased_unquoted.get(
-                                    _unquote_expr_name(slot.output_name), []
-                                ):
-                                    if cand not in cand_ords:
-                                        cand_ords.append(cand)
-                                if cand_ords:
-                                    for c_ord in cand_ords:
-                                        merged_st = st.clone()
-                                        merged_st.merge_into(c_ord, slot)
-                                        next_states.append(merged_st)
-                                    st.append_slot(slot, exact=exact)
-                                    next_states.append(st)
-                                else:
-                                    st.append_slot(slot, exact=exact)
-                                    next_states.append(st)
-                            elif slot.primary_generated_names:
-                                un_forms = _exact_unaliased_forms(slot)
-                                exact_un_ord: int | None = None
-                                for form in un_forms:
-                                    hit = st.by_unaliased.get(form)
-                                    if hit is not None:
-                                        exact_un_ord = hit
-                                        break
-                                if exact_un_ord is not None:
-                                    st.merge_into(exact_un_ord, slot)
-                                    next_states.append(st)
-                                    continue
-                                cand_ords = []
-                                for form in un_forms:
-                                    exp_ord = st.by_explicit.get(form)
-                                    if exp_ord is not None and exp_ord not in cand_ords:
-                                        cand_ords.append(exp_ord)
-                                for uform in _unquoted_unaliased_forms(slot):
-                                    for cand in st.by_explicit_unquoted.get(uform, []):
+            # Fold one branch at a time and deduplicate states after every branch so
+            # repeated BY NAME branches stay O(N) instead of enumerating the full
+            # Cartesian product across all branches.
+            states: list[_ByNameState] = [_ByNameState()]
+            for branch_layouts in branch_layout_lists:
+                unique_branch_layouts = _dedup_layouts(branch_layouts)
+                next_branch_states: list[_ByNameState] = []
+                for base_st in states:
+                    for b_idx, branch_slots in enumerate(unique_branch_layouts):
+                        cur_states: list[_ByNameState] = [
+                            base_st
+                            if b_idx == len(unique_branch_layouts) - 1
+                            else base_st.clone()
+                        ]
+                        for slot in branch_slots:
+                            if slot.is_wildcard:
+                                continue
+                            next_slot_states: list[_ByNameState] = []
+                            for st in cur_states:
+                                if slot.output_name:
+                                    exact_ord = st.by_explicit.get(slot.output_name)
+                                    if exact_ord is not None:
+                                        st.merge_into(exact_ord, slot)
+                                        next_slot_states.append(st)
+                                        continue
+                                    cand_ords: list[int] = []
+                                    un_ord = st.by_unaliased.get(slot.output_name)
+                                    if un_ord is not None:
+                                        cand_ords.append(un_ord)
+                                    for cand in st.by_unaliased_unquoted.get(
+                                        _unquote_expr_name(slot.output_name), []
+                                    ):
                                         if cand not in cand_ords:
                                             cand_ords.append(cand)
-                                    for cand in st.by_unaliased_unquoted.get(uform, []):
-                                        if cand not in cand_ords:
-                                            cand_ords.append(cand)
-                                if cand_ords:
-                                    for c_ord in cand_ords:
-                                        merged_st = st.clone()
-                                        merged_st.merge_into(c_ord, slot)
-                                        next_states.append(merged_st)
-                                    st.append_slot(slot, exact=exact)
-                                    next_states.append(st)
+                                    if cand_ords:
+                                        for c_ord in cand_ords:
+                                            merged_st = st.clone()
+                                            merged_st.merge_into(c_ord, slot)
+                                            next_slot_states.append(merged_st)
+                                        st.append_slot(slot, exact=exact)
+                                        next_slot_states.append(st)
+                                    else:
+                                        st.append_slot(slot, exact=exact)
+                                        next_slot_states.append(st)
+                                elif slot.primary_generated_names:
+                                    un_forms = _exact_unaliased_forms(slot)
+                                    exact_un_ord: int | None = None
+                                    for form in un_forms:
+                                        hit = st.by_unaliased.get(form)
+                                        if hit is not None:
+                                            exact_un_ord = hit
+                                            break
+                                    if exact_un_ord is not None:
+                                        st.merge_into(exact_un_ord, slot)
+                                        next_slot_states.append(st)
+                                        continue
+                                    cand_ords = []
+                                    for form in un_forms:
+                                        exp_ord = st.by_explicit.get(form)
+                                        if exp_ord is not None and exp_ord not in cand_ords:
+                                            cand_ords.append(exp_ord)
+                                    for uform in _unquoted_unaliased_forms(slot):
+                                        for cand in st.by_explicit_unquoted.get(uform, []):
+                                            if cand not in cand_ords:
+                                                cand_ords.append(cand)
+                                        for cand in st.by_unaliased_unquoted.get(uform, []):
+                                            if cand not in cand_ords:
+                                                cand_ords.append(cand)
+                                    if cand_ords:
+                                        for c_ord in cand_ords:
+                                            merged_st = st.clone()
+                                            merged_st.merge_into(c_ord, slot)
+                                            next_slot_states.append(merged_st)
+                                        st.append_slot(slot, exact=exact)
+                                        next_slot_states.append(st)
+                                    else:
+                                        st.append_slot(slot, exact=exact)
+                                        next_slot_states.append(st)
                                 else:
                                     st.append_slot(slot, exact=exact)
-                                    next_states.append(st)
-                            else:
-                                st.append_slot(slot, exact=exact)
-                                next_states.append(st)
+                                    next_slot_states.append(st)
 
-                        if len(next_states) > 1:
-                            seen_sigs: set[tuple[Any, ...]] = set()
-                            deduped_states: list[_ByNameState] = []
-                            for st in next_states:
-                                sig = _layout_signature(st.built)
-                                if sig not in seen_sigs:
-                                    seen_sigs.add(sig)
-                                    deduped_states.append(st)
-                            next_states = deduped_states
-                        states = next_states
-                        if len(states) > _MAX_BY_NAME_LAYOUTS:
-                            overflowed = True
+                            cur_states = _dedup_states(next_slot_states)
+                            if len(cur_states) > _MAX_BY_NAME_LAYOUTS:
+                                overflowed = True
+                                break
+                        next_branch_states.extend(cur_states)
+                        if overflowed:
                             break
+                        if len(next_branch_states) > _MAX_BY_NAME_LAYOUTS * 4:
+                            next_branch_states = _dedup_states(next_branch_states)
+                            if len(next_branch_states) > _MAX_BY_NAME_LAYOUTS:
+                                overflowed = True
+                                break
                     if overflowed:
                         break
+                states = _dedup_states(next_branch_states)
+                if overflowed or len(states) > _MAX_BY_NAME_LAYOUTS:
+                    overflowed = True
+                    break
 
-                for st in states:
-                    local_taints = local_taints or st.local_taints_all
-                    result_layouts.append(st.built)
-                if overflowed or len(result_layouts) > _MAX_BY_NAME_LAYOUTS:
-                    result_layouts = _dedup_layouts(result_layouts)
-                    if overflowed or len(result_layouts) > _MAX_BY_NAME_LAYOUTS:
-                        overflowed = True
-                        break
+            for st in states:
+                local_taints = local_taints or st.local_taints_all
+                result_layouts.append(st.built)
 
             result_layouts = _dedup_layouts(result_layouts)
             if overflowed or len(result_layouts) > _MAX_BY_NAME_LAYOUTS:
@@ -2939,36 +3045,34 @@ class _PiiAnalyzer:
                 left_exact = _positional_branch_slots(left, l_layout)
                 right_exact = _positional_branch_slots(right, r_layout)
                 max_exact = max(len(left_exact), len(right_exact))
+                known_total_width = (not left.has_wildcard) or (not right.has_wildcard)
                 pair_slots: list[_OutputSlot] = []
                 for idx in range(max_exact):
                     l_slot = left_exact[idx] if idx < len(left_exact) else None
                     r_slot = right_exact[idx] if idx < len(right_exact) else None
                     exact_here = l_slot is not None or r_slot is not None
-                    out_name = (
-                        l_slot.output_name
-                        if l_slot is not None
-                        else (r_slot.output_name if r_slot is not None else None)
-                    )
-                    disp_name = (
-                        l_slot.display_name
-                        if l_slot is not None
-                        else (r_slot.display_name if r_slot is not None else None)
-                    )
-                    slot_quoted = (
-                        l_slot.quoted
-                        if l_slot is not None
-                        else (r_slot.quoted if r_slot is not None else False)
-                    )
-                    prim_gen_names = (
-                        l_slot.primary_generated_names
-                        if l_slot is not None
-                        else (r_slot.primary_generated_names if r_slot is not None else ())
-                    )
-                    gen_names = (
-                        l_slot.generated_names
-                        if l_slot is not None
-                        else (r_slot.generated_names if r_slot is not None else ())
-                    )
+                    if l_slot is not None:
+                        out_name = l_slot.output_name
+                        disp_name = l_slot.display_name
+                        slot_quoted = l_slot.quoted
+                        prim_gen_names = l_slot.primary_generated_names
+                        gen_names = l_slot.generated_names
+                    elif left.has_wildcard:
+                        # Output names come from the leftmost branch; when `left` has an
+                        # unknown-width wildcard before `idx`, do not borrow `right`'s name.
+                        out_name = None
+                        disp_name = None
+                        slot_quoted = False
+                        prim_gen_names = ()
+                        gen_names = ()
+                    else:
+                        out_name = r_slot.output_name if r_slot is not None else None
+                        disp_name = r_slot.display_name if r_slot is not None else None
+                        slot_quoted = r_slot.quoted if r_slot is not None else False
+                        prim_gen_names = (
+                            r_slot.primary_generated_names if r_slot is not None else ()
+                        )
+                        gen_names = r_slot.generated_names if r_slot is not None else ()
                     direct = _dedup_origins(
                         [
                             *(l_slot.direct_origins if l_slot else []),
@@ -2998,28 +3102,50 @@ class _PiiAnalyzer:
                         )
                     )
 
-                # Carry forward any non-exact direct slots (after a wildcard in either branch)
-                for branch_summary, b_layout in ((left, l_layout), (right, r_layout)):
+                # Carry forward any non-exact slots (after a wildcard in either branch).
+                # When at least one branch has known total width (`known_total_width`),
+                # right-anchored `from_end_offset` slots resolve to exact positional indices.
+                for branch_summary, b_layout, is_left, prefix_len in (
+                    (left, l_layout, True, len(left_exact)),
+                    (right, r_layout, False, len(right_exact)),
+                ):
                     if not branch_summary.has_wildcard:
                         continue
                     for s in b_layout:
+                        if s.has_exact_ordinal or s.is_wildcard:
+                            continue
                         if (
-                            not s.has_exact_ordinal
-                            and not s.is_wildcard
-                            and (s.direct_origins or s.wildcard_origins)
+                            s.from_end_offset is not None
+                            and known_total_width
+                            and 0 <= max_exact + s.from_end_offset < max_exact
                         ):
-                            if (
-                                s.from_end_offset is not None
-                                and not left.has_wildcard
-                                and 0 <= len(pair_slots) + s.from_end_offset < len(pair_slots)
-                            ):
-                                target = pair_slots[len(pair_slots) + s.from_end_offset]
-                                target.direct_origins = _dedup_origins(
-                                    [*target.direct_origins, *s.direct_origins]
-                                )
-                                target.wildcard_origins = _merge_wildcards(
-                                    [*target.wildcard_origins, *s.wildcard_origins]
-                                )
+                            target = pair_slots[max_exact + s.from_end_offset]
+                            target.direct_origins = _dedup_origins(
+                                [*target.direct_origins, *s.direct_origins]
+                            )
+                            target.wildcard_origins = _merge_wildcards(
+                                [*target.wildcard_origins, *s.wildcard_origins]
+                            )
+                            if is_left:
+                                target.output_name = s.output_name
+                                target.display_name = s.display_name
+                                target.quoted = s.quoted
+                                target.primary_generated_names = s.primary_generated_names
+                                target.generated_names = s.generated_names
+                        elif s.direct_origins or s.wildcard_origins:
+                            if s.from_end_offset is None and known_total_width and max_exact > 0:
+                                for target in pair_slots[prefix_len:max_exact]:
+                                    target.direct_origins = _dedup_origins(
+                                        [*target.direct_origins, *s.direct_origins]
+                                    )
+                                    target.wildcard_origins = _merge_wildcards(
+                                        [*target.wildcard_origins, *s.wildcard_origins]
+                                    )
+                                taints_all = True
+                                if s.direct_origins:
+                                    opaque_origins = _dedup_origins(
+                                        [*opaque_origins, *s.direct_origins]
+                                    )
                             else:
                                 pair_slots.append(
                                     _OutputSlot(
@@ -3059,7 +3185,11 @@ class _PiiAnalyzer:
                 return pair_slots
 
             overflowed = False
-            for l_lay, r_lay in pairs:
+            max_pair_steps = _MAX_BY_NAME_LAYOUTS * 4
+            for pairs_checked, (l_lay, r_lay) in enumerate(pairs, start=1):
+                if pairs_checked > max_pair_steps:
+                    overflowed = True
+                    break
                 result_layouts.append(_merge_positional_pair(l_lay, r_lay))
                 if len(result_layouts) > _MAX_BY_NAME_LAYOUTS:
                     result_layouts = _dedup_layouts(result_layouts)
