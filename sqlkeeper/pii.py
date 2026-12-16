@@ -119,6 +119,7 @@ class _OutputSlot:
     generated_names: tuple[str, ...] = ()
     quoted: bool = False
     primary_generated_names: tuple[str, ...] = ()
+    has_ambiguous_unaliased_name: bool = False
 
 
 @dataclass
@@ -374,6 +375,9 @@ def _clone_slot(slot: _OutputSlot, **overrides: Any) -> _OutputSlot:
         quoted=overrides.get("quoted", slot.quoted),
         primary_generated_names=overrides.get(
             "primary_generated_names", slot.primary_generated_names
+        ),
+        has_ambiguous_unaliased_name=overrides.get(
+            "has_ambiguous_unaliased_name", slot.has_ambiguous_unaliased_name
         ),
     )
 
@@ -1864,33 +1868,221 @@ def _is_array_keyword_syntax(
         return False
 
 
-def _is_prefix_not_escape(
+def _has_infix_not_like(
     not_node: exp.Not,
     source_sql: str | None,
     dialect: str | None,
 ) -> bool:
-    """Return True when ``NOT`` appeared before the subject of ``LIKE/ILIKE ESCAPE`` (prefix NOT)."""
-    if not source_sql or not isinstance(not_node.this, exp.Escape):
+    """Return True when ``NOT`` appeared infix between the subject and pattern of ``LIKE/ILIKE ESCAPE``.
+
+    Distinguishes:
+    - ``name NOT ILIKE 's%' ESCAPE '#'`` -> True (DuckDB ``main.not_ilike_escape(...)``)
+    - ``NOT (name NOT ILIKE 's%' ESCAPE '#')`` -> inner True, outer False (DuckDB ``(NOT main.not_ilike_escape(...))``)
+    - ``NOT name ILIKE 's%' ESCAPE '#'`` -> False (DuckDB ``(NOT main.ilike_escape(...))``)
+    - ``NOT (name ILIKE 's%' ESCAPE '#')`` -> False (DuckDB ``(NOT main.ilike_escape(...))``)
+    """
+    if not isinstance(not_node.this, exp.Escape):
         return False
     like_node = not_node.this.this
-    if not isinstance(like_node, (exp.Like, exp.ILike)) or like_node.this is None:
+    if not isinstance(like_node, (exp.Like, exp.ILike)):
         return False
-    subj_start, _ = _node_source_span(like_node.this)
-    if subj_start is None or subj_start <= 0 or subj_start > len(source_sql):
-        return False
-    prefix = source_sql[:subj_start]
-    if "not" not in prefix.lower():
+    if not source_sql:
+        return True
+    if like_node.this is None or like_node.expression is None:
+        return True
+    _, subj_end = _node_source_span(like_node.this)
+    pat_start, _ = _node_source_span(like_node.expression)
+    if (
+        subj_end is None
+        or pat_start is None
+        or subj_end < 0
+        or pat_start <= subj_end
+        or pat_start > len(source_sql)
+    ):
+        return True
+    between = source_sql[subj_end + 1 : pat_start]
+    if "not" not in between.lower():
         return False
     try:
         from sqlglot.dialects.dialect import Dialect
         from sqlglot.tokens import TokenType
 
-        tokens = Dialect.get_or_raise(dialect).tokenize(prefix)
-        while tokens and tokens[-1].token_type == TokenType.L_PAREN:
-            tokens.pop()
-        return bool(tokens) and tokens[-1].token_type == TokenType.NOT
+        tokens = Dialect.get_or_raise(dialect).tokenize(between)
+        return any(t.token_type == TokenType.NOT for t in tokens)
+    except Exception:
+        return True
+
+
+def _next_token_is_lparen(suffix: str, dialect: str | None) -> bool:
+    """Return True when the first SQL token in ``suffix`` (skipping whitespace/comments) is ``(``."""
+    stripped = suffix.lstrip()
+    if stripped.startswith("("):
+        return True
+    if "(" not in stripped:
+        return False
+    try:
+        from sqlglot.dialects.dialect import Dialect
+        from sqlglot.tokens import TokenType
+
+        tokens = Dialect.get_or_raise(dialect).tokenize(stripped)
+        return bool(tokens) and tokens[0].token_type == TokenType.L_PAREN
     except Exception:
         return False
+
+
+def _projection_source_tokens(
+    select_expr: exp.Select,
+    proj_idx: int,
+    source_sql: str | None,
+    dialect: str | None,
+) -> list[Any] | None:
+    """Return the exact SQLGlot tokens for ``select_expr.expressions[proj_idx]`` via sibling/FROM bounds."""
+    if not source_sql:
+        return None
+    exprs = select_expr.expressions
+    if proj_idx < 0 or proj_idx >= len(exprs):
+        return None
+    try:
+        from sqlglot.dialects.dialect import Dialect
+        from sqlglot.tokens import TokenType
+
+        d_inst = Dialect.get_or_raise(dialect)
+        # 1. Bounded on the right by the next projection sibling
+        if proj_idx + 1 < len(exprs):
+            next_start, _ = _node_source_span(exprs[proj_idx + 1])
+            if next_start is not None and 0 < next_start <= len(source_sql):
+                toks = d_inst.tokenize(source_sql[:next_start])
+                idx = len(toks) - 1
+                while idx >= 0 and toks[idx].token_type != TokenType.COMMA:
+                    idx -= 1
+                if idx > 0:
+                    idx -= 1
+                    collected: list[Any] = []
+                    p_depth = 0
+                    b_depth = 0
+                    stop_types = {
+                        TokenType.COMMA,
+                        TokenType.SELECT,
+                        TokenType.DISTINCT,
+                        TokenType.ALL,
+                    }
+                    while idx >= 0:
+                        tt = toks[idx].token_type
+                        if tt == TokenType.R_PAREN:
+                            p_depth += 1
+                        elif tt == TokenType.L_PAREN:
+                            if p_depth == 0:
+                                break
+                            p_depth -= 1
+                        elif tt == TokenType.R_BRACKET:
+                            b_depth += 1
+                        elif tt == TokenType.L_BRACKET:
+                            if b_depth == 0:
+                                break
+                            b_depth -= 1
+                        elif p_depth == 0 and b_depth == 0 and tt in stop_types:
+                            break
+                        collected.append(toks[idx])
+                        idx -= 1
+                    if collected:
+                        collected.reverse()
+                        return collected
+
+        # 2. Bounded on the left by the previous projection sibling
+        if proj_idx > 0:
+            _, prev_end = _node_source_span(exprs[proj_idx - 1])
+            if prev_end is not None and 0 <= prev_end < len(source_sql):
+                toks = d_inst.tokenize(source_sql[prev_end + 1 :])
+                idx = 0
+                p_depth = 0
+                b_depth = 0
+                while idx < len(toks):
+                    tt = toks[idx].token_type
+                    if tt == TokenType.L_PAREN:
+                        p_depth += 1
+                    elif tt == TokenType.R_PAREN and p_depth > 0:
+                        p_depth -= 1
+                    elif tt == TokenType.L_BRACKET:
+                        b_depth += 1
+                    elif tt == TokenType.R_BRACKET and b_depth > 0:
+                        b_depth -= 1
+                    elif p_depth == 0 and b_depth == 0 and tt == TokenType.COMMA:
+                        idx += 1
+                        break
+                    idx += 1
+                collected = []
+                p_depth = 0
+                b_depth = 0
+                stop_after = {
+                    TokenType.COMMA,
+                    TokenType.FROM,
+                    TokenType.WHERE,
+                    TokenType.UNION,
+                    TokenType.INTERSECT,
+                    TokenType.EXCEPT,
+                    TokenType.ORDER_BY,
+                    TokenType.LIMIT,
+                    TokenType.SEMICOLON,
+                }
+                while idx < len(toks):
+                    tt = toks[idx].token_type
+                    if tt == TokenType.L_PAREN:
+                        p_depth += 1
+                    elif tt == TokenType.R_PAREN:
+                        if p_depth == 0:
+                            break
+                        p_depth -= 1
+                    elif tt == TokenType.L_BRACKET:
+                        b_depth += 1
+                    elif tt == TokenType.R_BRACKET:
+                        if b_depth == 0:
+                            break
+                        b_depth -= 1
+                    elif p_depth == 0 and b_depth == 0 and tt in stop_after:
+                        break
+                    collected.append(toks[idx])
+                    idx += 1
+                if collected:
+                    return collected
+
+        # 3. Single projection bounded by FROM clause
+        if len(exprs) == 1 and select_expr.args.get("from_") is not None:
+            from_start, _ = _node_source_span(select_expr.args["from_"])
+            if from_start is not None and 0 < from_start <= len(source_sql):
+                toks = d_inst.tokenize(source_sql[:from_start])
+                idx = len(toks) - 1
+                while idx >= 0 and toks[idx].token_type != TokenType.FROM:
+                    idx -= 1
+                if idx > 0:
+                    idx -= 1
+                    collected = []
+                    p_depth = 0
+                    b_depth = 0
+                    stop_types = {TokenType.SELECT, TokenType.DISTINCT, TokenType.ALL}
+                    while idx >= 0:
+                        tt = toks[idx].token_type
+                        if tt == TokenType.R_PAREN:
+                            p_depth += 1
+                        elif tt == TokenType.L_PAREN:
+                            if p_depth == 0:
+                                break
+                            p_depth -= 1
+                        elif tt == TokenType.R_BRACKET:
+                            b_depth += 1
+                        elif tt == TokenType.L_BRACKET:
+                            if b_depth == 0:
+                                break
+                            b_depth -= 1
+                        elif p_depth == 0 and b_depth == 0 and tt in stop_types:
+                            break
+                        collected.append(toks[idx])
+                        idx -= 1
+                    if collected:
+                        collected.reverse()
+                        return collected
+    except Exception:
+        return None
+    return None
 
 
 def _canonicalize_duckdb_ast(
@@ -1919,11 +2111,7 @@ def _canonicalize_duckdb_ast(
         nonlocal case_copied_nodes
         # Record before child recursion whether `NOT` was infix `name NOT ILIKE ... ESCAPE ...`
         # (not parenthesized `NOT (name ...)` and not prefix `NOT name ILIKE ... ESCAPE ...`).
-        direct_not_escape = (
-            isinstance(cur, exp.Not)
-            and isinstance(cur.this, exp.Escape)
-            and not _is_prefix_not_escape(cur, source_sql, dialect)
-        )
+        direct_not_escape = _has_infix_not_like(cur, source_sql, dialect)
         for arg_key, arg_val in list(cur.args.items()):
             child_in_window = (isinstance(cur, exp.Window) and arg_key == "this") or (
                 in_window_target and isinstance(cur, exp.Filter) and arg_key == "this"
@@ -2144,6 +2332,8 @@ def _restore_source_func_names(
     node: exp.Expression,
     source_sql: str | None,
     dialect: str | None = None,
+    *,
+    proj_tokens: list[Any] | None = None,
 ) -> exp.Expression:
     """Return an AST copy with SQLGlot-canonicalized function spellings and infix ``**``/``^`` restored.
 
@@ -2180,7 +2370,13 @@ def _restore_source_func_names(
             if arr_kind is True:
                 cur.meta["duckdb_array_kw"] = True
             elif arr_kind is None:
-                cur.meta["duckdb_array_ambiguous"] = True
+                if proj_tokens is not None:
+                    from sqlglot.tokens import TokenType
+
+                    if any(t.token_type == TokenType.ARRAY for t in proj_tokens):
+                        cur.meta["duckdb_array_kw"] = True
+                else:
+                    cur.meta["duckdb_array_ambiguous"] = True
             return cur
         meta = cur.meta or {}
         start = meta.get("start")
@@ -2230,6 +2426,15 @@ def _restore_source_func_names(
                         elif t.token_type == TokenType.CARET:
                             cur.meta["duckdb_pow_op"] = "^"
                         break
+                elif proj_tokens is not None:
+                    has_dstar = any(t.token_type == TokenType.DSTAR for t in proj_tokens)
+                    has_caret = any(t.token_type == TokenType.CARET for t in proj_tokens)
+                    if has_dstar and not has_caret:
+                        cur.meta["duckdb_pow_op"] = "**"
+                    elif has_caret and not has_dstar:
+                        cur.meta["duckdb_pow_op"] = "^"
+                    else:
+                        cur.meta["duckdb_pow_ambiguous"] = True
                 else:
                     # Neither operand has offsets (e.g. `NULL ^ NULL` or `NULL ** NULL`).
                     cur.meta["duckdb_pow_ambiguous"] = True
@@ -2252,7 +2457,7 @@ def _restore_source_func_names(
             orig_name = raw_name
         if not _PLAIN_SQL_IDENT_RE.match(orig_name):
             return cur
-        if not source_sql[end + 1 :].lstrip().startswith("("):
+        if not _next_token_is_lparen(source_sql[end + 1 :], dialect):
             return cur
         orig_low = _ascii_lower(orig_name)
         if isinstance(cur, exp.Pow):
@@ -2337,6 +2542,8 @@ def _unaliased_expr_name_groups(
     dialect: str | None = None,
     *,
     source_sql: str | None = None,
+    proj_tokens: list[Any] | None = None,
+    ambiguous_out: list[bool] | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return ``(primary_names, all_names)`` for an unaliased expression.
 
@@ -2375,7 +2582,9 @@ def _unaliased_expr_name_groups(
 
     def _add_sql_forms(node: exp.Expression) -> list[str]:
         raw_forms: list[str] = []
-        base_node = _restore_source_func_names(node, source_sql, dialect)
+        base_node = _restore_source_func_names(
+            node, source_sql, dialect, proj_tokens=proj_tokens
+        )
         render_nodes: list[exp.Expression] = [base_node]
         if any(getattr(ident, "quoted", False) for ident in base_node.find_all(exp.Identifier)):
             render_nodes.append(_strip_identifier_quotes(base_node))
@@ -2397,10 +2606,13 @@ def _unaliased_expr_name_groups(
 
             for rn in list(render_nodes):
                 render_nodes.append(rn.copy().transform(_restore_substr, copy=False))
-        if any(
+        is_pow_ambiguous = any(
             isinstance(p, exp.Pow) and (p.meta or {}).get("duckdb_pow_ambiguous")
             for p in base_node.find_all(exp.Pow)
-        ):
+        )
+        if is_pow_ambiguous:
+            if ambiguous_out is not None:
+                ambiguous_out.append(True)
             # When neither operand of an infix `Pow` has token offsets (e.g. `NULL ^ NULL`),
             # emit both `^` and `**` forms conservatively.
             for op in ("^", "**"):
@@ -2410,10 +2622,13 @@ def _unaliased_expr_name_groups(
                         if (p.meta or {}).get("duckdb_pow_ambiguous"):
                             p.meta["duckdb_pow_op"] = op
                     render_nodes.append(clone_pow)
-        if any(
+        is_arr_ambiguous = any(
             isinstance(a, exp.Array) and (a.meta or {}).get("duckdb_array_ambiguous")
             for a in base_node.find_all(exp.Array)
-        ):
+        )
+        if is_arr_ambiguous:
+            if ambiguous_out is not None:
+                ambiguous_out.append(True)
             for rn in list(render_nodes):
                 clone_arr = rn.copy()
                 for a in clone_arr.find_all(exp.Array):
@@ -2435,47 +2650,71 @@ def _unaliased_expr_name_groups(
                 for rn in render_nodes
             )
 
-        for rnode in render_nodes:
-            if dialect:
-                try:
-                    raw_forms.append(_render_expr_sql(rnode, dialect))
-                except Exception:
-                    pass
-            try:
-                raw_forms.append(_render_expr_sql(rnode, None))
-            except Exception:
-                pass
+        # For DuckDB expressions whose raw SQLGlot rendering conflates distinct DuckDB names
+        # (such as prefix vs infix `NOT ... LIKE/ILIKE ESCAPE`, or `[x]` vs `ARRAY[x]`),
+        # emit the canonical DuckDB AST forms FIRST so `by_unaliased_exact` uses DuckDB's real name.
+        prefer_duckdb_canonical = dialect == "duckdb" and (
+            base_node.find(exp.Escape) is not None or base_node.find(exp.Array) is not None
+        )
 
         expanded_forms: list[str] = []
-        is_substr_call = isinstance(node, exp.Substring) and "start" in (node.meta or {})
-        for form in raw_forms:
-            lower_form = form.lower()
-            if is_substr_call and lower_form.startswith("substring("):
-                # Preserve exact SUBSTR(...) spelling without cross-polluting SUBSTRING(...)
-                base_form = "substr(" + form[len("substring(") :]
-            else:
-                base_form = form
-            expanded_forms.append(base_form)
 
-            duckdb_form = _canonicalize_duckdb_expr_name(base_form)
-            if duckdb_form.lower() != base_form.lower():
-                expanded_forms.append(duckdb_form)
-
-        for dnode in duckdb_ast_nodes:
-            d_raw: list[str] = []
-            if dialect:
+        if prefer_duckdb_canonical:
+            for dnode in duckdb_ast_nodes:
+                d_raw: list[str] = []
                 try:
                     d_raw.append(_render_expr_sql(dnode, dialect))
                 except Exception:
                     pass
-            try:
-                d_raw.append(_render_expr_sql(dnode, None))
-            except Exception:
-                pass
-            for form in d_raw:
-                duckdb_form = _canonicalize_duckdb_expr_name(form)
-                if duckdb_form:
+                try:
+                    d_raw.append(_render_expr_sql(dnode, None))
+                except Exception:
+                    pass
+                for form in d_raw:
+                    duckdb_form = _canonicalize_duckdb_expr_name(form)
+                    if duckdb_form:
+                        expanded_forms.append(duckdb_form)
+        else:
+            for rnode in render_nodes:
+                if dialect:
+                    try:
+                        raw_forms.append(_render_expr_sql(rnode, dialect))
+                    except Exception:
+                        pass
+                try:
+                    raw_forms.append(_render_expr_sql(rnode, None))
+                except Exception:
+                    pass
+
+            is_substr_call = isinstance(node, exp.Substring) and "start" in (node.meta or {})
+            for form in raw_forms:
+                lower_form = form.lower()
+                if is_substr_call and lower_form.startswith("substring("):
+                    # Preserve exact SUBSTR(...) spelling without cross-polluting SUBSTRING(...)
+                    base_form = "substr(" + form[len("substring(") :]
+                else:
+                    base_form = form
+                expanded_forms.append(base_form)
+
+                duckdb_form = _canonicalize_duckdb_expr_name(base_form)
+                if duckdb_form.lower() != base_form.lower():
                     expanded_forms.append(duckdb_form)
+
+            for dnode in duckdb_ast_nodes:
+                d_raw = []
+                if dialect:
+                    try:
+                        d_raw.append(_render_expr_sql(dnode, dialect))
+                    except Exception:
+                        pass
+                try:
+                    d_raw.append(_render_expr_sql(dnode, None))
+                except Exception:
+                    pass
+                for form in d_raw:
+                    duckdb_form = _canonicalize_duckdb_expr_name(form)
+                    if duckdb_form:
+                        expanded_forms.append(duckdb_form)
 
         for form in expanded_forms:
             _add_primary(form)
@@ -3784,7 +4023,7 @@ class _PiiAnalyzer:
             local_opaque_origins: list[_PiiOrigin] = []
             local_ordinal = 0
 
-            for proj in expr.expressions:
+            for proj_idx, proj in enumerate(expr.expressions):
                 if isinstance(proj, exp.Star):
                     star_targets = [(key, node, src) for key, (node, src) in selected.items()]
                     (
@@ -3836,6 +4075,7 @@ class _PiiAnalyzer:
                     continue
 
                 # Regular projection expression
+                has_ambiguous_name = False
                 if isinstance(proj, exp.Alias) and proj.alias:
                     alias_node = proj.args.get("alias")
                     is_quoted = bool(getattr(alias_node, "quoted", False))
@@ -3865,9 +4105,22 @@ class _PiiAnalyzer:
                     display_name = None
                     output_name = None
                     target_expr = proj
-                    primary_generated_names, generated_names = _unaliased_expr_name_groups(
-                        target_expr, self._dialect, source_sql=self._source_sql
+                    proj_tokens = (
+                        _projection_source_tokens(
+                            expr, proj_idx, self._source_sql, self._dialect
+                        )
+                        if self._source_sql and _node_source_span(target_expr) == (None, None)
+                        else None
                     )
+                    ambig_flag: list[bool] = []
+                    primary_generated_names, generated_names = _unaliased_expr_name_groups(
+                        target_expr,
+                        self._dialect,
+                        source_sql=self._source_sql,
+                        proj_tokens=proj_tokens,
+                        ambiguous_out=ambig_flag,
+                    )
+                    has_ambiguous_name = bool(ambig_flag)
 
                 direct_origins, expr_wildcards, has_dyn_cols = self._collect_expr_origins(
                     target_expr, scope
@@ -3888,6 +4141,7 @@ class _PiiAnalyzer:
                         generated_names=generated_names,
                         quoted=is_quoted,
                         primary_generated_names=primary_generated_names,
+                        has_ambiguous_unaliased_name=has_ambiguous_name,
                     )
                 )
                 local_ordinal += 1
@@ -4354,11 +4608,18 @@ class _PiiAnalyzer:
                                     # When `source_sql` is unavailable, SQLGlot conflates function
                                     # spellings like `ceil(id)` and `ceiling(id)`; branch both
                                     # merged and appended layouts instead of merging unconditionally.
-                                    exact_is_safe = exact_un_ord is not None and (
-                                        self._source_sql is not None
-                                        or not any(
-                                            fn in _DUCKDB_COMPATIBLE_FUNC_MAP
-                                            for fn in _expr_column_and_literal_tokens(un_forms[0])[4]
+                                    exact_is_safe = (
+                                        exact_un_ord is not None
+                                        and not slot.has_ambiguous_unaliased_name
+                                        and not st.built[exact_un_ord].has_ambiguous_unaliased_name
+                                        and (
+                                            self._source_sql is not None
+                                            or not any(
+                                                fn in _DUCKDB_COMPATIBLE_FUNC_MAP
+                                                for fn in _expr_column_and_literal_tokens(
+                                                    un_forms[0]
+                                                )[4]
+                                            )
                                         )
                                     )
                                     if exact_is_safe and exact_un_ord is not None:
