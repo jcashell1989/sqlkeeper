@@ -880,13 +880,13 @@ _SQL_NUMERIC_LITERAL_RE = re.compile(
     r"(?!\w)"
 )
 _SQL_COMP_OP_RE = re.compile(
-    r"!=|<>|<=|>=|~~~|~~\*|~~|=|<|>|\b(?:i?like|glob)\b",
+    r"!=|<>|<=|>=|!~~\*|!~~|~~~|~~\*|~~|=|<|>|\b(?:i?like|glob)\b",
     re.IGNORECASE,
 )
 _SQL_ARITH_OP_RE = re.compile(r"\|\||\*\*|[+\-/*%]")
 _POW_CALL_RE = re.compile(r"\b(?:pow|power)\s*\(", re.IGNORECASE)
-_SIMPLE_CASE_START_RE = re.compile(r"^\s*case\s+(?!when\b)", re.IGNORECASE)
-_ANY_CASE_START_RE = re.compile(r"^\s*case\b", re.IGNORECASE)
+_SIMPLE_CASE_ANYWHERE_RE = re.compile(r"\bcase\s+(?!when\b)", re.IGNORECASE)
+_ANY_CASE_ANYWHERE_RE = re.compile(r"\bcase\b", re.IGNORECASE)
 _DUCKDB_BOOL_CAST_PREFIX_RE = re.compile(r"\bcast\s*\(\s*$", re.IGNORECASE)
 _DUCKDB_BOOL_CAST_SUFFIX_RE = re.compile(r"^\s+as\s+boolean\s*\)", re.IGNORECASE)
 _DUCKDB_DOUBLE_CAST_SUFFIX_RE = re.compile(r"^\s+as\s+double\s*\)", re.IGNORECASE)
@@ -1037,6 +1037,30 @@ def _funcs_compatible(f_alias: str, f_expr: str) -> bool:
     return f_expr in _DUCKDB_COMPATIBLE_FUNC_MAP.get(f_alias, frozenset())
 
 
+def _func_tuples_compatible(
+    alias_funcs: tuple[str, ...],
+    expr_funcs: tuple[str, ...],
+) -> bool:
+    """Return True if two ordered function-name tuples are element-wise DuckDB-compatible."""
+    if len(alias_funcs) != len(expr_funcs):
+        return False
+    return all(_funcs_compatible(fa, fe) for fa, fe in zip(alias_funcs, expr_funcs, strict=True))
+
+
+def _func_sets_compatible(
+    alias_funcs: tuple[str, ...],
+    expr_funcs: tuple[str, ...],
+) -> bool:
+    """Return True if every function on each side has a DuckDB-compatible match on the other."""
+    if not alias_funcs and not expr_funcs:
+        return True
+    if not alias_funcs or not expr_funcs:
+        return False
+    return all(any(_funcs_compatible(fa, fe) for fe in expr_funcs) for fa in alias_funcs) and all(
+        any(_funcs_compatible(fa, fe) for fa in alias_funcs) for fe in expr_funcs
+    )
+
+
 def _normalize_sql_number(raw: str) -> str:
     """Normalize a numeric SQL literal (integers, decimals, underscores, scientific notation)."""
     cleaned = raw.replace("_", "")
@@ -1058,13 +1082,16 @@ def _expr_column_and_literal_tokens(
     tuple[str, ...],
     tuple[str, ...],
     tuple[str, ...],
+    tuple[str, ...],
     bool,
     int,
+    bool,
+    bool,
 ]:
-    """Return ordered ``(cols, nums, strs, bools, comp_ops, arith_ops, has_not, null_count)``.
+    """Return ordered ``(cols, nums, strs, bools, funcs, comp_ops, arith_ops, has_not, null_count, has_case, has_simple_case)``.
 
-    Excludes SQL keywords/type names, function names immediately followed by ``(``, and
-    schema/catalog qualifiers preceding a function call (e.g. ``main.`` in ``main."trim"(email)``).
+    Excludes SQL keywords/type names and schema/catalog qualifiers preceding a function call
+    (e.g. ``main.`` in ``main."trim"(email)``). Records non-keyword function call names in order.
     Numeric literals (including decimals, trailing-dot floats, scientific notation such as
     ``1e2`` / ``1.e2`` / ``100.0``, and quoted numeric literals inside ``CAST('<num>' AS DOUBLE)``)
     are normalized via :class:`decimal.Decimal` in left-to-right order. DuckDB's synthetic
@@ -1109,9 +1136,12 @@ def _expr_column_and_literal_tokens(
 
     masked_no_nums = _SQL_NUMERIC_LITERAL_RE.sub(_consume_number, masked)
 
-    # Extract comparison/pattern operators outside quoted segments in order, normalizing DuckDB aliases.
+    # Extract comparison/pattern operators outside quoted segments in order, normalizing DuckDB
+    # aliases, and blank them out before scanning arithmetic ops so `*` in `~~*` is never
+    # misclassified as multiplication.
     comp_ops: list[str] = []
-    for op_match in _SQL_COMP_OP_RE.finditer(masked_no_nums):
+
+    def _consume_comp_op(op_match: re.Match[str]) -> str:
         raw_op = _ascii_lower(op_match.group(0))
         if raw_op == "<>":
             comp_ops.append("!=")
@@ -1123,11 +1153,14 @@ def _expr_column_and_literal_tokens(
             comp_ops.append("~~~")
         else:
             comp_ops.append(raw_op)
+        return " " * (op_match.end() - op_match.start())
+
+    masked_no_comp = _SQL_COMP_OP_RE.sub(_consume_comp_op, masked_no_nums)
 
     # Extract binary arithmetic/concat operators (`||`, `**`, `+`, `-`, `*`, `/`, `%`),
     # skipping unary `+` (dropped by SQLGlot) and `(*)` wildcards (such as `count(*)`).
     arith_ops: list[str] = []
-    for op_match in _SQL_ARITH_OP_RE.finditer(masked_no_nums):
+    for op_match in _SQL_ARITH_OP_RE.finditer(masked_no_comp):
         raw_op = op_match.group(0)
         if raw_op in ("+", "*"):
             # Look backward in `masked` (before numeric blanking) to distinguish binary vs unary/wildcard.
@@ -1145,8 +1178,11 @@ def _expr_column_and_literal_tokens(
 
     col_tokens: list[str] = []
     bool_tokens: list[str] = []
+    func_tokens: list[str] = []
     has_not = False
     null_count = 0
+    has_case = bool(_ANY_CASE_ANYWHERE_RE.search(masked_no_nums))
+    has_simple_case = bool(_SIMPLE_CASE_ANYWHERE_RE.search(masked_no_nums))
     seg_n = len(masked_no_nums)
     for match in _EXPR_TOKEN_RE.finditer(masked_no_nums):
         raw_tok = match.group(0)
@@ -1170,6 +1206,7 @@ def _expr_column_and_literal_tokens(
         while pos < seg_n and masked_no_nums[pos].isspace():
             pos += 1
         if pos < seg_n and masked_no_nums[pos] == "(":
+            func_tokens.append(tok)
             continue
         if (
             pos < seg_n
@@ -1183,10 +1220,13 @@ def _expr_column_and_literal_tokens(
         tuple(num_tokens),
         tuple(str_tokens),
         tuple(bool_tokens),
+        tuple(func_tokens),
         tuple(comp_ops),
         tuple(arith_ops),
         has_not,
         null_count,
+        has_case,
+        has_simple_case,
     )
 
 
@@ -1276,20 +1316,26 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
         alias_nums,
         alias_strs,
         alias_bools,
+        alias_funcs,
         alias_comp_ops,
         alias_arith_ops,
         alias_has_not,
         alias_nulls,
+        alias_has_case,
+        _alias_has_simple_case,
     ) = _expr_column_and_literal_tokens(alias_key)
     (
         expr_cols,
         expr_nums,
         expr_strs,
         expr_bools,
+        expr_funcs,
         expr_comp_ops,
         expr_arith_ops,
         expr_has_not,
         expr_nulls,
+        _expr_has_case,
+        expr_has_simple_case,
     ) = _expr_column_and_literal_tokens(expr_sql)
 
     f_alias = _leading_func_name(alias_key)
@@ -1304,13 +1350,12 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
         or alias_strs != expr_strs
         or alias_bools != expr_bools
     ):
-        # When an unexpanded nested simple `CASE` hits the AST copy bound, DuckDB's searched
-        # `CASE` repeats subject tokens across branches; preserve conservative lineage via sets.
-        unwrapped_alias = _unwrap_outer_parens(alias_key)
-        unwrapped_expr = _unwrap_outer_parens(expr_sql)
+        # When an unexpanded nested simple `CASE` hits the AST copy bound (either top-level or
+        # inside a function/expression), DuckDB's searched `CASE` repeats subject tokens across
+        # branches; preserve conservative lineage via sets.
         is_bounded_case = bool(
-            _ANY_CASE_START_RE.match(unwrapped_alias)
-            and _SIMPLE_CASE_START_RE.match(unwrapped_expr)
+            alias_has_case
+            and expr_has_simple_case
             and frozenset(alias_cols) == frozenset(expr_cols)
             and frozenset(alias_nums) == frozenset(expr_nums)
             and frozenset(alias_strs) == frozenset(expr_strs)
@@ -1329,6 +1374,7 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
     ):
         return False
 
+    pow_bridge = False
     if alias_arith_ops != expr_arith_ops:
         if is_bounded_case and frozenset(alias_arith_ops) == frozenset(expr_arith_ops):
             pass
@@ -1341,6 +1387,25 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
             )
             if not pow_bridge:
                 return False
+
+    # Compare non-keyword function call names (catching e.g. `abs(id) + 1` vs `ceiling(id) + 1`)
+    # while tolerating DuckDB operator<->function rewrites (`**` <-> `power`, `LIKE ... ESCAPE` <-> `like_escape`).
+    cmp_alias_funcs = alias_funcs
+    cmp_expr_funcs = expr_funcs
+    if pow_bridge:
+        cmp_alias_funcs = tuple(f for f in cmp_alias_funcs if f not in ("pow", "power"))
+        cmp_expr_funcs = tuple(f for f in cmp_expr_funcs if f not in ("pow", "power"))
+    if ("like_escape" in cmp_alias_funcs and any(op in ("~~", "~~*") for op in expr_comp_ops)) or (
+        "like_escape" in cmp_expr_funcs and any(op in ("~~", "~~*") for op in alias_comp_ops)
+    ):
+        cmp_alias_funcs = tuple(f for f in cmp_alias_funcs if f != "like_escape")
+        cmp_expr_funcs = tuple(f for f in cmp_expr_funcs if f != "like_escape")
+
+    if is_bounded_case:
+        if not _func_sets_compatible(cmp_alias_funcs, cmp_expr_funcs):
+            return False
+    elif not _func_tuples_compatible(cmp_alias_funcs, cmp_expr_funcs):
+        return False
 
     if not (alias_cols or alias_nums or alias_strs or alias_bools):
         # Allow NULL-only function calls (e.g. `TRIM(NULL)` <-> `main."trim"(NULL)`) when both
@@ -1867,9 +1932,80 @@ def _canonicalize_duckdb_expr_name(form: str) -> str:
     return "".join(rebuilt)
 
 
+_SKIP_SOURCE_FUNC_RESTORE_TYPES = (
+    exp.Anonymous,
+    exp.Cast,
+    exp.TryCast,
+    exp.Trim,
+    exp.Extract,
+    exp.Case,
+    exp.Interval,
+    exp.Window,
+    exp.Filter,
+    exp.Count,
+    exp.Coalesce,
+    exp.Binary,
+    exp.Unary,
+)
+
+
+def _restore_source_func_names(node: exp.Expression, source_sql: str | None) -> exp.Expression:
+    """Return an AST copy with SQLGlot-canonicalized function spellings restored from ``source_sql``.
+
+    For example, preserves ``ceiling(id)`` vs ``ceil(id)``, ``char_length(name)`` vs ``len(name)``,
+    ``substr(...)`` vs ``substring(...)``, and ``log10(id)`` vs ``log(10, id)`` so DuckDB
+    ``UNION BY NAME`` distinguishes distinct source spellings instead of conflating them.
+    """
+    if not source_sql:
+        return node
+    sql_len = len(source_sql)
+
+    def _rewrite_fn(cur: exp.Expression) -> exp.Expression:
+        meta = cur.meta or {}
+        start = meta.get("start")
+        end = meta.get("end")
+        if (
+            not isinstance(cur, exp.Func)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+            or start < 0
+            or end < start
+            or end >= sql_len
+        ):
+            return cur
+        orig_name = source_sql[start : end + 1]
+        if not _PLAIN_SQL_IDENT_RE.match(orig_name):
+            return cur
+        if not source_sql[end + 1 :].lstrip().startswith("("):
+            return cur
+        orig_low = _ascii_lower(orig_name)
+        if isinstance(cur, exp.Substring):
+            if orig_low == "substr":
+                args = [
+                    a
+                    for a in (cur.this, cur.args.get("start"), cur.args.get("length"))
+                    if a is not None
+                ]
+                return exp.Anonymous(this=orig_name, expressions=args)
+            return cur
+        if isinstance(cur, exp.Log):
+            if orig_low in ("log10", "log2") and cur.expression is not None:
+                return exp.Anonymous(this=orig_name, expressions=[cur.expression])
+            return cur
+        if isinstance(cur, _SKIP_SOURCE_FUNC_RESTORE_TYPES):
+            return cur
+        if orig_low != _ascii_lower(cur.sql_name()):
+            return exp.Anonymous(this=orig_name, expressions=list(cur.iter_expressions()))
+        return cur
+
+    return node.copy().transform(_rewrite_fn, copy=False)
+
+
 def _unaliased_expr_name_groups(
     expr: exp.Expression,
     dialect: str | None = None,
+    *,
+    source_sql: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return ``(primary_names, all_names)`` for an unaliased expression.
 
@@ -1908,14 +2044,15 @@ def _unaliased_expr_name_groups(
 
     def _add_sql_forms(node: exp.Expression) -> list[str]:
         raw_forms: list[str] = []
-        render_nodes: list[exp.Expression] = [node]
-        if any(getattr(ident, "quoted", False) for ident in node.find_all(exp.Identifier)):
-            render_nodes.append(_strip_identifier_quotes(node))
-        # Preserve nested `SUBSTR(...)` spelling (SQLGlot parses `substr(...)` as
-        # `exp.Substring` with `"start"` token metadata and renders it as `SUBSTRING(...)`).
-        if any(
+        base_node = _restore_source_func_names(node, source_sql)
+        render_nodes: list[exp.Expression] = [base_node]
+        if any(getattr(ident, "quoted", False) for ident in base_node.find_all(exp.Identifier)):
+            render_nodes.append(_strip_identifier_quotes(base_node))
+        # Preserve nested `SUBSTR(...)` spelling even when `source_sql` is unavailable
+        # (SQLGlot parses `substr(...)` as `exp.Substring` with `"start"` token metadata).
+        if not source_sql and any(
             isinstance(sub, exp.Substring) and "start" in (sub.meta or {})
-            for sub in node.find_all(exp.Substring)
+            for sub in base_node.find_all(exp.Substring)
         ):
             def _restore_substr(cur: exp.Expression) -> exp.Expression:
                 if isinstance(cur, exp.Substring) and "start" in (cur.meta or {}):
@@ -1930,7 +2067,7 @@ def _unaliased_expr_name_groups(
             for rn in list(render_nodes):
                 render_nodes.append(rn.copy().transform(_restore_substr, copy=False))
         duckdb_ast_nodes = [_canonicalize_duckdb_ast(rn) for rn in render_nodes]
-        if node.find(exp.Interval) is not None:
+        if base_node.find(exp.Interval) is not None:
             duckdb_ast_nodes.extend(
                 _canonicalize_duckdb_ast(rn, interval_string_literal=True)
                 for rn in render_nodes
@@ -2191,7 +2328,11 @@ def _matches_wildcard_restricted_name(col_lower: str, wildcard_names: set[str]) 
 # ---------------------------------------------------------------------------
 
 
-def _has_leading_unary_plus(col: exp.Column, source_sql: str | None) -> bool:
+def _has_leading_unary_plus(
+    col: exp.Column,
+    source_sql: str | None,
+    dialect: str | None = None,
+) -> bool:
     """Return True when a bare ``SELECT +col`` projection had a unary ``+`` stripped by SQLGlot."""
     if not source_sql:
         return False
@@ -2201,10 +2342,23 @@ def _has_leading_unary_plus(col: exp.Column, source_sql: str | None) -> bool:
     start = (parts[0].meta or {}).get("start")
     if not isinstance(start, int) or start <= 0 or start > len(source_sql):
         return False
+    prefix = source_sql[:start]
+    if "+" not in prefix:
+        return False
     j = start - 1
-    while j >= 0 and source_sql[j].isspace():
+    while j >= 0 and prefix[j].isspace():
         j -= 1
-    return j >= 0 and source_sql[j] == "+"
+    if j >= 0 and prefix[j] == "+":
+        return True
+    # Handle comments between unary `+` and the column (e.g. `+ /* note */ id`, `+ -- note\n id`).
+    try:
+        from sqlglot.dialects.dialect import Dialect
+        from sqlglot.tokens import TokenType
+
+        tokens = Dialect.get_or_raise(dialect).tokenize(prefix)
+        return bool(tokens) and tokens[-1].token_type == TokenType.PLUS
+    except Exception:
+        return False
 
 
 def _unary_plus_column_names(
@@ -3329,7 +3483,7 @@ class _PiiAnalyzer:
                     primary_generated_names: tuple[str, ...] = ()
                     generated_names: tuple[str, ...] = ()
                 elif isinstance(proj, exp.Column) and proj.name:
-                    if _has_leading_unary_plus(proj, self._source_sql):
+                    if _has_leading_unary_plus(proj, self._source_sql, self._dialect):
                         is_quoted = False
                         display_name = None
                         output_name = None
@@ -3350,7 +3504,7 @@ class _PiiAnalyzer:
                     output_name = None
                     target_expr = proj
                     primary_generated_names, generated_names = _unaliased_expr_name_groups(
-                        target_expr, self._dialect
+                        target_expr, self._dialect, source_sql=self._source_sql
                     )
 
                 direct_origins, expr_wildcards, has_dyn_cols = self._collect_expr_origins(
@@ -3831,7 +3985,17 @@ class _PiiAnalyzer:
                                         if un_forms
                                         else None
                                     )
-                                    if exact_un_ord is not None:
+                                    # When `source_sql` is unavailable, SQLGlot conflates function
+                                    # spellings like `ceil(id)` and `ceiling(id)`; branch both
+                                    # merged and appended layouts instead of merging unconditionally.
+                                    exact_is_safe = exact_un_ord is not None and (
+                                        self._source_sql is not None
+                                        or not any(
+                                            fn in _DUCKDB_COMPATIBLE_FUNC_MAP
+                                            for fn in _expr_column_and_literal_tokens(un_forms[0])[4]
+                                        )
+                                    )
+                                    if exact_is_safe and exact_un_ord is not None:
                                         st.merge_into(exact_un_ord, slot)
                                         next_slot_states.append(st)
                                         continue
