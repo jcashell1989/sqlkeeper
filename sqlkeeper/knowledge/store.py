@@ -475,7 +475,7 @@ def _normalize_pds_url_for_key(pds_url: str) -> str:
 def pds_cache_key(pds_url: str) -> str:
     """Derive the deterministic ``remotes/<pds_key>/`` directory name for a PDS URL."""
     normalized = _normalize_pds_url_for_key(pds_url)
-    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     base = re.sub(r"[^a-z0-9-]+", "_", normalized.lower()).strip("_-")
     if not base or base[0] in (".", "_"):
         base = "pds"

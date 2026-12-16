@@ -4859,3 +4859,380 @@ class TestRound10ReviewRegressions:
         assert len(rules) == 1
         assert rules[0].table == "sales.a2"
         b3.close()
+
+
+class TestRound11ReviewRegressions:
+    """Regression tests for all 4 round-11 review findings on PR #48."""
+
+    def test_r11_finding1_symlinked_expected_scope_cannot_delete_other_did(self, tmp_path):
+        """Replacing Bob's space dir with a symlink to Alice's must not delete Alice's file."""
+        import shutil
+
+        alice = "did:plc:alice111111"
+        bob = "did:plc:bob222222"
+        pds = MockPdsServer()
+        for did, table, col in [
+            (alice, "sales.alice_orders", "alice_date"),
+            (bob, "sales.bob_orders", "bob_date"),
+        ]:
+            pds.seed_record(
+                did,
+                "sales--shared-rkey",
+                {
+                    "$type": LEXICON_ID,
+                    "type": "gotcha",
+                    "domain": "sales",
+                    "title": f"Rule for {did}",
+                    "tables": [table],
+                    "partition_by": [col],
+                    "space": "team",
+                    "status": "active",
+                    "body": "Partition guardrail.",
+                    "updatedAt": "2026-03-01T00:00:00Z",
+                },
+            )
+
+        kdir = tmp_path / "k_r11_f1"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            allowed_dids=[alice, bob],
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull()
+        assert len(rep1.pulled) == 2
+        by_did = {item.authority: item.filepath for item in rep1.pulled}
+        alice_rel = by_did[alice]
+        bob_rel = by_did[bob]
+        alice_fp = b1.root / alice_rel
+        bob_fp = b1.root / bob_rel
+        alice_space_dir = alice_fp.parent.parent
+        bob_space_dir = bob_fp.parent.parent
+        b1.close()
+
+        # Replace Bob's space directory with a symlink to Alice's, and point Bob's manifest at Alice
+        shutil.rmtree(bob_space_dir)
+        bob_space_dir.symlink_to(alice_space_dir)
+        state_path = kdir / "_sync" / "atproto_state.json"
+        raw_state = json.loads(state_path.read_text())
+        for meta in raw_state["pulled"].values():
+            if meta.get("authority") == bob:
+                meta["filepath"] = alice_rel
+        state_path.write_text(json.dumps(raw_state))
+
+        # Delete Bob's remote record and pull only Bob
+        pds.repos[(bob, LEXICON_ID)].clear()
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep2 = b2.pull(dids=[bob], space="team")
+        assert alice_fp.exists()
+        assert any(
+            "Refusing to unlink" in w or "Skipping orphan reconciliation" in w
+            for w in rep2.warnings
+        )
+        assert all(item.filepath != alice_rel for item in rep2.deleted)
+        rules = b2.get_table_rules()
+        assert any(r.table == "sales.alice_orders" for r in rules)
+        b2.close()
+
+    def test_r11_finding2_distinct_long_spaces_and_rkeys_never_collide(self, tmp_path):
+        """Distinct long space names and rkeys that collided under 8-hex hashes stay isolated."""
+        bob = "did:plc:bob987654"
+        alpha = "a" * 48 + "4062"
+        beta = "a" * 48 + "83658"
+        rkey1 = "a" * 80 + "78248"
+        rkey2 = "a" * 80 + "96942"
+
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--space-alpha",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Alpha Space Rule",
+                "tables": ["sales.alpha_tbl"],
+                "partition_by": ["alpha_dt"],
+                "space": alpha,
+                "status": "active",
+                "body": "Alpha body.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds.seed_record(
+            bob,
+            "sales--space-beta",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Beta Space Rule",
+                "tables": ["sales.beta_tbl"],
+                "partition_by": ["beta_dt"],
+                "space": beta,
+                "status": "active",
+                "body": "Beta body.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds.seed_record(
+            bob,
+            rkey1,
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Rkey One",
+                "tables": ["sales.rk1"],
+                "partition_by": ["rk1_dt"],
+                "space": "shared",
+                "status": "active",
+                "body": "Rkey 1 body.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds.seed_record(
+            bob,
+            rkey2,
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "finance",
+                "title": "Rkey Two",
+                "tables": ["finance.rk2"],
+                "partition_by": ["rk2_dt"],
+                "space": "shared",
+                "status": "active",
+                "body": "Rkey 2 body.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+
+        kdir = tmp_path / "k_r11_f2"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull()
+        assert len(rep1.pulled) == 4
+        by_rkey = {item.rkey: item.filepath for item in rep1.pulled}
+        beta_fp = b1.root / by_rkey["sales--space-beta"]
+        rk1_fp = b1.root / by_rkey[rkey1]
+        rk2_fp = b1.root / by_rkey[rkey2]
+        assert rk1_fp.name != rk2_fp.name
+        assert (b1.root / by_rkey["sales--space-alpha"]).parent.parent != beta_fp.parent.parent
+
+        # Pull only alpha space: beta file must remain intact (not deleted as orphan)
+        rep_alpha = b1.pull(space=alpha)
+        assert rep_alpha.errors == []
+        assert rep_alpha.deleted == []
+        assert beta_fp.exists()
+
+        # Corrupt rk1's manifest filepath to rk2, delete rk1 remotely, pull shared space
+        state_path = kdir / "_sync" / "atproto_state.json"
+        raw_state = json.loads(state_path.read_text())
+        for meta in raw_state["pulled"].values():
+            if meta.get("rkey") == rkey1:
+                meta["filepath"] = by_rkey[rkey2]
+        state_path.write_text(json.dumps(raw_state))
+        pds.repos[(bob, LEXICON_ID)].pop(rkey1)
+
+        rep_shared = b1.pull(space="shared")
+        assert rep_shared.errors == []
+        assert rk2_fp.exists()
+        assert not rk1_fp.exists()
+        b1.close()
+
+    def test_r11_finding3_chmod_000_domain_dir_does_not_abort_pull_and_recovers(self, tmp_path):
+        """PermissionError during validation must record error, cache new rule, and retry cleanly."""
+        import os
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("chmod 000 does not restrict root")
+
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--perm-move",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Movable Rule",
+                "tables": ["sales.orders"],
+                "partition_by": ["order_date"],
+                "space": "alpha",
+                "status": "active",
+                "body": "Initial alpha rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        kdir = tmp_path / "k_r11_f3"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull()
+        assert len(rep1.pulled) == 1
+        old_fp = b1.root / rep1.pulled[0].filepath
+        old_domain_dir = old_fp.parent
+
+        # Move record to space="beta" and strip search permission from old domain directory
+        pds.seed_record(
+            bob,
+            "sales--perm-move",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Movable Rule",
+                "tables": ["sales.orders"],
+                "partition_by": ["order_date"],
+                "space": "beta",
+                "status": "active",
+                "body": "Moved beta rule.",
+                "updatedAt": "2026-03-02T00:00:00Z",
+            },
+        )
+        old_domain_dir.chmod(0o000)
+        try:
+            rep_move = b1.pull(space="beta")
+            # Must NOT abort: caches beta record, records error, keeps alpha entry for retry
+            assert len(rep_move.pulled) == 1
+            new_fp = b1.root / rep_move.pulled[0].filepath
+            assert new_fp.exists()
+            assert any("Failed to remove cached remote file" in e for e in rep_move.errors)
+        finally:
+            old_domain_dir.chmod(0o755)
+
+        # Once permissions recover, next pull cleans up old alpha file cleanly
+        rep_recover = b1.pull(space="beta")
+        assert rep_recover.errors == []
+        assert not old_fp.exists()
+        assert new_fp.exists()
+
+        # Also verify domain-change + chmod 000 recovers on retry
+        new_domain_dir = new_fp.parent
+        pds.seed_record(
+            bob,
+            "sales--perm-move",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "finance",
+                "title": "Movable Rule",
+                "tables": ["finance.orders"],
+                "partition_by": ["order_date"],
+                "space": "beta",
+                "status": "active",
+                "body": "Moved to finance domain.",
+                "updatedAt": "2026-03-03T00:00:00Z",
+            },
+        )
+        new_domain_dir.chmod(0o000)
+        try:
+            rep_dom = b1.pull(space="beta")
+            assert len(rep_dom.pulled) == 1
+            fin_fp = b1.root / rep_dom.pulled[0].filepath
+            assert fin_fp.exists()
+            assert any("Failed to remove superseded cached file" in e for e in rep_dom.errors)
+            # Second pull while still chmod 000 exercises stale_filepaths retry without aborting
+            rep_stale_retry = b1.pull(space="beta")
+            assert any(
+                "Failed to remove superseded cached file" in e for e in rep_stale_retry.errors
+            )
+            assert fin_fp.exists()
+        finally:
+            new_domain_dir.chmod(0o755)
+
+        rep_dom_recover = b1.pull(space="beta")
+        assert rep_dom_recover.errors == []
+        assert not new_fp.exists()
+        assert fin_fp.exists()
+
+        # Also verify remote deletion + chmod 000 records error and recovers on retry
+        fin_domain_dir = fin_fp.parent
+        pds.repos[(bob, LEXICON_ID)].clear()
+        fin_domain_dir.chmod(0o000)
+        try:
+            rep_del_fail = b1.pull(space="beta")
+            assert any("Failed to remove cached remote file" in e for e in rep_del_fail.errors)
+        finally:
+            fin_domain_dir.chmod(0o755)
+
+        rep_del_recover = b1.pull(space="beta")
+        assert rep_del_recover.errors == []
+        assert not fin_fp.exists()
+        b1.close()
+
+    def test_r11_finding4_corrupted_live_metadata_rebuilds_before_scoped_move(self, tmp_path):
+        """Corrupted metadata on a live entry must rebuild instead of taking unchanged shortcut."""
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--live-corrupt",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Live Rule",
+                "tables": ["sales.old_orders"],
+                "partition_by": ["old_date"],
+                "space": "alpha",
+                "status": "active",
+                "body": "Alpha live rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        kdir = tmp_path / "k_r11_f4"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull(space="alpha")
+        assert len(rep1.pulled) == 1
+        alpha_fp = b1.root / rep1.pulled[0].filepath
+        b1.close()
+
+        # Corrupt metadata `rkey` while preserving manifest key, filepath, and content_hash
+        state_path = kdir / "_sync" / "atproto_state.json"
+        raw_state = json.loads(state_path.read_text())
+        for meta in raw_state["pulled"].values():
+            meta["rkey"] = "sales--corrupted-rkey"
+        state_path.write_text(json.dumps(raw_state))
+
+        # Pull Alpha: must rebuild clean manifest entry (NOT skip unchanged & drop!)
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep_rebuild = b2.pull(space="alpha")
+        assert rep_rebuild.errors == []
+        assert len(rep_rebuild.pulled) == 1
+        assert rep_rebuild.skipped == []
+
+        # Now move remote record to Beta and pull Beta
+        pds.seed_record(
+            bob,
+            "sales--live-corrupt",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Live Rule",
+                "tables": ["sales.new_orders"],
+                "partition_by": ["new_date"],
+                "space": "beta",
+                "status": "active",
+                "body": "Beta live rule.",
+                "updatedAt": "2026-03-02T00:00:00Z",
+            },
+        )
+        rep_beta1 = b2.pull(space="beta")
+        rep_beta2 = b2.pull(space="beta")
+        assert rep_beta1.errors == []
+        assert rep_beta2.errors == []
+        assert not alpha_fp.exists()
+        rules = b2.get_table_rules()
+        assert len(rules) == 1
+        assert rules[0].table == "sales.new_orders"
+        b2.close()

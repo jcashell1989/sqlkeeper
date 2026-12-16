@@ -421,7 +421,7 @@ def parse_at_uri(uri: str) -> tuple[str, str, str]:
 
 def _safe_fs_slug(raw: str, *, max_len: int = 64, prefix: str = "id") -> str:
     """Create a collision-resistant, path-safe filesystem segment from an untrusted identifier."""
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     base = re.sub(r"[^a-z0-9-]+", "_", raw.lower()).strip("_-")
     if not base or base[0] in (".", "_"):
         base = prefix
@@ -2395,13 +2395,16 @@ class AtprotoKnowledgeBackend:
         )
         expected_filename = f"{_safe_fs_slug(rkey, max_len=80, prefix='rec')}.md"
 
+        _assert_no_symlink_components(expected_scope_dir, stop_at=self.root)
+        resolved_scope_dir = _ensure_within(expected_scope_dir, self.remotes_dir)
+
         candidate = self.root / rel_path
         _assert_no_symlink_components(candidate, stop_at=self.root)
-        resolved = _ensure_within(candidate, expected_scope_dir)
+        resolved = _ensure_within(candidate, resolved_scope_dir)
         # Every valid cached record lives at <expected_scope_dir>/<domain>/<safe_rkey>.md
         # (exact depth 2). Checking depth == 2 also guarantees an unscoped entry
         # (space=None) cannot target files under <expected_scope_dir>/spaces/<space>/...
-        rel_to_scope = resolved.relative_to(expected_scope_dir.resolve())
+        rel_to_scope = resolved.relative_to(resolved_scope_dir)
         if len(rel_to_scope.parts) != 2 or rel_to_scope.parts[1] != expected_filename:
             raise ValueError(
                 f"Cached remote path '{rel_path}' does not match record identity "
@@ -2456,6 +2459,12 @@ class AtprotoKnowledgeBackend:
                 if report is not None:
                     report.warnings.append(warn_msg)
                 logger.warning("{}", warn_msg)
+            except OSError as exc:
+                primary_ok = False
+                err_msg = f"Failed to remove cached remote file '{primary_rel}': {exc}"
+                if report is not None:
+                    report.errors.append(err_msg)
+                logger.warning("{}", err_msg)
             else:
                 primary_valid = True
                 if handled_paths is not None:
@@ -2499,6 +2508,13 @@ class AtprotoKnowledgeBackend:
                 if report is not None:
                     report.warnings.append(warn_msg)
                 logger.warning("{}", warn_msg)
+                continue
+            except OSError as exc:
+                remaining_stale.append(stale_str)
+                err_msg = f"Failed to remove superseded cached file '{stale_str}': {exc}"
+                if report is not None:
+                    report.errors.append(err_msg)
+                logger.warning("{}", err_msg)
                 continue
             if handled_paths is not None:
                 handled_paths.add(self.root / stale_str)
@@ -4178,6 +4194,14 @@ class AtprotoKnowledgeBackend:
                             report.warnings.append(warn_msg)
                             logger.warning("{}", warn_msg)
                             continue
+                        except OSError as exc:
+                            remaining_stale_paths.append(stale_str)
+                            err_msg = (
+                                f"Failed to remove superseded cached file '{stale_str}': {exc}"
+                            )
+                            report.errors.append(err_msg)
+                            logger.warning("{}", err_msg)
+                            continue
                         try:
                             if stale_resolved.exists():
                                 stale_resolved.unlink()
@@ -4219,6 +4243,7 @@ class AtprotoKnowledgeBackend:
 
                 if (
                     isinstance(prev_pulled, dict)
+                    and self._is_valid_pulled_state_entry(skey, prev_pulled)
                     and not prev_pulled.get("write_pending")
                     and prev_pulled.get("content_hash") == remote_hash
                     and prev_pulled.get("filepath") == rel_dest
@@ -4279,6 +4304,12 @@ class AtprotoKnowledgeBackend:
                         )
                         report.warnings.append(warn_msg)
                         logger.warning("{}", warn_msg)
+                    except OSError as exc:
+                        if old_rel not in remaining_stale_paths:
+                            remaining_stale_paths.append(old_rel)
+                        err_msg = f"Failed to remove superseded cached file '{old_rel}': {exc}"
+                        report.errors.append(err_msg)
+                        logger.warning("{}", err_msg)
                     else:
                         try:
                             if old_resolved.exists():
@@ -4405,6 +4436,14 @@ class AtprotoKnowledgeBackend:
                         report.warnings.append(warn_msg)
                         logger.warning("{}", warn_msg)
                         continue
+                    except OSError as exc:
+                        err_msg = (
+                            f"Failed to inspect cached remote file '{rel_cached}' "
+                            f"during dry-run pruning: {exc}"
+                        )
+                        report.errors.append(err_msg)
+                        logger.warning("{}", err_msg)
+                        continue
                     report.deleted.append(
                         SyncItem(
                             rkey=str(meta.get("rkey", "")),
@@ -4446,7 +4485,27 @@ class AtprotoKnowledgeBackend:
                     collection=collection,
                     space=effective_scope.space,
                 )
-                if scope_cache_dir.exists() and not scope_cache_dir.is_symlink():
+                resolved_scope_dir: Path | None = None
+                try:
+                    _assert_no_symlink_components(scope_cache_dir, stop_at=self.root)
+                    if scope_cache_dir.exists():
+                        resolved_scope_dir = _ensure_within(scope_cache_dir, self.remotes_dir)
+                except ValueError as exc:
+                    warn_msg = (
+                        f"Skipping orphan reconciliation for unsafe cache directory "
+                        f"'{scope_cache_dir}': {exc}"
+                    )
+                    report.warnings.append(warn_msg)
+                    logger.warning("{}", warn_msg)
+                except OSError as exc:
+                    err_msg = (
+                        f"Failed to inspect cache directory '{scope_cache_dir}' "
+                        f"for orphan reconciliation: {exc}"
+                    )
+                    report.errors.append(err_msg)
+                    logger.warning("{}", err_msg)
+
+                if resolved_scope_dir is not None:
                     # Protect ONLY valid manifest entries belonging to this target scope
                     # (e.g. entries whose unlink failed this run); corrupted manifest
                     # entries missing required identity fields or pointing out of scope
@@ -4478,7 +4537,7 @@ class AtprotoKnowledgeBackend:
                                         space=p_space,
                                     )
                                 )
-                            except ValueError:
+                            except (ValueError, OSError):
                                 pass
                         for sp_rel in pmeta.get("stale_filepaths", []) or []:
                             if sp_rel:
@@ -4493,13 +4552,13 @@ class AtprotoKnowledgeBackend:
                                             space=p_space,
                                         )
                                     )
-                                except ValueError:
+                                except (ValueError, OSError):
                                     pass
-                    for orphan_md in sorted(scope_cache_dir.rglob("*.md")):
+                    for orphan_md in sorted(resolved_scope_dir.rglob("*.md")):
                         try:
                             _assert_no_symlink_components(orphan_md, stop_at=self.root)
-                            resolved_orphan = _ensure_within(orphan_md, scope_cache_dir)
-                        except ValueError:
+                            resolved_orphan = _ensure_within(orphan_md, resolved_scope_dir)
+                        except (ValueError, OSError):
                             continue
                         if (
                             resolved_orphan in seen_dest_paths_for_did
