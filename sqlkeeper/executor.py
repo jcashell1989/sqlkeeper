@@ -22,7 +22,7 @@ from sqlkeeper.backends.base import (
     PreflightEstimate,
 )
 from sqlkeeper.config import format_byte_size
-from sqlkeeper.pii import PiiViolation, analyze_sql_pii, apply_redaction
+from sqlkeeper.pii import PiiAnalysis, PiiViolation, analyze_sql_pii, apply_redaction
 from sqlkeeper.validator import (
     ValidationResult,
     inject_limit,
@@ -167,21 +167,64 @@ def evaluate_preflight_estimate(
     return warnings, block_reason
 
 
+def _should_redact_backend_errors(
+    checked: QueryResult,
+    config: Config,
+    *,
+    pii_analysis: PiiAnalysis | None = None,
+    table_rules: list[TableRule] | None = None,
+) -> bool:
+    """Return True if backend errors/diagnostics must be sanitized for PII safety."""
+    if not config.pii.enabled:
+        return False
+    if checked.pii_violations:
+        return True
+    if checked.assumptions is not None and checked.assumptions.referenced_restricted_columns:
+        return True
+    if pii_analysis is not None:
+        return bool(pii_analysis.violations or pii_analysis.referenced_restricted_columns)
+    if checked.sql_executed:
+        analysis = analyze_sql_pii(
+            checked.sql_executed,
+            pii_config=config.pii,
+            table_rules=table_rules,
+            dialect=config.dialect or None,
+        )
+        return bool(analysis.violations or analysis.referenced_restricted_columns)
+    return False
+
+
 async def run_preflight_check(
     backend: ExecutionBackend,
     checked: QueryResult,
     config: Config,
+    *,
+    table_rules: list[TableRule] | None = None,
 ) -> QueryResult:
     """Run backend pre-flight estimation on an already-validated QueryResult."""
     if checked.error or not is_preflight_eligible(checked.validation):
         return checked
 
+    redact_errors = _should_redact_backend_errors(
+        checked, config, table_rules=table_rules
+    )
+
     try:
         estimate = await backend.estimate_query_cost(checked.sql_executed)
-    except BackendAuthError:
+    except BackendAuthError as exc:
+        if redact_errors:
+            exc_type = type(exc).__name__
+            logger.warning(
+                "Pre-flight authentication error ({}; error detail redacted for PII safety)",
+                exc_type,
+            )
+            raise BackendAuthError(
+                f"Authentication error during pre-flight ({exc_type}; error detail redacted "
+                "because the query references restricted/PII columns)."
+            ) from None
         raise
     except Exception as exc:
-        if config.pii.enabled and checked.pii_violations:
+        if redact_errors:
             exc_type = type(exc).__name__
             logger.warning(
                 "Pre-flight estimation failed ({}; error detail redacted for PII safety) and was skipped",
@@ -199,6 +242,20 @@ async def run_preflight_check(
             engine=type(backend).__name__,
             diagnostic=diag,
         )
+    else:
+        if redact_errors and not estimate.supported and estimate.diagnostic:
+            estimate = PreflightEstimate(
+                supported=False,
+                engine=estimate.engine,
+                estimated_bytes=estimate.estimated_bytes,
+                estimated_rows=estimate.estimated_rows,
+                estimated_cost=estimate.estimated_cost,
+                summary=estimate.summary,
+                diagnostic=(
+                    "Pre-flight estimation unavailable or failed (diagnostic redacted "
+                    "because the query references restricted/PII columns)."
+                ),
+            )
 
     warnings, block_reason = evaluate_preflight_estimate(estimate, config)
     checked.preflight = estimate
@@ -314,7 +371,9 @@ async def execute_query(
         return checked
 
     if config.preflight.enabled and is_preflight_eligible(checked.validation):
-        checked = await run_preflight_check(backend, checked, config)
+        checked = await run_preflight_check(
+            backend, checked, config, table_rules=table_rules
+        )
         if checked.error:
             return checked
 
@@ -342,16 +401,29 @@ async def execute_query(
         if config.pii.enabled
         else None
     )
-    redact_backend_errors = bool(
-        config.pii.enabled
-        and pii_analysis is not None
-        and (pii_analysis.violations or pii_analysis.referenced_restricted_columns)
+    redact_backend_errors = _should_redact_backend_errors(
+        checked,
+        config,
+        pii_analysis=pii_analysis,
+        table_rules=table_rules,
     )
 
     start = time.monotonic()
     try:
         backend_res = await backend.execute(checked.sql_executed, max_rows=fetch_max)
-    except BackendAuthError:
+    except BackendAuthError as exc:
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        if redact_backend_errors:
+            exc_type = type(exc).__name__
+            logger.error(
+                "Query authentication failed after {}ms ({}; error detail redacted for PII safety)",
+                elapsed_ms,
+                exc_type,
+            )
+            raise BackendAuthError(
+                f"Authentication error on backend ({exc_type}; error detail redacted "
+                "because the query references restricted/PII columns)."
+            ) from None
         raise
     except BackendError as exc:
         elapsed_ms = int((time.monotonic() - start) * 1000)

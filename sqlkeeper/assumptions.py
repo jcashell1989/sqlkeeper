@@ -56,6 +56,7 @@ class Assumptions:
     warnings: list[str] = field(default_factory=list)
     filter_violations: list[FilterViolation] = field(default_factory=list)
     pii_violations: list[PiiViolation] = field(default_factory=list)
+    referenced_restricted_columns: list[str] = field(default_factory=list)
 
 
 def _merge_col_lists(*lists: list[str]) -> list[str]:
@@ -1493,8 +1494,12 @@ def extract_assumptions(
             stmt,
             pii_config=pii_config,
             table_rules=table_rules,
+            dialect=norm_dialect,
         )
         assumptions.pii_violations = pii_analysis.violations
+        assumptions.referenced_restricted_columns = sorted(
+            pii_analysis.referenced_restricted_columns
+        )
         for pv in pii_analysis.violations:
             assumptions.warnings.append(pv.message)
 

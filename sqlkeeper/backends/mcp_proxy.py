@@ -172,6 +172,17 @@ def validate_metadata_tool_conflicts(
 
 def _is_auth_text(message: str) -> bool:
     low = message.lower()
+    if any(
+        marker in low
+        for marker in (
+            "conversion error:",
+            "could not convert string",
+            "invalid input syntax for type",
+            "cannot cast",
+            "failed to cast",
+        )
+    ):
+        return False
     return (
         "401" in low
         or "unauthorized" in low
@@ -758,9 +769,23 @@ def _parse_execution_result(
         if isinstance(raw_cols, list) and isinstance(raw_rows, list):
             columns = [str(c) for c in raw_cols]
             truncated = len(raw_rows) > max_rows
+            sliced_rows = raw_rows[:max_rows]
+            # When rows are dicts and `columns` contains duplicate names (e.g. `["id", "id"]`),
+            # a JSON dict collapses duplicate keys to one entry; deduplicate `columns` so we do
+            # not clone a single value into multiple ordinals and mislead positional redaction.
+            if any(isinstance(r, dict) for r in sliced_rows):
+                dedup_cols: list[str] = []
+                seen_lower: set[str] = set()
+                for c in columns:
+                    cl = c.lower()
+                    if cl not in seen_lower:
+                        seen_lower.add(cl)
+                        dedup_cols.append(c)
+                if len(dedup_cols) < len(columns):
+                    columns = dedup_cols
             rows = [
                 _normalize_structured_row(r, columns)
-                for r in raw_rows[:max_rows]
+                for r in sliced_rows
             ]
             return BackendExecutionResult(
                 columns=columns,
