@@ -366,6 +366,14 @@ class KnowledgeStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS phrase_probe USING fts5(
+                    val,
+                    tokenize = 'porter unicode61'
+                )
+                """
+            )
             conn.commit()
 
     def _ensure_fts_conn(self) -> sqlite3.Connection:
@@ -384,6 +392,14 @@ class KnowledgeStore:
                     domain,
                     columns,
                     body,
+                    tokenize = 'porter unicode61'
+                )
+                """
+            )
+            self._fts_conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS phrase_probe USING fts5(
+                    val,
                     tokenize = 'porter unicode61'
                 )
                 """
@@ -468,9 +484,9 @@ class KnowledgeStore:
                 if self._delete_fts_row(conn, path):
                     dirty = True
                 try:
-                    entry = _parse_md(path)
+                    entry = _parse_md(path, strict_frontmatter=True)
                 except Exception:
-                    # Do not cache failed reads so transient I/O errors recover on next sync.
+                    # Do not cache failed reads/parses so transient or malformed reads recover on next sync.
                     self._entries_by_path.pop(path, None)
                     self._indexed_files.pop(path, None)
                     continue
@@ -483,7 +499,7 @@ class KnowledgeStore:
                         (
                             path,
                             _flatten_tables_text(entry),
-                            _join_fts_values(entry.aliases),
+                            " ".join(entry.aliases),
                             entry.title,
                             entry.domain,
                             _flatten_columns_text(entry.columns),
@@ -529,6 +545,7 @@ class KnowledgeStore:
         fts_query = _build_fts_query(query_stripped)
         if not fts_query:
             return []
+        quoted_phrases = _extract_quoted_phrase_clauses(query_stripped)
 
         with self._fts_lock:
             self._sync_fts_index()
@@ -548,6 +565,10 @@ class KnowledgeStore:
             for filepath, raw_bm25 in rows:
                 entry = self._entries_by_path.get(filepath)
                 if entry is None:
+                    continue
+                if quoted_phrases and not _entry_matches_all_phrases(
+                    conn, entry, quoted_phrases
+                ):
                     continue
                 bm25_score = -float(raw_bm25)
                 boost = _compute_search_boost(entry, query_stripped)
@@ -874,21 +895,7 @@ class KnowledgeStore:
         return entries
 
 
-_FTS_VALUE_BOUNDARY_TOKEN = "xsksep9q7z"
-
-
-def _join_fts_values(values: list[str]) -> str:
-    """Join distinct metadata values with a boundary token so FTS phrases never cross values."""
-    cleaned = [v.strip() for v in values if v and v.strip()]
-    if not cleaned:
-        return ""
-    if len(cleaned) == 1:
-        return cleaned[0]
-    return f" {_FTS_VALUE_BOUNDARY_TOKEN} ".join(cleaned)
-
-
-def _flatten_tables_text(entry: KnowledgeEntry) -> str:
-    """Flatten table names from entry.tables and entry.table_rules for FTS indexing."""
+def _iter_table_strings(entry: KnowledgeEntry) -> list[str]:
     names: list[str] = []
     seen: set[str] = set()
     for tbl in [*entry.tables, *entry.table_rules.keys()]:
@@ -897,11 +904,10 @@ def _flatten_tables_text(entry: KnowledgeEntry) -> str:
         if cleaned and key not in seen:
             seen.add(key)
             names.append(cleaned)
-    return _join_fts_values(names)
+    return names
 
 
-def _flatten_columns_text(columns: Any) -> str:
-    """Flatten list or per-table dict column metadata with value boundaries."""
+def _iter_column_strings(columns: Any) -> list[str]:
     parts: list[str] = []
     if isinstance(columns, list):
         parts.extend(str(col).strip() for col in columns if str(col).strip())
@@ -913,7 +919,66 @@ def _flatten_columns_text(columns: Any) -> str:
                 parts.append(tbl_cols.strip())
     elif isinstance(columns, str) and columns.strip():
         parts.append(columns.strip())
-    return _join_fts_values(parts)
+    return parts
+
+
+def _flatten_tables_text(entry: KnowledgeEntry) -> str:
+    """Flatten table names from entry.tables and entry.table_rules for FTS indexing."""
+    return " ".join(_iter_table_strings(entry))
+
+
+def _flatten_columns_text(columns: Any) -> str:
+    """Flatten list or per-table dict column metadata into space-separated text."""
+    return " ".join(_iter_column_strings(columns))
+
+
+def _extract_quoted_phrase_clauses(query: str) -> list[str]:
+    """Extract normalized FTS5 phrase clauses from balanced double-quoted spans."""
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for match in _QUOTED_PHRASE_RE.finditer(query):
+        words = _FTS_WORD_RE.findall(match.group(1))
+        if words:
+            clause = '"' + " ".join(words) + '"'
+            key = clause.lower()
+            if key not in seen:
+                seen.add(key)
+                phrases.append(clause)
+    return phrases
+
+
+def _entry_matches_all_phrases(
+    conn: sqlite3.Connection,
+    entry: KnowledgeEntry,
+    phrase_clauses: list[str],
+) -> bool:
+    """Verify every quoted phrase matches within a single field value (never across list items)."""
+    field_values = [
+        v
+        for v in (
+            entry.title,
+            entry.domain,
+            entry.body,
+            *entry.aliases,
+            *_iter_table_strings(entry),
+            *_iter_column_strings(entry.columns),
+        )
+        if v and v.strip()
+    ]
+    if not field_values:
+        return False
+    conn.execute("DELETE FROM phrase_probe")
+    conn.executemany("INSERT INTO phrase_probe(val) VALUES (?)", [(v,) for v in field_values])
+    for clause in phrase_clauses:
+        hit = conn.execute(
+            "SELECT 1 FROM phrase_probe WHERE phrase_probe MATCH ? LIMIT 1",
+            (clause,),
+        ).fetchone()
+        if hit is None:
+            conn.execute("DELETE FROM phrase_probe")
+            return False
+    conn.execute("DELETE FROM phrase_probe")
+    return True
 
 
 def _build_fts_query(query: str) -> str | None:
@@ -928,29 +993,13 @@ def _build_fts_query(query: str) -> str | None:
       ``*``, ``:``, ``^``, stray quotes, parentheses) are safely neutralized so
       queries never raise ``sqlite3.OperationalError``.
     """
-    phrases: list[str] = []
-    seen_phrases: set[str] = set()
-
-    def _collect_phrase(match: re.Match[str]) -> str:
-        words = [
-            w for w in _FTS_WORD_RE.findall(match.group(1)) if w.lower() != _FTS_VALUE_BOUNDARY_TOKEN
-        ]
-        if words:
-            clause = '"' + " ".join(words) + '"'
-            key = clause.lower()
-            if key not in seen_phrases:
-                seen_phrases.add(key)
-                phrases.append(clause)
-        return " "
-
-    remainder = _QUOTED_PHRASE_RE.sub(_collect_phrase, query).replace('"', " ")
+    phrases = _extract_quoted_phrase_clauses(query)
+    remainder = _QUOTED_PHRASE_RE.sub(" ", query).replace('"', " ")
 
     terms: list[str] = []
     seen_terms: set[str] = set()
     for part in _UNQUOTED_PART_RE.findall(remainder):
-        words = [
-            w for w in _FTS_WORD_RE.findall(part) if w.lower() != _FTS_VALUE_BOUNDARY_TOKEN
-        ]
+        words = _FTS_WORD_RE.findall(part)
         if not words:
             continue
         clause = '"' + " ".join(words) + '"'
@@ -1111,20 +1160,25 @@ def _render_md(frontmatter: dict[str, Any], title: str, body: str) -> str:
     )
 
 
+def _is_frontmatter_delimiter(line: str) -> bool:
+    """Return True if ``line`` is a column-zero ``---`` YAML frontmatter delimiter."""
+    return line.rstrip("\r\n").rstrip(" \t") == "---"
+
+
 def _split_frontmatter_lines(text: str) -> tuple[str | None, str]:
-    """Split YAML frontmatter bounded by standalone ``---`` lines from Markdown body."""
+    """Split YAML frontmatter bounded by column-zero ``---`` lines from Markdown body."""
     lines = text.splitlines(keepends=True)
-    if not lines or lines[0].strip() != "---":
+    if not lines or not _is_frontmatter_delimiter(lines[0]):
         return None, text
     for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
+        if _is_frontmatter_delimiter(lines[idx]):
             fm_text = "".join(lines[1:idx])
             body_text = "".join(lines[idx + 1 :])
             return fm_text, body_text
     return None, text
 
 
-def _parse_md(filepath: str) -> KnowledgeEntry:
+def _parse_md(filepath: str, *, strict_frontmatter: bool = False) -> KnowledgeEntry:
     """Parse a markdown file with optional YAML frontmatter."""
     text = Path(filepath).read_text()
     metadata: dict[str, Any] = {}
@@ -1134,10 +1188,14 @@ def _parse_md(filepath: str) -> KnowledgeEntry:
     if fm_text is not None:
         try:
             loaded = yaml.safe_load(fm_text)
-            if isinstance(loaded, dict):
-                metadata = loaded
         except yaml.YAMLError:
-            pass
+            if strict_frontmatter:
+                raise
+            loaded = None
+        if isinstance(loaded, dict):
+            metadata = loaded
+        elif strict_frontmatter and loaded is not None:
+            raise ValueError(f"YAML frontmatter in {filepath} must be a mapping.")
         body = body_text.strip()
 
     title = ""

@@ -978,9 +978,9 @@ def _upsert_domain_catalog(
 
 def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     lines = text.splitlines(keepends=True)
-    if lines and lines[0].strip() == "---":
+    if lines and lines[0].rstrip("\r\n").rstrip(" \t") == "---":
         for idx in range(1, len(lines)):
-            if lines[idx].strip() == "---":
+            if lines[idx].rstrip("\r\n").rstrip(" \t") == "---":
                 fm_text = "".join(lines[1:idx])
                 body_text = "".join(lines[idx + 1 :])
                 try:

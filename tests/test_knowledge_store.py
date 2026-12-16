@@ -798,11 +798,11 @@ class TestAliasesAndFts5Search:
         orig_parse = store_mod._parse_md
         failed_once = {"done": False}
 
-        def flaky_parse(filepath: str):
+        def flaky_parse(filepath: str, **kwargs):
             if filepath == str(Path(path).resolve()) and not failed_once["done"]:
                 failed_once["done"] = True
                 raise OSError("temporary I/O glitch")
-            return orig_parse(filepath)
+            return orig_parse(filepath, **kwargs)
 
         monkeypatch.setattr(store_mod, "_parse_md", flaky_parse)
         # First search hits transient OSError
@@ -847,3 +847,60 @@ class TestAliasesAndFts5Search:
         assert len(second) == 1
         assert second[0].aliases == ["IMM"]
         assert second[0].status == "active"
+
+    def test_multiline_alias_with_indented_triple_dash_and_yaml_parse_retry(
+        self, store, monkeypatch
+    ):
+        # Multiline alias containing an indented "---" line must preserve metadata & guardrails
+        store.save_active(
+            "gotcha",
+            "finance",
+            "Multiline Dash Alias",
+            "Must keep required filters.",
+            tables=["finance.ledger"],
+            aliases=["gross\n---\nnet", "profit"],
+            required_filters=["tenant_id"],
+        )
+        hits = store.search("Multiline Dash Alias")
+        assert len(hits) == 1
+        assert hits[0].aliases == ["gross\n---\nnet", "profit"]
+        assert hits[0].required_filters == ["tenant_id"]
+
+        # Deprecated entry with indented "---" in a YAML block scalar must NOT appear active
+        dep_file = store.domains_dir / "finance" / "2026-03-02_dep_multiline.md"
+        dep_file.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: finance\n"
+            "aliases:\n"
+            "  - |\n"
+            "    alpha\n"
+            "    ---\n"
+            "    beta_multiline_secret\n"
+            "status: deprecated\n"
+            "---\n"
+            "# Deprecated Multiline\n\nHidden.\n"
+        )
+        assert store.search("beta_multiline_secret") == []
+
+        # No synthetic sentinel token exists in the index (even stemmed plural)
+        assert store.search('"net xsksep9q7zs profit"') == []
+        assert store.search('"net profit"') == []
+
+        # Simulated transient YAML parse error must not poison cache as active or permanently hide
+        from sqlkeeper.knowledge import store as store_mod
+
+        orig_load = store_mod.yaml.safe_load
+        fail_once = {"done": False}
+
+        def flaky_yaml_load(text):
+            if "beta_multiline_secret" in text and not fail_once["done"]:
+                fail_once["done"] = True
+                raise store_mod.yaml.YAMLError("transient malformed read")
+            return orig_load(text)
+
+        monkeypatch.setattr(store_mod.yaml, "safe_load", flaky_yaml_load)
+        dep_file.write_text(dep_file.read_text() + " ")
+        assert store.search("beta_multiline_secret") == []
+        # After recovery, still deprecated (never cached as active)
+        assert store.search("beta_multiline_secret") == []
