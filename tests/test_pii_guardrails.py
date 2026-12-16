@@ -6216,3 +6216,170 @@ class TestCodexRound23PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction([col], [[None], [None]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [None]]
+
+
+class TestCodexRound24PiiFixes:
+    """Regression tests for Codex round-24 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r24_finding1_function_aliases_and_compound_calls_in_by_name(self):
+        """`ceiling(id) + 1`, `char_length(name) + 1`, and `len(name) + 1` align in BY NAME."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(ceiling(id) + 1)" '
+                "  UNION ALL BY NAME "
+                "  SELECT ceiling(id) + 1, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(char_length(""name"") + 1)" '
+                "  UNION ALL BY NAME "
+                "  SELECT char_length(name) + 1, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(len(""name"") + 1)" '
+                "  UNION ALL BY NAME "
+                "  SELECT len(name) + 1, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "ceiling(id)" '
+                "  UNION ALL BY NAME "
+                "  SELECT ceiling(id), email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r24_finding2_bare_unary_plus_and_compound_power_in_by_name(self):
+        """Bare `SELECT +id` and `abs(id) ** 2` keep lineage in BY NAME without conflating bare `id`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "+(id)" '
+                "  UNION ALL BY NAME "
+                "  SELECT +id, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "+(users.id)" '
+                "  UNION ALL BY NAME "
+                "  SELECT +users.id, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(abs(id) ** 2)" '
+                "  UNION ALL BY NAME "
+                "  SELECT abs(id) ** 2, email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # Precision control: bare `id` without unary `+` does NOT match `"+(id)"`
+        sql_safe = (
+            "SELECT b FROM ("
+            '  SELECT NULL AS "+(id)" '
+            "  UNION ALL BY NAME "
+            "  SELECT id, email FROM users"
+            ") z(a, b)"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r24_finding3_distinct_add_vs_mul_and_pow_stay_unrestricted(self):
+        """`id * 2` and `id ** 2` do not falsely match explicit alias `"(id + 2)"`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for expr_sql in ("id * 2", "id ** 2"):
+            sql = (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id + 2)" '
+                "  UNION ALL BY NAME "
+                f"  SELECT {expr_sql}, email FROM users"
+                ") z(a, b)"
+            )
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [6]], None, a_red, pii_redact)
+            assert red_rows == [[None], [6]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [6]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [6]]
+
+    def test_r24_finding4_nested_simple_case_expansion_is_bounded_and_conservative(self):
+        """9-level nested simple CASE stays O(N) in AST size while preserving conservative lineage."""
+        import sqlglot
+
+        from sqlkeeper.pii import _canonicalize_duckdb_ast
+
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        nested = "id + 1"
+        for _ in range(9):
+            nested = f"CASE {nested} WHEN 1 THEN 1 WHEN 2 THEN 2 END"
+
+        node = sqlglot.parse_one(f"SELECT {nested} FROM users", read="duckdb").expressions[0]
+        canon = _canonicalize_duckdb_ast(node)
+        canon_nodes = sum(1 for _ in canon.walk())
+        assert canon_nodes < 300
+
+        # Searched-CASE alias still triggers conservative match when expansion bound is reached
+        searched_alias = "CASE  WHEN (((id + 1) = 1)) THEN (1) WHEN (((id + 1) = 2)) THEN (2) ELSE NULL END"
+        sql = (
+            "SELECT b FROM ("
+            f'  SELECT NULL AS "{searched_alias}" '
+            "  UNION ALL BY NAME "
+            f"  SELECT {nested}, email FROM users"
+            ") z(a, b)"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")

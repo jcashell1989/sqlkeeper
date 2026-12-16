@@ -1495,6 +1495,7 @@ def extract_assumptions(
             pii_config=pii_config,
             table_rules=table_rules,
             dialect=norm_dialect,
+            source_sql=sql,
         )
         assumptions.pii_violations = pii_analysis.violations
         assumptions.referenced_restricted_columns = sorted(

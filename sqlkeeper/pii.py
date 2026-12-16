@@ -883,11 +883,15 @@ _SQL_COMP_OP_RE = re.compile(
     r"!=|<>|<=|>=|~~~|~~\*|~~|=|<|>|\b(?:i?like|glob)\b",
     re.IGNORECASE,
 )
-_SQL_ARITH_OP_RE = re.compile(r"\|\||[+\-/%]")
+_SQL_ARITH_OP_RE = re.compile(r"\|\||\*\*|[+\-/*%]")
+_POW_CALL_RE = re.compile(r"\b(?:pow|power)\s*\(", re.IGNORECASE)
+_SIMPLE_CASE_START_RE = re.compile(r"^\s*case\s+(?!when\b)", re.IGNORECASE)
+_ANY_CASE_START_RE = re.compile(r"^\s*case\b", re.IGNORECASE)
 _DUCKDB_BOOL_CAST_PREFIX_RE = re.compile(r"\bcast\s*\(\s*$", re.IGNORECASE)
 _DUCKDB_BOOL_CAST_SUFFIX_RE = re.compile(r"^\s+as\s+boolean\s*\)", re.IGNORECASE)
 _DUCKDB_DOUBLE_CAST_SUFFIX_RE = re.compile(r"^\s+as\s+double\s*\)", re.IGNORECASE)
 _BINARY_PLUS_PREV_CHARS = frozenset(')"\'`]')
+_MAX_DUCKDB_CANON_CASE_COPY_NODES = 64
 
 
 def _ascii_lower(text: str) -> str:
@@ -998,20 +1002,32 @@ _FUNC_CALL_TOKEN_RE = re.compile(
 _SCHEMA_QUAL_FUNC_LOOKAHEAD_RE = re.compile(
     r'\s*\.\s*(?:["`]?[a-zA-Z_][a-zA-Z0-9_]*["`]?\s*\.\s*)*["`]?[a-zA-Z_][a-zA-Z0-9_]*["`]?\s*\('
 )
-_DUCKDB_COMPATIBLE_FUNC_MAP: dict[str, frozenset[str]] = {
-    "trim": frozenset({"trim", "btrim", "ltrim", "rtrim"}),
-    "btrim": frozenset({"trim", "btrim"}),
-    "ltrim": frozenset({"ltrim", "trim"}),
-    "rtrim": frozenset({"rtrim", "trim"}),
-    "substr": frozenset({"substr", "substring"}),
-    "substring": frozenset({"substr", "substring"}),
-    "pow": frozenset({"pow", "power"}),
-    "power": frozenset({"pow", "power"}),
-    "count": frozenset({"count", "count_star"}),
-    "count_star": frozenset({"count", "count_star"}),
-    "extract": frozenset({"extract", "date_part"}),
-    "date_part": frozenset({"extract", "date_part"}),
-}
+_DUCKDB_COMPATIBLE_FUNC_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"trim", "btrim", "ltrim", "rtrim"}),
+    frozenset({"substr", "substring"}),
+    frozenset({"pow", "power"}),
+    frozenset({"count", "count_star"}),
+    frozenset({"extract", "date_part", "datepart"}),
+    frozenset({"ceil", "ceiling"}),
+    frozenset({"length", "len", "char_length", "character_length", "strlen"}),
+    frozenset({"lower", "lcase"}),
+    frozenset({"upper", "ucase"}),
+    frozenset({"ln", "log", "log10", "log2"}),
+    frozenset({"mod", "fmod"}),
+    frozenset({"strpos", "instr", "position"}),
+    frozenset({"string_agg", "group_concat", "listagg"}),
+    frozenset({"ifnull", "coalesce", "nvl"}),
+    frozenset({"random", "rand"}),
+    frozenset({"now", "current_timestamp", "get_current_timestamp"}),
+    frozenset({"today", "current_date"}),
+    frozenset({"md5", "md5_hex"}),
+    frozenset({"hex", "to_hex"}),
+    frozenset({"bit_length", "octet_length"}),
+)
+_DUCKDB_COMPATIBLE_FUNC_MAP: dict[str, frozenset[str]] = {}
+for _grp in _DUCKDB_COMPATIBLE_FUNC_GROUPS:
+    for _fn in _grp:
+        _DUCKDB_COMPATIBLE_FUNC_MAP[_fn] = _DUCKDB_COMPATIBLE_FUNC_MAP.get(_fn, frozenset()) | _grp
 
 
 def _funcs_compatible(f_alias: str, f_expr: str) -> bool:
@@ -1108,19 +1124,22 @@ def _expr_column_and_literal_tokens(
         else:
             comp_ops.append(raw_op)
 
-    # Extract binary arithmetic/concat operators (`||`, `+`, `-`, `/`, `%`), skipping unary `+`
-    # because SQLGlot drops unary `+` (e.g. `+(id)` vs `(id)`, `(id + +(1))` vs `id + 1`).
+    # Extract binary arithmetic/concat operators (`||`, `**`, `+`, `-`, `*`, `/`, `%`),
+    # skipping unary `+` (dropped by SQLGlot) and `(*)` wildcards (such as `count(*)`).
     arith_ops: list[str] = []
     for op_match in _SQL_ARITH_OP_RE.finditer(masked_no_nums):
         raw_op = op_match.group(0)
-        if raw_op == "+":
-            # Look backward in `masked` (before numeric blanking) to distinguish binary vs unary `+`.
+        if raw_op in ("+", "*"):
+            # Look backward in `masked` (before numeric blanking) to distinguish binary vs unary/wildcard.
             j = op_match.start() - 1
             while j >= 0 and masked[j].isspace():
                 j -= 1
-            if j < 0 or not (
-                masked[j].isalnum() or masked[j] == "_" or masked[j] in _BINARY_PLUS_PREV_CHARS
-            ):
+            if raw_op == "+":
+                if j < 0 or not (
+                    masked[j].isalnum() or masked[j] == "_" or masked[j] in _BINARY_PLUS_PREV_CHARS
+                ):
+                    continue
+            elif j >= 0 and masked[j] == "(":
                 continue
         arith_ops.append(raw_op)
 
@@ -1207,12 +1226,35 @@ def _unwrap_outer_parens(text: str) -> str:
 
 
 def _leading_func_name(text: str) -> str | None:
-    """Return the leading function name if ``text`` is a bare (optionally qualified) function call."""
+    """Return the function name ONLY if ``text`` (ignoring outer parens) is a standalone call."""
     stripped = _unwrap_outer_parens(text)
     m = _FUNC_CALL_TOKEN_RE.match(stripped)
     if not m:
         return None
-    return _ascii_lower(m.group(1))
+    depth = 0
+    quote: str | None = None
+    i = m.end() - 1
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if quote is not None:
+            if ch == quote:
+                if i + 1 < n and stripped[i + 1] == quote:
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return _ascii_lower(m.group(1)) if i == n - 1 else None
+        i += 1
+    return None
 
 
 def _is_whitespace_only_mismatch(alias_key: str, expr_sql: str) -> bool:
@@ -1255,16 +1297,31 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
     if f_alias is not None and f_expr is not None and not _funcs_compatible(f_alias, f_expr):
         return False
 
+    is_bounded_case = False
     if (
         alias_cols != expr_cols
         or alias_nums != expr_nums
         or alias_strs != expr_strs
         or alias_bools != expr_bools
     ):
-        return False
+        # When an unexpanded nested simple `CASE` hits the AST copy bound, DuckDB's searched
+        # `CASE` repeats subject tokens across branches; preserve conservative lineage via sets.
+        unwrapped_alias = _unwrap_outer_parens(alias_key)
+        unwrapped_expr = _unwrap_outer_parens(expr_sql)
+        is_bounded_case = bool(
+            _ANY_CASE_START_RE.match(unwrapped_alias)
+            and _SIMPLE_CASE_START_RE.match(unwrapped_expr)
+            and frozenset(alias_cols) == frozenset(expr_cols)
+            and frozenset(alias_nums) == frozenset(expr_nums)
+            and frozenset(alias_strs) == frozenset(expr_strs)
+            and frozenset(alias_bools) == frozenset(expr_bools)
+        )
+        if not is_bounded_case:
+            return False
 
     if (
-        not alias_has_not
+        not is_bounded_case
+        and not alias_has_not
         and not expr_has_not
         and alias_comp_ops
         and expr_comp_ops
@@ -1272,8 +1329,18 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
     ):
         return False
 
-    if alias_arith_ops and expr_arith_ops and alias_arith_ops != expr_arith_ops:
-        return False
+    if alias_arith_ops != expr_arith_ops:
+        if is_bounded_case and frozenset(alias_arith_ops) == frozenset(expr_arith_ops):
+            pass
+        else:
+            alias_no_pow = tuple(op for op in alias_arith_ops if op != "**")
+            expr_no_pow = tuple(op for op in expr_arith_ops if op != "**")
+            pow_bridge = (alias_no_pow == expr_no_pow) and (
+                ("**" in alias_arith_ops and bool(_POW_CALL_RE.search(expr_sql)))
+                or ("**" in expr_arith_ops and bool(_POW_CALL_RE.search(alias_key)))
+            )
+            if not pow_bridge:
+                return False
 
     if not (alias_cols or alias_nums or alias_strs or alias_bools):
         # Allow NULL-only function calls (e.g. `TRIM(NULL)` <-> `main."trim"(NULL)`) when both
@@ -1641,8 +1708,10 @@ def _canonicalize_duckdb_ast(
     - Parenthesizes nested binary expressions bottom-up (e.g. ``((id + 1) > 0)``).
     """
     cloned = node.copy()
+    case_copied_nodes = 0
 
     def _rewrite(cur: exp.Expression, *, in_window_target: bool = False) -> exp.Expression:
+        nonlocal case_copied_nodes
         for arg_key, arg_val in list(cur.args.items()):
             child_in_window = (isinstance(cur, exp.Window) and arg_key == "this") or (
                 in_window_target and isinstance(cur, exp.Filter) and arg_key == "this"
@@ -1742,19 +1811,27 @@ def _canonicalize_duckdb_ast(
                 return exp.Anonymous(this=func_name, expressions=[inner])
         if isinstance(cur, exp.Case) and cur.this is not None:
             # DuckDB expands simple `CASE x WHEN v1 THEN r1 ...` into searched
-            # `CASE WHEN ((x = v1)) THEN (r1) ...`.
+            # `CASE WHEN ((x = v1)) THEN (r1) ...`. Bound total copied AST nodes to avoid
+            # exponential blowup on deeply nested simple CASE expressions.
+            branches = [b for b in (cur.args.get("ifs") or []) if isinstance(b, exp.If) and b.this is not None]
             subject = cur.this
+            extra_copies = max(0, len(branches) - 1)
+            if extra_copies > 0:
+                subj_size = sum(1 for _ in subject.walk())
+                added = subj_size * extra_copies
+                if case_copied_nodes + added > _MAX_DUCKDB_CANON_CASE_COPY_NODES:
+                    return cur
+                case_copied_nodes += added
             new_ifs: list[exp.If] = []
-            for branch in cur.args.get("ifs") or []:
-                if isinstance(branch, exp.If) and branch.this is not None:
-                    new_ifs.append(
-                        exp.If(
-                            this=exp.Paren(
-                                this=exp.EQ(this=subject.copy(), expression=branch.this)
-                            ),
-                            true=branch.args.get("true"),
-                        )
+            for branch in branches:
+                new_ifs.append(
+                    exp.If(
+                        this=exp.Paren(
+                            this=exp.EQ(this=subject.copy(), expression=branch.this)
+                        ),
+                        true=branch.args.get("true"),
                     )
+                )
             return exp.Case(ifs=new_ifs, default=cur.args.get("default"))
         if isinstance(cur, exp.Count) and (cur.this is None or isinstance(cur.this, exp.Star)):
             if in_window_target:
@@ -2114,6 +2191,68 @@ def _matches_wildcard_restricted_name(col_lower: str, wildcard_names: set[str]) 
 # ---------------------------------------------------------------------------
 
 
+def _has_leading_unary_plus(col: exp.Column, source_sql: str | None) -> bool:
+    """Return True when a bare ``SELECT +col`` projection had a unary ``+`` stripped by SQLGlot."""
+    if not source_sql:
+        return False
+    parts = col.parts
+    if not parts:
+        return False
+    start = (parts[0].meta or {}).get("start")
+    if not isinstance(start, int) or start <= 0 or start > len(source_sql):
+        return False
+    j = start - 1
+    while j >= 0 and source_sql[j].isspace():
+        j -= 1
+    return j >= 0 and source_sql[j] == "+"
+
+
+def _unary_plus_column_names(
+    col: exp.Column,
+    dialect: str | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(primary_names, all_names)`` for a ``SELECT +col`` projection."""
+    primary: list[str] = []
+    primary_seen: set[str] = set()
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: str, *, is_primary: bool) -> None:
+        norm = _normalize_sql_whitespace_outside_quotes(name)
+        if norm:
+            if is_primary and norm not in primary_seen:
+                primary_seen.add(norm)
+                primary.append(norm)
+            if norm not in seen:
+                seen.add(norm)
+                candidates.append(norm)
+        compact = _compact_identifier(name)
+        if compact and compact not in seen:
+            seen.add(compact)
+            candidates.append(compact)
+
+    render_nodes = [col]
+    if any(getattr(ident, "quoted", False) for ident in col.find_all(exp.Identifier)):
+        render_nodes.append(_strip_identifier_quotes(col))
+    for rn in render_nodes:
+        forms: list[str] = []
+        if dialect:
+            try:
+                forms.append(rn.sql(dialect=dialect))
+            except Exception:
+                pass
+        try:
+            forms.append(rn.sql())
+        except Exception:
+            pass
+        for form in forms:
+            _add(f"+({form})", is_primary=True)
+            _add(f"+{form}", is_primary=True)
+    if col.name:
+        _add(col.name, is_primary=False)
+    return tuple(primary), tuple(candidates)
+
+
 class _PiiAnalyzer:
     """Bottom-up scope lineage analyzer for restricted / PII column exposure."""
 
@@ -2124,11 +2263,13 @@ class _PiiAnalyzer:
         table_rules: list[TableRule],
         *,
         dialect: str | None = None,
+        source_sql: str | None = None,
     ) -> None:
         self._root_scope = root_scope
         self._pii_config = pii_config
         self._table_rules = table_rules
         self._dialect = dialect
+        self._source_sql = source_sql
         self._scope_by_expr_id: dict[int, Scope] = {
             id(s.expression): s for s in root_scope.traverse()
         }
@@ -3188,12 +3329,21 @@ class _PiiAnalyzer:
                     primary_generated_names: tuple[str, ...] = ()
                     generated_names: tuple[str, ...] = ()
                 elif isinstance(proj, exp.Column) and proj.name:
-                    is_quoted = bool(getattr(proj.this, "quoted", False))
-                    display_name = proj.name if is_quoted else proj.name.strip()
-                    output_name = display_name.lower() if display_name else None
-                    target_expr = proj
-                    primary_generated_names = ()
-                    generated_names = ()
+                    if _has_leading_unary_plus(proj, self._source_sql):
+                        is_quoted = False
+                        display_name = None
+                        output_name = None
+                        target_expr = proj
+                        primary_generated_names, generated_names = _unary_plus_column_names(
+                            proj, self._dialect
+                        )
+                    else:
+                        is_quoted = bool(getattr(proj.this, "quoted", False))
+                        display_name = proj.name if is_quoted else proj.name.strip()
+                        output_name = display_name.lower() if display_name else None
+                        target_expr = proj
+                        primary_generated_names = ()
+                        generated_names = ()
                 else:
                     is_quoted = False
                     display_name = None
@@ -4738,6 +4888,7 @@ def analyze_query_pii(
     pii_config: PiiConfig,
     table_rules: Iterable[TableRule] | None = None,
     dialect: str | None = None,
+    source_sql: str | None = None,
 ) -> PiiAnalysis:
     """Analyze a parsed SQL statement for PII / restricted-column exposures."""
     if not pii_config.enabled:
@@ -4758,7 +4909,13 @@ def analyze_query_pii(
         )
 
     norm_dialect = dialect.strip().lower() if dialect and dialect.strip() else None
-    analyzer = _PiiAnalyzer(root_scope, pii_config, rules_list, dialect=norm_dialect)
+    analyzer = _PiiAnalyzer(
+        root_scope,
+        pii_config,
+        rules_list,
+        dialect=norm_dialect,
+        source_sql=source_sql,
+    )
     analysis = analyzer.analyze()
     analysis.referenced_restricted_columns = referenced_restricted
     return analysis
@@ -4788,6 +4945,7 @@ def analyze_sql_pii(
         pii_config=pii_config,
         table_rules=table_rules,
         dialect=norm_dialect,
+        source_sql=sql,
     )
 
 
