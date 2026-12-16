@@ -4509,8 +4509,12 @@ class TestRound8ReviewRegressions:
         assert list(dest.parent.glob("*.md")) == []
         assert list(dest.parent.glob("*.tmp")) == []
 
-    def test_r8_finding2_readonly_sync_dir_and_orphan_cache_reconciliation(self, tmp_path):
+    def test_r8_finding2_readonly_sync_dir_and_orphan_cache_reconciliation(
+        self, tmp_path, monkeypatch
+    ):
         import os
+
+        import sqlkeeper.knowledge.atproto as atproto_mod
 
         bob = "did:plc:bob987654"
         pds = MockPdsServer()
@@ -4539,13 +4543,27 @@ class TestRound8ReviewRegressions:
             enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
         )
         b1 = AtprotoKnowledgeBackend(str(k1), cfg, transport=pds.transport)
-        os.chmod(sync_dir, 0o500)
-        try:
-            with pytest.raises(PermissionError):
-                b1.pull()
-            assert b1.get_table_rules() == []
-        finally:
-            os.chmod(sync_dir, 0o700)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            orig_write = atproto_mod._safe_write_text
+
+            def _deny_sync_write(dest, text, **kw):
+                if dest.parent == sync_dir:
+                    raise PermissionError(f"read-only sync dir: {dest}")
+                return orig_write(dest, text, **kw)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(atproto_mod, "_safe_write_text", _deny_sync_write)
+                with pytest.raises(PermissionError):
+                    b1.pull()
+                assert b1.get_table_rules() == []
+        else:
+            os.chmod(sync_dir, 0o500)
+            try:
+                with pytest.raises(PermissionError):
+                    b1.pull()
+                assert b1.get_table_rules() == []
+            finally:
+                os.chmod(sync_dir, 0o700)
         b1.close()
 
         # 2b. Even if manifest was lost/corrupted leaving orphaned cached files on disk,
@@ -4571,9 +4589,11 @@ class TestRound9ReviewRegressions:
     """Targeted regression tests for both Codex round-9 review findings on PR #48."""
 
     def test_r9_finding1_failed_cache_update_retries_on_next_pull_via_write_pending(
-        self, tmp_path
+        self, tmp_path, monkeypatch
     ):
         import os
+
+        import sqlkeeper.knowledge.atproto as atproto_mod
 
         bob = "did:plc:bob987654"
         pds = MockPdsServer()
@@ -4619,12 +4639,25 @@ class TestRound9ReviewRegressions:
             },
         )
         b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
-        os.chmod(cached_fp.parent, 0o500)
-        try:
-            with pytest.raises(PermissionError):
-                b2.pull()
-        finally:
-            os.chmod(cached_fp.parent, 0o700)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            orig_write = atproto_mod._safe_write_text
+
+            def _deny_cache_write(dest, text, **kw):
+                if dest.parent == cached_fp.parent:
+                    raise PermissionError(f"read-only cache dir: {dest}")
+                return orig_write(dest, text, **kw)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(atproto_mod, "_safe_write_text", _deny_cache_write)
+                with pytest.raises(PermissionError):
+                    b2.pull()
+        else:
+            os.chmod(cached_fp.parent, 0o500)
+            try:
+                with pytest.raises(PermissionError):
+                    b2.pull()
+            finally:
+                os.chmod(cached_fp.parent, 0o700)
         b2.close()
 
         # Reopen backend after restoring permissions -> pull MUST update to V2 (not skip as unchanged!)
