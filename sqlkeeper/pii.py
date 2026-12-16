@@ -122,6 +122,10 @@ class _ScopeSummary:
 
     slots: list[_OutputSlot] = field(default_factory=list)
     named_direct: dict[str, list[_PiiOrigin]] = field(default_factory=dict)
+    generated_direct: dict[str, list[_PiiOrigin]] = field(default_factory=dict)
+    known_unrestricted_explicit: set[str] = field(default_factory=set)
+    known_unrestricted_generated: set[str] = field(default_factory=set)
+    unaliased_restricted_expr_origins: list[_PiiOrigin] = field(default_factory=list)
     wildcards: list[_WildcardOrigin] = field(default_factory=list)
     has_wildcard: bool = False
     opaque_origins: list[_PiiOrigin] = field(default_factory=list)
@@ -365,7 +369,6 @@ def _apply_alias_columns(
 
     if not summary.has_wildcard:
         new_slots: list[_OutputSlot] = []
-        named_direct: dict[str, list[_PiiOrigin]] = {}
         for idx, slot in enumerate(summary.slots):
             if idx < len(alias_specs):
                 raw_alias, is_quoted = alias_specs[idx]
@@ -401,29 +404,22 @@ def _apply_alias_columns(
                     primary_generated_names=slot.primary_generated_names,
                 )
             new_slots.append(renamed_slot)
-            slot_origins = _dedup_origins(
-                [
-                    *renamed_slot.direct_origins,
-                    *(
-                        _wildcards_to_direct_origins(renamed_slot.wildcard_origins)
-                        if (not renamed_slot.is_wildcard and renamed_slot.wildcard_origins)
-                        else []
-                    ),
-                ]
-            )
-            if slot_origins:
-                if renamed_slot.output_name:
-                    named_direct[renamed_slot.output_name] = _dedup_origins(
-                        [*named_direct.get(renamed_slot.output_name, []), *slot_origins]
-                    )
-                for gname in renamed_slot.generated_names:
-                    named_direct[gname] = _dedup_origins(
-                        [*named_direct.get(gname, []), *slot_origins]
-                    )
+
+        (
+            named_direct,
+            generated_direct,
+            known_unrestricted_explicit,
+            known_unrestricted_generated,
+            unaliased_restricted_expr_origins,
+        ) = _build_scope_slot_indices(new_slots)
 
         return _ScopeSummary(
             slots=new_slots,
             named_direct=named_direct,
+            generated_direct=generated_direct,
+            known_unrestricted_explicit=known_unrestricted_explicit,
+            known_unrestricted_generated=known_unrestricted_generated,
+            unaliased_restricted_expr_origins=unaliased_restricted_expr_origins,
             wildcards=list(summary.wildcards),
             has_wildcard=False,
             opaque_origins=list(summary.opaque_origins),
@@ -443,7 +439,6 @@ def _apply_alias_columns(
             break
 
     new_slots = []
-    named_direct = {}
     for idx, slot in enumerate(summary.slots):
         if idx < first_wc_idx and idx < len(alias_specs):
             raw_alias, is_quoted = alias_specs[idx]
@@ -479,25 +474,14 @@ def _apply_alias_columns(
                 primary_generated_names=slot.primary_generated_names,
             )
         new_slots.append(copied)
-        copied_origins = _dedup_origins(
-            [
-                *copied.direct_origins,
-                *(
-                    _wildcards_to_direct_origins(copied.wildcard_origins)
-                    if (not copied.is_wildcard and copied.wildcard_origins)
-                    else []
-                ),
-            ]
-        )
-        if copied_origins:
-            if copied.output_name:
-                named_direct[copied.output_name] = _dedup_origins(
-                    [*named_direct.get(copied.output_name, []), *copied_origins]
-                )
-            for gname in copied.generated_names:
-                named_direct[gname] = _dedup_origins(
-                    [*named_direct.get(gname, []), *copied_origins]
-                )
+
+    (
+        named_direct,
+        generated_direct,
+        known_unrestricted_explicit,
+        known_unrestricted_generated,
+        unaliased_restricted_expr_origins,
+    ) = _build_scope_slot_indices(new_slots)
 
     # Aliases at or after first_wc_idx have unknown alignment against wildcard / post-wildcard slots.
     post_wc_origins: list[_PiiOrigin] = list(summary.opaque_origins)
@@ -508,19 +492,25 @@ def _apply_alias_columns(
         post_wc_origins.extend(_wildcards_to_direct_origins(slot.wildcard_origins))
     post_wc_origins = _dedup_origins(post_wc_origins)
 
-    if post_wc_origins:
-        for raw_alias, is_quoted in alias_specs[first_wc_idx:]:
-            alias_clean = raw_alias if is_quoted else raw_alias.strip()
-            alias_lower = alias_clean.lower()
-            if not alias_lower:
-                continue
+    for raw_alias, is_quoted in alias_specs[first_wc_idx:]:
+        alias_clean = raw_alias if is_quoted else raw_alias.strip()
+        alias_lower = alias_clean.lower()
+        if not alias_lower:
+            continue
+        if post_wc_origins:
             named_direct[alias_lower] = _dedup_origins(
                 [*named_direct.get(alias_lower, []), *post_wc_origins]
             )
+        else:
+            known_unrestricted_explicit.add(alias_lower)
 
     return _ScopeSummary(
         slots=new_slots,
         named_direct=named_direct,
+        generated_direct=generated_direct,
+        known_unrestricted_explicit=known_unrestricted_explicit,
+        known_unrestricted_generated=known_unrestricted_generated,
+        unaliased_restricted_expr_origins=unaliased_restricted_expr_origins,
         wildcards=list(summary.wildcards),
         has_wildcard=True,
         opaque_origins=list(summary.opaque_origins),
@@ -638,6 +628,9 @@ def _summary_fingerprint(summary: _ScopeSummary) -> tuple[Any, ...]:
     named_fp = frozenset(
         (k, frozenset(v)) for k, v in summary.named_direct.items()
     )
+    generated_fp = frozenset(
+        (k, frozenset(v)) for k, v in summary.generated_direct.items()
+    )
     wc_fp = frozenset(
         (
             w.table.lower(),
@@ -659,6 +652,8 @@ def _summary_fingerprint(summary: _ScopeSummary) -> tuple[Any, ...]:
     return (
         slot_fps,
         named_fp,
+        generated_fp,
+        frozenset(summary.unaliased_restricted_expr_origins),
         wc_fp,
         frozenset(summary.opaque_origins),
         opaque_wc_fp,
@@ -670,10 +665,156 @@ def _summary_fingerprint(summary: _ScopeSummary) -> tuple[Any, ...]:
 _SINGLE_DEDUP_SUFFIX_RE = re.compile(r"^(?P<base>.+)(?::\d+|_\d+)$")
 _LEADING_FUNC_RE = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*)\s*\(")
 
+_FUNC_NAME_ALIASES: dict[str, tuple[str, ...]] = {
+    "substring": ("substring", "substr"),
+    "substr": ("substr", "substring"),
+    "extract": ("extract", "date_part"),
+    "date_part": ("date_part", "extract"),
+    "position": ("position", "strpos", "instr", "charindex"),
+    "str_position": ("position", "strpos", "instr", "charindex"),
+    "strpos": ("strpos", "position"),
+    "length": ("length", "char_length", "character_length", "octet_length"),
+    "char_length": ("char_length", "character_length", "length"),
+    "character_length": ("character_length", "char_length", "length"),
+    "octet_length": ("octet_length", "byte_length", "length"),
+    "byte_length": ("byte_length", "octet_length", "length"),
+    "bit_length": ("bit_length", "length"),
+    "overlay": ("overlay",),
+    "typeof": ("typeof", "pg_typeof"),
+    "pg_typeof": ("pg_typeof", "typeof"),
+    "btrim": ("btrim", "trim"),
+    "ltrim": ("ltrim", "trim"),
+    "rtrim": ("rtrim", "trim"),
+    "coalesce": ("coalesce",),
+    "nullif": ("nullif",),
+    "greatest": ("greatest",),
+    "least": ("least",),
+    "concat": ("concat",),
+    "concat_ws": ("concat_ws",),
+    "group_concat": ("string_agg", "group_concat", "listagg"),
+    "string_agg": ("string_agg", "group_concat", "listagg"),
+    "listagg": ("listagg", "string_agg", "group_concat"),
+    "j_s_o_n_array_agg": ("json_agg", "jsonb_agg", "json_arrayagg"),
+    "json_agg": ("json_agg", "jsonb_agg"),
+    "jsonb_agg": ("jsonb_agg", "json_agg"),
+    "j_s_o_n_object_agg": ("json_object_agg", "jsonb_object_agg", "json_objectagg"),
+    "json_object_agg": ("json_object_agg", "jsonb_object_agg"),
+    "jsonb_object_agg": ("jsonb_object_agg", "json_object_agg"),
+    "to_char": ("to_char",),
+    "date_trunc": ("date_trunc",),
+    "split_part": ("split_part",),
+    "array_to_string": ("array_to_string",),
+    "regexp_replace": ("regexp_replace",),
+}
+
 
 def _compact_identifier(name: str) -> str:
     """Return a lowercased, whitespace-stripped identifier for normalized matching."""
     return re.sub(r"\s+", "", name.strip()).lower()
+
+
+def _unquote_expr_name(name: str) -> str:
+    """Return lowercased, whitespace-normalized expression name with ``"`` and `` ` `` stripped."""
+    stripped = name.replace('"', "").replace("`", "")
+    return " ".join(stripped.strip().split()).lower()
+
+
+def _unquote_compact_expr_name(name: str) -> str:
+    """Return lowercased, whitespace- and identifier-quote-stripped expression name."""
+    stripped = name.replace('"', "").replace("`", "")
+    return re.sub(r"\s+", "", stripped.strip()).lower()
+
+
+def _expr_name_variants(name: str) -> tuple[str, ...]:
+    """Return normalized lookup variants for an unaliased expression name."""
+    variants: list[str] = []
+    for cand in (
+        " ".join(name.strip().split()).lower(),
+        _compact_identifier(name),
+        _unquote_expr_name(name),
+        _unquote_compact_expr_name(name),
+    ):
+        if cand and cand not in variants:
+            variants.append(cand)
+    return tuple(variants)
+
+
+def _build_scope_slot_indices(
+    slots: list[_OutputSlot],
+) -> tuple[
+    dict[str, list[_PiiOrigin]],
+    dict[str, list[_PiiOrigin]],
+    set[str],
+    set[str],
+    list[_PiiOrigin],
+]:
+    """Build explicit/generated restricted indices, known unrestricted sets, and unaliased restricted origins."""
+    named_direct: dict[str, list[_PiiOrigin]] = {}
+    generated_direct: dict[str, list[_PiiOrigin]] = {}
+    known_unrestricted_explicit: set[str] = set()
+    known_unrestricted_generated: set[str] = set()
+    unaliased_restricted_expr_origins: list[_PiiOrigin] = []
+
+    for slot in slots:
+        if slot.is_wildcard:
+            continue
+        slot_origins = _dedup_origins(
+            [
+                *slot.direct_origins,
+                *(
+                    _wildcards_to_direct_origins(slot.wildcard_origins)
+                    if slot.wildcard_origins
+                    else []
+                ),
+            ]
+        )
+        if slot_origins:
+            if slot.output_name:
+                named_direct[slot.output_name] = _dedup_origins(
+                    [*named_direct.get(slot.output_name, []), *slot_origins]
+                )
+            else:
+                unaliased_restricted_expr_origins.extend(slot_origins)
+            for gname in slot.generated_names:
+                for variant in _expr_name_variants(gname):
+                    generated_direct[variant] = _dedup_origins(
+                        [*generated_direct.get(variant, []), *slot_origins]
+                    )
+        else:
+            if slot.output_name:
+                known_unrestricted_explicit.add(slot.output_name)
+            for gname in slot.generated_names:
+                known_unrestricted_generated.update(_expr_name_variants(gname))
+
+    return (
+        named_direct,
+        generated_direct,
+        known_unrestricted_explicit,
+        known_unrestricted_generated,
+        _dedup_origins(unaliased_restricted_expr_origins),
+    )
+
+
+def _is_known_unrestricted_col(
+    col_lower: str,
+    col_variants: tuple[str, ...],
+    summary: _ScopeSummary,
+) -> bool:
+    """Return True if ``col_lower`` matches a known unrestricted explicit or generated slot."""
+    if col_lower in summary.known_unrestricted_explicit:
+        return True
+    if any(v in summary.known_unrestricted_generated for v in col_variants):
+        return True
+    slot_name_counts: dict[str, int] = {}
+    for s in summary.slots:
+        if s.output_name:
+            slot_name_counts[s.output_name] = slot_name_counts.get(s.output_name, 0) + 1
+    for u_name in summary.known_unrestricted_explicit:
+        if (summary.has_wildcard or slot_name_counts.get(u_name, 0) > 1) and (
+            _matches_wildcard_restricted_name(col_lower, {u_name})
+        ):
+            return True
+    return False
 
 
 def _strip_identifier_quotes(node: exp.Expression) -> exp.Expression:
@@ -829,26 +970,39 @@ def _unaliased_expr_name_groups(
             _add_secondary(unwrapped.expression.name)
     elif isinstance(unwrapped, exp.Anonymous):
         if unwrapped.name:
-            _add_secondary(unwrapped.name)
+            anon_lower = unwrapped.name.strip().lower()
+            _add_secondary(anon_lower)
+            for alias_name in _FUNC_NAME_ALIASES.get(anon_lower, ()):
+                _add_secondary(alias_name)
     elif isinstance(unwrapped, exp.Func):
         if isinstance(unwrapped, (exp.JSONExtract, exp.JSONExtractScalar)):
             _add_secondary("?column?")
+        if isinstance(unwrapped, exp.Trim):
+            pos = str(unwrapped.args.get("position") or "").strip().upper()
+            _add_secondary("trim")
+            if pos == "LEADING":
+                _add_secondary("ltrim")
+            elif pos == "TRAILING":
+                _add_secondary("rtrim")
+            else:
+                _add_secondary("btrim")
         fn_name = (unwrapped.sql_name() or "").strip().lower()
         if fn_name and fn_name != "anonymous":
             _add_secondary(fn_name)
-            if fn_name == "substring":
-                _add_secondary("substr")
-            elif fn_name == "substr":
-                _add_secondary("substring")
-        for form in expanded:
+            for alias_name in _FUNC_NAME_ALIASES.get(fn_name, ()):
+                _add_secondary(alias_name)
+        lead_forms = list(expanded)
+        try:
+            lead_forms.append(unwrapped.sql(dialect="postgres"))
+        except Exception:
+            pass
+        for form in lead_forms:
             match = _LEADING_FUNC_RE.match(form.strip())
             if match:
                 lead = match.group(1).lower()
                 _add_secondary(lead)
-                if lead == "substring":
-                    _add_secondary("substr")
-                elif lead == "substr":
-                    _add_secondary("substring")
+                for alias_name in _FUNC_NAME_ALIASES.get(lead, ()):
+                    _add_secondary(alias_name)
     elif isinstance(unwrapped, (exp.Binary, exp.DPipe, exp.Unary, exp.Predicate)):
         _add_secondary("?column?")
     elif isinstance(unwrapped, exp.Subquery):
@@ -1028,6 +1182,7 @@ class _PiiAnalyzer:
         source: exp.Expression | Scope,
         *,
         include_global: bool = True,
+        allow_unaliased_fallback: bool = True,
     ) -> list[_PiiOrigin]:
         if isinstance(source, exp.Table):
             table_name = format_table_expr(source)
@@ -1061,37 +1216,56 @@ class _PiiAnalyzer:
         if isinstance(source, Scope):
             summary = self._source_summary(node, source)
             origins: list[_PiiOrigin] = []
-            col_compact = _compact_identifier(col_lower)
+            col_variants = _expr_name_variants(col_lower)
+            explicit_slot_names = {s.output_name for s in summary.slots if s.output_name}
+            matched_restricted_direct = False
+
             if col_lower in summary.named_direct:
                 origins.extend(summary.named_direct[col_lower])
-            elif col_compact in summary.named_direct:
-                origins.extend(summary.named_direct[col_compact])
+                matched_restricted_direct = True
             else:
-                # Match engine-deduplicated column names (`email:1`, `email_1`, `lower(email):1`)
-                # against duplicated explicit columns or wildcard-bearing scopes.
-                explicit_slot_names = {s.output_name for s in summary.slots if s.output_name}
-                if col_lower not in explicit_slot_names:
-                    slot_name_counts: dict[str, int] = {}
-                    for s in summary.slots:
-                        if s.output_name:
-                            slot_name_counts[s.output_name] = (
-                                slot_name_counts.get(s.output_name, 0) + 1
-                            )
-                        for gn in s.generated_names:
-                            slot_name_counts[gn] = slot_name_counts.get(gn, 0) + 1
-                    for named_key, named_origins in summary.named_direct.items():
-                        if (summary.has_wildcard or slot_name_counts.get(named_key, 0) > 1) and (
-                            _matches_wildcard_restricted_name(col_lower, {named_key})
-                            or _matches_wildcard_restricted_name(col_compact, {named_key})
-                        ):
-                            origins.extend(named_origins)
+                for variant in col_variants:
+                    if variant in summary.generated_direct:
+                        origins.extend(summary.generated_direct[variant])
+                        matched_restricted_direct = True
+                        break
+
+            if not matched_restricted_direct and col_lower not in explicit_slot_names:
+                # Match engine-deduplicated column names (`email:1`, `email_1`, `lower(email):1`,
+                # `COALESCE(email, "name"):1`) against duplicated explicit columns or wildcard scopes.
+                slot_name_counts: dict[str, int] = {}
+                gen_name_counts: dict[str, int] = {}
+                for s in summary.slots:
+                    if s.output_name:
+                        slot_name_counts[s.output_name] = (
+                            slot_name_counts.get(s.output_name, 0) + 1
+                        )
+                    for gn in s.generated_names:
+                        for variant in _expr_name_variants(gn):
+                            gen_name_counts[variant] = gen_name_counts.get(variant, 0) + 1
+                for named_key, named_origins in summary.named_direct.items():
+                    if (summary.has_wildcard or slot_name_counts.get(named_key, 0) > 1) and (
+                        _matches_wildcard_restricted_name(col_lower, {named_key})
+                    ):
+                        origins.extend(named_origins)
+                for gen_key, gen_origins in summary.generated_direct.items():
+                    if (summary.has_wildcard or gen_name_counts.get(gen_key, 0) > 1) and any(
+                        _matches_wildcard_restricted_name(v, {gen_key}) for v in col_variants
+                    ):
+                        origins.extend(gen_origins)
+
             for slot in summary.slots:
-                if (
-                    slot.output_name == col_lower
-                    or col_lower in slot.generated_names
-                    or col_compact in slot.generated_names
-                ) and slot.wildcard_origins:
+                if not slot.wildcard_origins:
+                    continue
+                if slot.output_name == col_lower:
                     origins.extend(_wildcards_to_direct_origins(slot.wildcard_origins))
+                elif slot.generated_names:
+                    slot_gen_variants = {
+                        v for gn in slot.generated_names for v in _expr_name_variants(gn)
+                    }
+                    if any(v in slot_gen_variants for v in col_variants):
+                        origins.extend(_wildcards_to_direct_origins(slot.wildcard_origins))
+
             for w in summary.wildcards:
                 # Match either the renamed/unrenamed column name OR engine-deduplicated suffix
                 for orig_col_lower, canonical in w.unexcluded_columns.items():
@@ -1104,6 +1278,15 @@ class _PiiAnalyzer:
                 origins.extend(summary.opaque_origins)
             if summary.opaque_wildcards:
                 origins.extend(_wildcards_to_direct_origins(summary.opaque_wildcards))
+
+            if (
+                not origins
+                and allow_unaliased_fallback
+                and summary.unaliased_restricted_expr_origins
+                and not _is_known_unrestricted_col(col_lower, col_variants, summary)
+            ):
+                origins.extend(summary.unaliased_restricted_expr_origins)
+
             return _dedup_origins(origins)
 
         return []
@@ -1207,15 +1390,42 @@ class _PiiAnalyzer:
             specific_origins: list[_PiiOrigin] = []
             for node, src in selected.values():
                 specific_origins.extend(
-                    self._lookup_col_in_source(col_name, node, src, include_global=False)
+                    self._lookup_col_in_source(
+                        col_name,
+                        node,
+                        src,
+                        include_global=False,
+                        allow_unaliased_fallback=False,
+                    )
                 )
             if specific_origins:
                 local_origins.extend(specific_origins)
             else:
                 for node, src in selected.values():
                     local_origins.extend(
-                        self._lookup_col_in_source(col_name, node, src, include_global=True)
+                        self._lookup_col_in_source(
+                            col_name,
+                            node,
+                            src,
+                            include_global=True,
+                            allow_unaliased_fallback=False,
+                        )
                     )
+            if not local_origins:
+                col_variants = _expr_name_variants(col_name)
+                known_unrestricted_somewhere = any(
+                    isinstance(src, Scope)
+                    and _is_known_unrestricted_col(
+                        col_name, col_variants, self._source_summary(node, src)
+                    )
+                    for node, src in selected.values()
+                )
+                if not known_unrestricted_somewhere:
+                    for node, src in selected.values():
+                        if isinstance(src, Scope):
+                            summary = self._source_summary(node, src)
+                            if summary.unaliased_restricted_expr_origins:
+                                local_origins.extend(summary.unaliased_restricted_expr_origins)
 
         local_origins = _dedup_origins(local_origins)
         if local_origins:
@@ -1715,7 +1925,6 @@ class _PiiAnalyzer:
         selected = _safe_selected_sources(scope)
 
         slots: list[_OutputSlot] = []
-        named_direct: dict[str, list[_PiiOrigin]] = {}
         wildcards: list[_WildcardOrigin] = []
         saw_unknown_wc = False
         taints_all = False
@@ -1841,32 +2050,24 @@ class _PiiAnalyzer:
             ):
                 unpositioned_spans.append((left_fixed_prefix, right_fixed_suffix))
 
+        (
+            named_direct,
+            generated_direct,
+            known_unrestricted_explicit,
+            known_unrestricted_generated,
+            unaliased_restricted_expr_origins,
+        ) = _build_scope_slot_indices(slots)
         for slot in slots:
-            slot_origins = _dedup_origins(
-                [
-                    *slot.direct_origins,
-                    *(
-                        _wildcards_to_direct_origins(slot.wildcard_origins)
-                        if (not slot.is_wildcard and slot.wildcard_origins)
-                        else []
-                    ),
-                ]
-            )
-            if slot_origins:
-                if slot.output_name:
-                    named_direct[slot.output_name] = _dedup_origins(
-                        [*named_direct.get(slot.output_name, []), *slot_origins]
-                    )
-                for gname in slot.generated_names:
-                    named_direct[gname] = _dedup_origins(
-                        [*named_direct.get(gname, []), *slot_origins]
-                    )
             if slot.wildcard_origins:
                 wildcards.extend(slot.wildcard_origins)
 
         summary = _ScopeSummary(
             slots=slots,
             named_direct=named_direct,
+            generated_direct=generated_direct,
+            known_unrestricted_explicit=known_unrestricted_explicit,
+            known_unrestricted_generated=known_unrestricted_generated,
+            unaliased_restricted_expr_origins=unaliased_restricted_expr_origins,
             wildcards=_merge_wildcards(wildcards),
             has_wildcard=saw_unknown_wc,
             taints_all_outputs=taints_all,
@@ -1905,34 +2106,76 @@ class _PiiAnalyzer:
             left_has_unnamed = any(not s.is_wildcard and not s.output_name for s in left.slots)
             left_names = [s.output_name for s in left.slots if not s.is_wildcard and s.output_name]
             has_dup_names = len(left_names) != len(set(left_names))
-            by_col: dict[str, _OutputSlot] = {}
+            by_explicit: dict[str, _OutputSlot] = {}
+            by_unaliased_norm: dict[str, _OutputSlot] = {}
             slots: list[_OutputSlot] = []
 
-            def _candidate_by_name_keys(s: _OutputSlot) -> list[str]:
+            def _explicit_by_name_keys(s: _OutputSlot) -> list[str]:
+                if s.output_name:
+                    # Explicit aliases match case-insensitively WITHOUT removing or collapsing whitespace.
+                    return [s.output_name]
                 keys: list[str] = []
-                raw = [s.output_name] if s.output_name else list(s.primary_generated_names)
-                for item in raw:
-                    if not item:
-                        continue
-                    if item not in keys:
+                for item in s.primary_generated_names:
+                    if item and item not in keys:
                         keys.append(item)
-                    comp = _compact_identifier(item)
-                    if comp and comp not in keys:
-                        keys.append(comp)
+                return keys
+
+            def _unaliased_norm_keys(s: _OutputSlot) -> list[str]:
+                if s.output_name:
+                    return []
+                keys: list[str] = []
+                for item in s.primary_generated_names:
+                    for variant in _expr_name_variants(item):
+                        if variant not in keys:
+                            keys.append(variant)
                 return keys
 
             for b_idx, branch in enumerate(branches):
                 for slot in branch.slots:
                     if slot.is_wildcard:
                         continue
-                    cand_keys = _candidate_by_name_keys(slot)
+                    explicit_keys = _explicit_by_name_keys(slot)
+                    norm_keys = _unaliased_norm_keys(slot)
                     existing: _OutputSlot | None = None
-                    for key in cand_keys:
-                        cand_existing = by_col.get(key)
-                        if cand_existing is None:
-                            continue
-                        existing = cand_existing
-                        break
+                    for key in explicit_keys:
+                        cand_existing = by_explicit.get(key)
+                        if cand_existing is not None:
+                            existing = cand_existing
+                            break
+                    if existing is None:
+                        if slot.output_name:
+                            # Allow an explicit expression-quoted alias (e.g. `"COALESCE(email, ""name"")"`)
+                            # to align with an unaliased expression slot from another branch,
+                            # without ever conflating two distinct explicit aliases like `"c d"` and `cd`.
+                            for variant in _expr_name_variants(slot.output_name):
+                                cand_existing = by_unaliased_norm.get(variant)
+                                if cand_existing is not None:
+                                    existing = cand_existing
+                                    break
+                        else:
+                            for key in norm_keys:
+                                cand_existing = by_unaliased_norm.get(key)
+                                if cand_existing is not None:
+                                    existing = cand_existing
+                                    break
+                            if existing is None and norm_keys:
+                                norm_set = set(norm_keys)
+                                for cand_slot in slots:
+                                    if (
+                                        not cand_slot.is_wildcard
+                                        and cand_slot.output_name
+                                        and (
+                                            "(" in cand_slot.output_name
+                                            or '"' in cand_slot.output_name
+                                            or "`" in cand_slot.output_name
+                                        )
+                                        and any(
+                                            v in norm_set
+                                            for v in _expr_name_variants(cand_slot.output_name)
+                                        )
+                                    ):
+                                        existing = cand_slot
+                                        break
 
                     if existing is not None:
                         existing.direct_origins = _dedup_origins(
@@ -1955,8 +2198,10 @@ class _PiiAnalyzer:
                             if gn not in merged_gen:
                                 merged_gen.append(gn)
                         existing.generated_names = tuple(merged_gen)
-                        for key in cand_keys:
-                            by_col.setdefault(key, existing)
+                        for key in explicit_keys:
+                            by_explicit.setdefault(key, existing)
+                        for key in norm_keys:
+                            by_unaliased_norm.setdefault(key, existing)
                     else:
                         exact = (
                             (not any_wc)
@@ -1977,9 +2222,16 @@ class _PiiAnalyzer:
                             primary_generated_names=slot.primary_generated_names,
                         )
                         slots.append(new_slot)
-                        for key in cand_keys:
-                            by_col[key] = new_slot
-                        if (slot.direct_origins or slot.wildcard_origins) and not exact and not cand_keys:
+                        for key in explicit_keys:
+                            by_explicit[key] = new_slot
+                        for key in norm_keys:
+                            by_unaliased_norm[key] = new_slot
+                        if (
+                            (slot.direct_origins or slot.wildcard_origins)
+                            and not exact
+                            and not explicit_keys
+                            and not norm_keys
+                        ):
                             taints_all = True
 
             # Prevent secondary dialect names (e.g. PG `"lower"`) on an unaliased BY NAME
@@ -2145,31 +2397,21 @@ class _PiiAnalyzer:
                     )
                 )
 
-        named_direct: dict[str, list[_PiiOrigin]] = {}
-        for slot in slots:
-            slot_origins = _dedup_origins(
-                [
-                    *slot.direct_origins,
-                    *(
-                        _wildcards_to_direct_origins(slot.wildcard_origins)
-                        if (not slot.is_wildcard and slot.wildcard_origins)
-                        else []
-                    ),
-                ]
-            )
-            if slot_origins:
-                if slot.output_name:
-                    named_direct[slot.output_name] = _dedup_origins(
-                        [*named_direct.get(slot.output_name, []), *slot_origins]
-                    )
-                for gname in slot.generated_names:
-                    named_direct[gname] = _dedup_origins(
-                        [*named_direct.get(gname, []), *slot_origins]
-                    )
+        (
+            named_direct,
+            generated_direct,
+            known_unrestricted_explicit,
+            known_unrestricted_generated,
+            unaliased_restricted_expr_origins,
+        ) = _build_scope_slot_indices(slots)
 
         summary = _ScopeSummary(
             slots=slots,
             named_direct=named_direct,
+            generated_direct=generated_direct,
+            known_unrestricted_explicit=known_unrestricted_explicit,
+            known_unrestricted_generated=known_unrestricted_generated,
+            unaliased_restricted_expr_origins=unaliased_restricted_expr_origins,
             wildcards=merged_wildcards,
             has_wildcard=any_wc,
             opaque_origins=opaque_origins,
@@ -2257,9 +2499,20 @@ class _PiiAnalyzer:
                     named_direct[lower] = list(combined_origins)
                 for gn in gen_names:
                     named_direct[gn] = list(combined_origins)
+        (
+            named_direct,
+            generated_direct,
+            known_unrestricted_explicit,
+            known_unrestricted_generated,
+            unaliased_restricted_expr_origins,
+        ) = _build_scope_slot_indices(slots)
         return _ScopeSummary(
             slots=slots,
             named_direct=named_direct,
+            generated_direct=generated_direct,
+            known_unrestricted_explicit=known_unrestricted_explicit,
+            known_unrestricted_generated=known_unrestricted_generated,
+            unaliased_restricted_expr_origins=unaliased_restricted_expr_origins,
             wildcards=wcs,
             has_wildcard=bool(wcs) or has_dyn,
             has_unpositioned_taint=has_dyn,
@@ -2322,9 +2575,21 @@ class _PiiAnalyzer:
             if slot_wcs:
                 wildcards.extend(slot_wcs)
 
+        (
+            named_direct,
+            generated_direct,
+            known_unrestricted_explicit,
+            known_unrestricted_generated,
+            unaliased_restricted_expr_origins,
+        ) = _build_scope_slot_indices(slots)
+
         summary = _ScopeSummary(
             slots=slots,
             named_direct=named_direct,
+            generated_direct=generated_direct,
+            known_unrestricted_explicit=known_unrestricted_explicit,
+            known_unrestricted_generated=known_unrestricted_generated,
+            unaliased_restricted_expr_origins=unaliased_restricted_expr_origins,
             wildcards=_merge_wildcards(wildcards),
             has_wildcard=bool(wildcards) or has_any_dyn,
             has_unpositioned_taint=has_any_dyn,
@@ -2398,9 +2663,21 @@ class _PiiAnalyzer:
                 for gn in gen_names:
                     named_direct[gn] = list(combined_origins)
 
+        (
+            named_direct,
+            generated_direct,
+            known_unrestricted_explicit,
+            known_unrestricted_generated,
+            unaliased_restricted_expr_origins,
+        ) = _build_scope_slot_indices(slots)
+
         return _ScopeSummary(
             slots=slots,
             named_direct=named_direct,
+            generated_direct=generated_direct,
+            known_unrestricted_explicit=known_unrestricted_explicit,
+            known_unrestricted_generated=known_unrestricted_generated,
+            unaliased_restricted_expr_origins=unaliased_restricted_expr_origins,
             wildcards=wcs,
             has_wildcard=bool(wcs) or has_dyn,
             has_unpositioned_taint=has_dyn,
@@ -2710,21 +2987,27 @@ def _matches_expected_col_name(actual_lower: str, expected_lower: str) -> bool:
     """Return True if runtime column name ``actual_lower`` aligns with AST ``expected_lower``."""
     if actual_lower == expected_lower:
         return True
-    if _compact_identifier(actual_lower) == _compact_identifier(expected_lower):
-        return True
     return _matches_wildcard_restricted_name(actual_lower, {expected_lower})
 
 
-def _column_matches_any_name(actual_lower: str, candidates: set[str]) -> bool:
-    """Return True if ``actual_lower`` matches any name in ``candidates`` (exact, compact, or dedup)."""
+def _column_matches_any_name(
+    actual_lower: str,
+    candidates: set[str],
+    *,
+    match_expr_variants: bool = False,
+) -> bool:
+    """Return True if ``actual_lower`` matches any name in ``candidates``."""
     if not candidates:
         return False
     if actual_lower in candidates:
         return True
-    compact = _compact_identifier(actual_lower)
-    if compact in candidates:
+    if _matches_wildcard_restricted_name(actual_lower, candidates):
         return True
-    return _matches_wildcard_restricted_name(actual_lower, candidates)
+    if match_expr_variants:
+        for variant in _expr_name_variants(actual_lower):
+            if variant in candidates or _matches_wildcard_restricted_name(variant, candidates):
+                return True
+    return False
 
 
 def _matches_exact_or_dedup(actual: str, target: str) -> bool:
@@ -2770,16 +3053,14 @@ def _slot_matches_runtime_col(
             return exact_col == raw_target
         return exact_col.lower() == spec.output_name
     if spec.primary_generated_names:
-        primary_set = set(spec.primary_generated_names) | {
-            _compact_identifier(c) for c in spec.primary_generated_names
+        primary_set = {
+            v for c in spec.primary_generated_names for v in _expr_name_variants(c)
         }
-        if any(n in primary_set or _compact_identifier(n) in primary_set for n in norm_cols):
-            return norm_col in primary_set or _compact_identifier(norm_col) in primary_set
+        if any(any(v in primary_set for v in _expr_name_variants(n)) for n in norm_cols):
+            return any(v in primary_set for v in _expr_name_variants(norm_col))
     if spec.generated_names:
-        cand_set = set(spec.generated_names) | {
-            _compact_identifier(c) for c in spec.generated_names
-        }
-        return norm_col in cand_set or _compact_identifier(norm_col) in cand_set
+        cand_set = {v for c in spec.generated_names for v in _expr_name_variants(c)}
+        return any(v in cand_set for v in _expr_name_variants(norm_col))
     return True
 
 
@@ -2825,24 +3106,22 @@ def _match_slot_columns(
             if _matches_expected_col_name(norm, base_lower)
         }
     if spec.primary_generated_names:
-        primary_set = set(spec.primary_generated_names) | {
-            _compact_identifier(c) for c in spec.primary_generated_names
+        primary_set = {
+            v for c in spec.primary_generated_names for v in _expr_name_variants(c)
         }
         primary_matches = {
             i
             for i, norm in enumerate(norm_cols)
-            if _column_matches_any_name(norm, primary_set)
+            if _column_matches_any_name(norm, primary_set, match_expr_variants=True)
         }
         if primary_matches:
             return primary_matches
     if spec.generated_names:
-        cand_set = set(spec.generated_names) | {
-            _compact_identifier(c) for c in spec.generated_names
-        }
+        cand_set = {v for c in spec.generated_names for v in _expr_name_variants(c)}
         return {
             i
             for i, norm in enumerate(norm_cols)
-            if _column_matches_any_name(norm, cand_set)
+            if _column_matches_any_name(norm, cand_set, match_expr_variants=True)
         }
     return set()
 

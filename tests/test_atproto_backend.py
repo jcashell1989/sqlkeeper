@@ -249,6 +249,7 @@ class TestLexiconAndSerialization:
             "aliases",
             "partition_by",
             "required_filters",
+            "restrictedColumns",
             "table_rules",
             "columns",
             "status",
@@ -264,6 +265,7 @@ class TestLexiconAndSerialization:
         ):
             assert expected_prop in props
         assert "tableRule" in schema["defs"]
+        assert "restrictedColumns" in schema["defs"]["tableRule"]["properties"]
         assert "columnList" in schema["defs"]
         assert "tableColumnCatalog" in schema["defs"]
 
@@ -5717,3 +5719,359 @@ class TestRound13ReviewRegressions:
         assert len(rules) == 1
         assert rules[0].table == "sales.beta_orders"
         b2.close()
+
+
+class TestAtprotoRestrictedColumnsIntegration:
+    """Regression tests for PR #49 round-5 P1 findings #4 and #5 (ATProto + PII guardrails)."""
+
+    @pytest.mark.asyncio
+    async def test_mcp_save_and_propose_learning_with_atproto_backend(self, tmp_path):
+        """MCP save_learning and propose_learning must accept restricted_columns on AtprotoKnowledgeBackend."""
+        from sqlkeeper.config import Config
+        from sqlkeeper.mcp_server import create_server
+
+        bob = "did:plc:bob987654"
+        kdir_active = tmp_path / "k_mcp_active"
+        cfg_active = Config(
+            dialect="sqlite",
+            knowledge_dir=str(kdir_active),
+            knowledge_backend="atproto",
+            atproto=AtprotoKnowledgeConfig(
+                enabled=True,
+                pds_url="https://pds.example.org",
+                allowed_dids=[bob],
+            ),
+        )
+        mcp_active = create_server(cfg_active)
+        save_fn = mcp_active._tool_manager._tools["save_learning"].fn
+
+        # Works with PII disabled and restricted_columns=None (was raising TypeError!)
+        res_plain = await save_fn(
+            entry_type="gotcha",
+            domain="commerce",
+            title="Orders Partition Key",
+            content="Filter by order_date.",
+            tables=["orders"],
+            partition_by=["order_date"],
+        )
+        assert "Saved active learning at" in res_plain
+        assert "**Error:**" not in res_plain
+
+        # Works with explicit top-level restricted_columns
+        res_pii = await save_fn(
+            entry_type="column_semantic",
+            domain="identity",
+            title="Users PII Columns",
+            content="Email and SSN are restricted.",
+            tables=["users"],
+            restricted_columns=["email", "ssn"],
+        )
+        assert "Saved active learning at" in res_pii
+        assert "**Error:**" not in res_pii
+
+        # Works with restriction-only per-table table_rules
+        res_rules = await save_fn(
+            entry_type="domain_catalog",
+            domain="crm",
+            title="CRM PII Catalog",
+            content="Customer contact PII columns.",
+            tables=["crm.contacts", "crm.accounts"],
+            table_rules={
+                "crm.contacts": {"restricted_columns": ["phone"]},
+                "crm.accounts": {
+                    "required_filters": ["tenant_id"],
+                    "restricted_columns": ["tax_id"],
+                },
+            },
+        )
+        assert "Saved active learning at" in res_rules
+        assert "**Error:**" not in res_rules
+
+        # Verify persisted rules via AtprotoKnowledgeBackend
+        check_backend = AtprotoKnowledgeBackend(str(kdir_active), cfg_active.atproto)
+        try:
+            rules_by_tbl = {r.table: r for r in check_backend.get_table_rules()}
+            assert rules_by_tbl["users"].restricted_columns == ["email", "ssn"]
+            assert rules_by_tbl["crm.contacts"].restricted_columns == ["phone"]
+            assert rules_by_tbl["crm.accounts"].required_filters == ["tenant_id"]
+            assert rules_by_tbl["crm.accounts"].restricted_columns == ["tax_id"]
+        finally:
+            check_backend.close()
+
+        # Review mode: propose_learning also works with and without restricted_columns
+        kdir_staged = tmp_path / "k_mcp_staged"
+        cfg_staged = Config(
+            dialect="sqlite",
+            knowledge_dir=str(kdir_staged),
+            knowledge_backend="atproto",
+            require_approval=True,
+            atproto=AtprotoKnowledgeConfig(
+                enabled=True,
+                pds_url="https://pds.example.org",
+                allowed_dids=[bob],
+            ),
+        )
+        mcp_staged = create_server(cfg_staged)
+        propose_fn = mcp_staged._tool_manager._tools["propose_learning"].fn
+
+        res_stage_plain = await propose_fn(
+            entry_type="gotcha",
+            domain="commerce",
+            title="Staged Plain Note",
+            content="Note without restricted columns.",
+            tables=["orders"],
+        )
+        assert "Learning staged at" in res_stage_plain
+        assert "**Error:**" not in res_stage_plain
+
+        res_stage_pii = await propose_fn(
+            entry_type="gotcha",
+            domain="identity",
+            title="Staged PII Note",
+            content="Restrict ssn column.",
+            tables=["users"],
+            restricted_columns=["ssn"],
+        )
+        assert "Learning staged at" in res_stage_pii
+        assert "**Error:**" not in res_stage_pii
+
+        staged_backend = AtprotoKnowledgeBackend(str(kdir_staged), cfg_staged.atproto)
+        try:
+            staged_entries = {e.title: e for e in staged_backend.list_staged()}
+            assert staged_entries["Staged PII Note"].restricted_columns == ["ssn"]
+        finally:
+            staged_backend.close()
+
+    def test_lexicon_roundtrip_and_validation_for_restricted_columns(self):
+        """Top-level, restriction-only table_rules, and mixed table_rules serialize/validate cleanly."""
+        scope = KnowledgeScope(authority="did:plc:alice123456")
+
+        # 1. Top-level restricted_columns (+ pii_columns alias)
+        entry_top = KnowledgeEntry(
+            filepath="/tmp/k/domains/identity/users.md",
+            title="Users Restricted Columns",
+            body="Do not expose email or ssn.",
+            metadata={
+                "type": "gotcha",
+                "domain": "identity",
+                "tables": ["public.users"],
+                "restricted_columns": ["email"],
+                "pii_columns": ["ssn", "EMAIL"],
+                "status": "active",
+            },
+        )
+        rec_top = entry_to_atproto_record(entry_top, scope=scope)
+        assert validate_lexicon_record(rec_top) == []
+        assert rec_top["restrictedColumns"] == ["email", "ssn"]
+
+        fm_top, _, _ = atproto_record_to_entry_parts(
+            rec_top, repo_did="did:plc:alice123456", rkey="identity--users"
+        )
+        assert fm_top["restricted_columns"] == ["email", "ssn"]
+
+        # Changing restricted_columns changes contentHash
+        entry_top_mod = KnowledgeEntry(
+            filepath=entry_top.filepath,
+            title=entry_top.title,
+            body=entry_top.body,
+            metadata={**entry_top.metadata, "restricted_columns": ["email", "phone"]},
+        )
+        rec_top_mod = entry_to_atproto_record(entry_top_mod, scope=scope)
+        assert rec_top_mod["contentHash"] != rec_top["contentHash"]
+
+        # 2. Restriction-only table_rules AND mixed table_rules
+        entry_rules = KnowledgeEntry(
+            filepath="/tmp/k/domains/crm/catalog.md",
+            title="CRM Guardrails",
+            body="Mixed and restriction-only rules.",
+            metadata={
+                "type": "domain_catalog",
+                "domain": "crm",
+                "tables": ["crm.contacts", "crm.orders"],
+                "table_rules": {
+                    "crm.contacts": {
+                        "restricted_columns": ["email", "phone"],
+                    },
+                    "crm.orders": {
+                        "required_filters": ["tenant_id"],
+                        "restricted_columns": ["buyer_email"],
+                    },
+                },
+                "status": "active",
+            },
+        )
+        rec_rules = entry_to_atproto_record(entry_rules, scope=scope)
+        assert validate_lexicon_record(rec_rules) == []
+        assert rec_rules["table_rules"] == [
+            {"table": "crm.contacts", "restrictedColumns": ["email", "phone"]},
+            {
+                "table": "crm.orders",
+                "required_filters": ["tenant_id"],
+                "restrictedColumns": ["buyer_email"],
+            },
+        ]
+
+        fm_rules, _, _ = atproto_record_to_entry_parts(
+            rec_rules, repo_did="did:plc:alice123456", rkey="crm--catalog"
+        )
+        assert fm_rules["table_rules"] == {
+            "crm.contacts": {"restricted_columns": ["email", "phone"]},
+            "crm.orders": {
+                "required_filters": ["tenant_id"],
+                "restricted_columns": ["buyer_email"],
+            },
+        }
+
+        # 3. Validation rejects malformed or improperly scoped restrictedColumns
+        bad_rec_type = {**rec_top, "restrictedColumns": "email"}
+        assert any("restrictedColumns" in e for e in validate_lexicon_record(bad_rec_type))
+
+        bad_rec_multi = {**rec_top, "tables": ["public.users", "public.orders"]}
+        assert validate_lexicon_record(bad_rec_multi)
+
+        bad_rec_no_tables = {k: v for k, v in rec_top.items() if k != "tables"}
+        assert validate_lexicon_record(bad_rec_no_tables)
+
+        bad_rule_rec = {
+            **rec_rules,
+            "table_rules": [{"table": "crm.contacts", "restrictedColumns": [""]}],
+        }
+        assert any("table_rules" in e for e in validate_lexicon_record(bad_rule_rec))
+
+    @pytest.mark.asyncio
+    async def test_push_pull_roundtrip_enforces_pii_block_redact_and_hash(self, tmp_path):
+        """Full push() -> pull() -> get_table_rules() enforces PII block, redact, and hash."""
+        import sqlite3
+
+        from sqlkeeper.backends.direct import DirectBackend
+        from sqlkeeper.config import Config, PiiConfig
+        from sqlkeeper.executor import check_query, execute_query
+
+        alice = "did:plc:alice123456"
+        pds = MockPdsServer()
+
+        # Author locally with top-level, restriction-only, and mixed table_rules
+        author_kdir = tmp_path / "k_author"
+        author_cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            handle="alice.example.org",
+            did=alice,
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+        )
+        author = AtprotoKnowledgeBackend(str(author_kdir), author_cfg, transport=pds.transport)
+        try:
+            author.save_active(
+                "gotcha",
+                "identity",
+                "Users Top-Level PII",
+                "Email is restricted on users.",
+                tables=["users"],
+                restricted_columns=["email"],
+            )
+            author.save_active(
+                "domain_catalog",
+                "crm",
+                "CRM Table Rules",
+                "Restriction-only and mixed rules.",
+                tables=["contacts", "orders"],
+                table_rules={
+                    "contacts": {"restricted_columns": ["phone"]},
+                    "orders": {
+                        "required_filters": ["tenant_id"],
+                        "restricted_columns": ["buyer_email"],
+                    },
+                },
+            )
+            push_rep = author.push(allow_public=True)
+            assert push_rep.errors == []
+            assert len(push_rep.pushed) == 2
+        finally:
+            author.close()
+
+        # Pull into a clean consumer knowledge dir
+        consumer_kdir = tmp_path / "k_consumer"
+        consumer_cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            allowed_dids=[alice],
+        )
+        consumer = AtprotoKnowledgeBackend(str(consumer_kdir), consumer_cfg, transport=pds.transport)
+        try:
+            pull_rep = consumer.pull()
+            assert pull_rep.errors == []
+            assert len(pull_rep.pulled) == 2
+
+            rules = consumer.get_table_rules()
+            by_table = {r.table: r for r in rules}
+            assert by_table["users"].restricted_columns == ["email"]
+            assert by_table["contacts"].restricted_columns == ["phone"]
+            assert by_table["orders"].required_filters == ["tenant_id"]
+            assert by_table["orders"].restricted_columns == ["buyer_email"]
+
+            # Create a real SQLite DB and verify block, redact, and hash enforcement
+            db_path = tmp_path / "atproto_pii.db"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE users (id INTEGER, email TEXT);
+                INSERT INTO users VALUES (1, 'alice@example.com');
+                CREATE TABLE contacts (id INTEGER, phone TEXT);
+                INSERT INTO contacts VALUES (1, '555-0199');
+                CREATE TABLE orders (id INTEGER, tenant_id INTEGER, buyer_email TEXT);
+                INSERT INTO orders VALUES (1, 42, 'buyer@example.com');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            cfg_block = Config(
+                dialect="sqlite",
+                pii=PiiConfig(enabled=True, enforcement="block", redaction="none"),
+            )
+            cfg_redact = Config(
+                dialect="sqlite",
+                pii=PiiConfig(enabled=True, enforcement="warn", redaction="redact"),
+            )
+            cfg_hash = Config(
+                dialect="sqlite",
+                pii=PiiConfig(enabled=True, enforcement="warn", redaction="hash"),
+            )
+
+            # Block mode blocks all three (top-level, restriction-only, mixed)
+            for sql in (
+                "SELECT id, email FROM users",
+                "SELECT id, phone FROM contacts",
+                "SELECT id, buyer_email FROM orders WHERE tenant_id = 42",
+            ):
+                chk = check_query(sql, cfg_block, table_rules=rules)
+                assert chk.error is not None, f"Expected block for: {sql}"
+                assert "Blocked by PII / restricted-column policy:" in chk.error
+
+            # Redact and hash modes redact real query results
+            db_backend = DirectBackend(dsn=f"sqlite:///{db_path}")
+            try:
+                r_users = await execute_query(
+                    db_backend, "SELECT id, email FROM users", cfg_redact, table_rules=rules
+                )
+                assert r_users.rows == [[1, "[REDACTED]"]]
+
+                r_contacts = await execute_query(
+                    db_backend, "SELECT id, phone FROM contacts", cfg_redact, table_rules=rules
+                )
+                assert r_contacts.rows == [[1, "[REDACTED]"]]
+
+                r_orders_hash = await execute_query(
+                    db_backend,
+                    "SELECT id, buyer_email FROM orders WHERE tenant_id = 42",
+                    cfg_hash,
+                    table_rules=rules,
+                )
+                assert r_orders_hash.rows[0][0] == 1
+                assert str(r_orders_hash.rows[0][1]).startswith("sha256:")
+                assert "buyer@example.com" not in str(r_orders_hash.rows)
+            finally:
+                await db_backend.close()
+        finally:
+            consumer.close()

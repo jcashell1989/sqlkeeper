@@ -3239,3 +3239,200 @@ class TestCodexRound4PiiFixes:
         a_qdup = analyze_sql_pii(sql_qdup, pii_config=pii, dialect="duckdb")
         red_qdup, _, _ = apply_redaction(["c_1", "c"], [["canary", 7]], None, a_qdup, pii)
         assert red_qdup == [["[REDACTED]", "[REDACTED]"]]
+
+
+# ---------------------------------------------------------------------------
+# 10. Round-5 Review Regression Tests (Findings #1, #2, #3)
+# ---------------------------------------------------------------------------
+
+
+class TestCodexRound5PiiFixes:
+    """Regression tests for Codex round-5 P1 PII findings on PR #49."""
+
+    @staticmethod
+    def _cfg(
+        restricted: dict[str, list[str]],
+        *,
+        enforcement: str = "block",
+        redaction: str = "redact",
+    ) -> PiiConfig:
+        return PiiConfig(
+            enabled=True,
+            enforcement=enforcement,
+            redaction=redaction,
+            restricted_columns=restricted,
+        )
+
+    def test_r5_f1_duckdb_auto_quoted_generated_expression_names(self):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        # DuckDB auto-quotes reserved keyword identifiers like `"name"` in generated column names
+        sql_duckdb = (
+            'SELECT "COALESCE(email, ""name"")" AS c '
+            "FROM (SELECT COALESCE(email, name) FROM users) x"
+        )
+        a_duck = analyze_sql_pii(sql_duckdb, pii_config=pii_block, dialect="duckdb")
+        assert len(a_duck.violations) == 1
+        assert a_duck.violations[0].column == "email"
+        assert a_duck.violations[0].output_column == "c"
+        assert a_duck.redacted_output_indices == {0}
+
+        checked = check_query(sql_duckdb, Config(dialect="duckdb", pii=pii_block))
+        assert checked.error is not None
+        assert "Blocked by PII / restricted-column policy:" in checked.error
+
+        red_rows, _, red_cols = apply_redaction(
+            ["c"], [["alice@example.com"]], None, a_duck, pii_redact
+        )
+        assert red_rows == [["[REDACTED]"]]
+        assert red_cols == ["c"]
+
+        # Backtick-quoted identifier form (e.g. BigQuery/MySQL/SQLite; escaped `` inside backticks)
+        sql_backtick = (
+            "SELECT `COALESCE(email, ``name``)` AS c "
+            "FROM (SELECT COALESCE(email, name) FROM users) x"
+        )
+        a_bt = analyze_sql_pii(sql_backtick, pii_config=pii_block, dialect="mysql")
+        assert len(a_bt.violations) == 1
+        assert a_bt.redacted_output_indices == {0}
+
+        # Direct DuckDB runtime column name with auto-quoted `"name"` aligns cleanly on redaction
+        sql_direct = "SELECT id, COALESCE(email, name) FROM users"
+        a_direct = analyze_sql_pii(sql_direct, pii_config=pii_redact, dialect="duckdb")
+        red_direct, _, red_direct_cols = apply_redaction(
+            ["id", 'COALESCE(email, "name")'],
+            [[1, "alice@example.com"]],
+            None,
+            a_direct,
+            pii_redact,
+        )
+        assert red_direct == [[1, "[REDACTED]"]]
+        assert red_direct_cols == ['COALESCE(email, "name")']
+
+        # Safe control: unrestricted expression with auto-quoted keyword produces zero violations
+        sql_safe = (
+            'SELECT "COALESCE(id, ""name"")" AS c '
+            "FROM (SELECT COALESCE(id, name) FROM users) x"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r5_f2_postgres_generated_function_names_and_fail_closed_fallback(self):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        # Standard PostgreSQL generated function output names
+        pg_cases = [
+            "SELECT btrim AS c FROM (SELECT TRIM(email) FROM users) x",
+            "SELECT ltrim AS c FROM (SELECT TRIM(LEADING FROM email) FROM users) x",
+            "SELECT rtrim AS c FROM (SELECT TRIM(TRAILING FROM email) FROM users) x",
+            "SELECT substr AS c FROM (SELECT SUBSTRING(email FROM 1 FOR 3) FROM users) x",
+            "SELECT date_part AS c FROM (SELECT EXTRACT(YEAR FROM email) FROM users) x",
+            "SELECT strpos AS c FROM (SELECT POSITION('@' IN email) FROM users) x",
+            "SELECT char_length AS c FROM (SELECT LENGTH(email) FROM users) x",
+            "SELECT pg_typeof AS c FROM (SELECT TYPEOF(email) FROM users) x",
+            "SELECT overlay AS c FROM (SELECT OVERLAY(email PLACING 'x' FROM 1 FOR 1) FROM users) x",
+            "SELECT string_agg AS c FROM (SELECT STRING_AGG(email, ',') FROM users) x",
+        ]
+        for sql in pg_cases:
+            a = analyze_sql_pii(sql, pii_config=pii_block, dialect="postgres")
+            assert len(a.violations) == 1, f"Expected violation for: {sql}"
+            assert a.violations[0].column == "email"
+            assert a.redacted_output_indices == {0}
+            checked = check_query(sql, Config(dialect="postgres", pii=pii_block))
+            assert checked.error is not None
+            red_rows, _, _ = apply_redaction(["c"], [["secret@example.com"]], None, a, pii_redact)
+            assert red_rows == [["[REDACTED]"]]
+
+        # Fail-closed fallback for unknown dialect-generated name on derived tables and CTEs
+        for sql in (
+            "SELECT mystery_output_col AS c FROM (SELECT id, EXOTIC_CUSTOM_FN(email) FROM users) x",
+            "WITH cte AS (SELECT id, EXOTIC_CUSTOM_FN(email) FROM users) SELECT mystery_output_col FROM cte",
+        ):
+            a_fb = analyze_sql_pii(sql, pii_config=pii_block, dialect="postgres")
+            assert len(a_fb.violations) == 1, f"Expected fail-closed violation for: {sql}"
+            assert a_fb.violations[0].column == "email"
+            assert a_fb.redacted_output_indices == {0}
+
+        # Zero false positives when selecting known unrestricted columns (explicit or generated)
+        safe_cases = [
+            "SELECT id FROM (SELECT id, TRIM(email) FROM users) x",
+            "SELECT btrim FROM (SELECT TRIM(name), LOWER(email) FROM users) x",
+            "SELECT btrim FROM (SELECT TRIM(name), TRIM(LEADING FROM email) FROM users) x",
+            "SELECT id FROM (SELECT id, EXOTIC_CUSTOM_FN(email) FROM users) x",
+            (
+                "SELECT order_id "
+                "FROM (SELECT id, EXOTIC_CUSTOM_FN(email) FROM users) x "
+                "JOIN (SELECT order_id, user_id FROM orders) y ON x.id = y.user_id"
+            ),
+            "WITH cte(k, e) AS (SELECT id, TRIM(email) FROM users) SELECT k FROM cte",
+        ]
+        for sql in safe_cases:
+            a_safe = analyze_sql_pii(sql, pii_config=pii_block, dialect="postgres")
+            assert a_safe.violations == [], f"Unexpected false positive for: {sql} -> {a_safe.violations}"
+
+    def test_r5_f3_duckdb_union_by_name_preserves_distinct_whitespace_aliases(self):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        # `cd` must stay its own restricted slot and NEVER merge into `"c d"`
+        sql_cd = (
+            "SELECT cd FROM ("
+            '  SELECT id AS "c d" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT email AS cd FROM users"
+            ") z"
+        )
+        a_cd = analyze_sql_pii(sql_cd, pii_config=pii_block, dialect="duckdb")
+        assert len(a_cd.violations) == 1
+        assert a_cd.violations[0].column == "email"
+        assert a_cd.redacted_output_indices == {0}
+        checked = check_query(sql_cd, Config(dialect="duckdb", pii=pii_block))
+        assert checked.error is not None
+        assert "Blocked by PII / restricted-column policy:" in checked.error
+
+        # `"c d"` must stay its own unrestricted slot (zero false positive!)
+        sql_c_d = (
+            'SELECT "c d" FROM ('
+            '  SELECT id AS "c d" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT email AS cd FROM users"
+            ") z"
+        )
+        a_c_d = analyze_sql_pii(sql_c_d, pii_config=pii_block, dialect="duckdb")
+        assert a_c_d.violations == []
+
+        # `SELECT *` redacts ONLY `cd` and keeps `"c d"` intact (aligned AND reordered)
+        sql_star = (
+            "SELECT * FROM ("
+            '  SELECT id AS "c d" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT email AS cd FROM users"
+            ") z"
+        )
+        a_star = analyze_sql_pii(sql_star, pii_config=pii_redact, dialect="duckdb")
+        assert a_star.redacted_output_indices == {1}
+
+        red_aligned, _, cols_aligned = apply_redaction(
+            ["c d", "cd"], [[1, "alice@example.com"]], None, a_star, pii_redact
+        )
+        assert red_aligned == [[1, "[REDACTED]"]]
+        assert cols_aligned == ["cd"]
+
+        red_reordered, _, cols_reordered = apply_redaction(
+            ["cd", "c d"], [["alice@example.com", 1]], None, a_star, pii_redact
+        )
+        assert red_reordered == [["[REDACTED]", 1]]
+        assert cols_reordered == ["cd"]
+
+        # Same-whitespace case-insensitive aliases DO still merge in DuckDB UNION BY NAME
+        sql_ci = (
+            'SELECT "c d" FROM ('
+            '  SELECT id AS "C D" FROM users '
+            "  UNION ALL BY NAME "
+            '  SELECT email AS "c d" FROM users'
+            ") z"
+        )
+        a_ci = analyze_sql_pii(sql_ci, pii_config=pii_block, dialect="duckdb")
+        assert len(a_ci.violations) == 1
+        assert a_ci.violations[0].column == "email"
