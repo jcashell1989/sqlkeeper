@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from loguru import logger
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ResourceNotFoundError
+from mcp.server.mcpserver.resources import FunctionResource, Resource, ResourceManager
 from mcp.server.mcpserver.tools.base import Tool as ServerTool
 from mcp.server.mcpserver.utilities.func_metadata import func_metadata
 from mcp.types import Tool as MCPTool
@@ -31,7 +36,7 @@ from sqlkeeper.backends.mcp_proxy import (
 )
 from sqlkeeper.config import Config, load_config
 from sqlkeeper.executor import check_query, execute_query
-from sqlkeeper.knowledge.store import EntryType, KnowledgeStore
+from sqlkeeper.knowledge.store import EntryType, KnowledgeEntry, KnowledgeStore
 from sqlkeeper.knowledge.validator import validate_all_async, write_report
 from sqlkeeper.validator import normalize_table_name, table_matches
 
@@ -66,7 +71,11 @@ def _build_instructions(config: Config) -> str:
         "and tribal context, `run_query` to run validated read-only SELECT queries with automatic "
         "outer LIMIT clamping and knowledge-driven partition/filter warnings, `get_knowledge` to "
         "search accumulated domain knowledge, and `validate_knowledge` to verify entries against "
-        f"live or seeded schemas.\n\n{learning_note}"
+        "live or seeded schemas. Active domain catalogs and entries are also exposed as read-only "
+        "MCP resources (`sqlkeeper://domains`, `sqlkeeper://domains/{domain}`, "
+        "`sqlkeeper://domains/{domain}/{slug}`), and reusable workflow prompts (`explore_domain`, "
+        "`review_sql`, `capture_learning`) are available.\n\n"
+        f"{learning_note}"
     )
 
 
@@ -180,6 +189,284 @@ def create_server(
                 state["backend"] = None
 
     mcp = MCPServer("sqlkeeper", instructions=_build_instructions(cfg), lifespan=lifespan)
+
+    def _read_domains_index() -> str:
+        index = _load_active_knowledge_index(store)
+        return _render_domains_index_markdown(index)
+
+    def _read_domain_resource(domain: str) -> str:
+        if not _is_safe_resource_domain(domain):
+            raise ResourceNotFoundError(f"Unknown or invalid knowledge domain: {domain!r}")
+        index = _load_active_knowledge_index(store)
+        entries = index.get(domain)
+        if not entries:
+            raise ResourceNotFoundError(f"Unknown or inactive knowledge domain: {domain!r}")
+        return _render_domain_markdown(domain, entries)
+
+    def _read_entry_resource(domain: str, slug: str) -> str:
+        if not _is_safe_resource_domain(domain) or not _is_safe_resource_slug(slug):
+            raise ResourceNotFoundError(
+                f"Unknown or invalid knowledge resource: {domain!r}/{slug!r}"
+            )
+        index = _load_active_knowledge_index(store)
+        entries = index.get(domain)
+        if not entries:
+            raise ResourceNotFoundError(
+                f"Unknown or inactive knowledge resource: {domain!r}/{slug!r}"
+            )
+        for item in entries:
+            if item.slug == slug:
+                return _render_entry_markdown(item)
+        raise ResourceNotFoundError(
+            f"Unknown or inactive knowledge resource: {domain!r}/{slug!r}"
+        )
+
+    def _build_dynamic_knowledge_resources() -> list[Resource]:
+        index = _load_active_knowledge_index(store)
+        resources: list[Resource] = []
+        for domain, entries in index.items():
+            count = len(entries)
+            unit = "entry" if count == 1 else "entries"
+            resources.append(
+                FunctionResource(
+                    uri=_build_domain_uri(domain),
+                    name=f"domain:{domain}",
+                    title=f"Domain: {domain}",
+                    description=(
+                        f"Active tribal knowledge catalog and entries for domain '{domain}' "
+                        f"({count} {unit})."
+                    ),
+                    mime_type="text/markdown",
+                    fn=lambda d=domain: _read_domain_resource(d),
+                )
+            )
+            for item in entries:
+                entry = item.entry
+                type_label = entry.entry_type or "knowledge"
+                tables_suffix = ""
+                if entry.tables:
+                    sample = ", ".join(entry.tables[:5])
+                    more = f" (+{len(entry.tables) - 5} more)" if len(entry.tables) > 5 else ""
+                    tables_suffix = f" — tables: {sample}{more}"
+                resources.append(
+                    FunctionResource(
+                        uri=item.uri,
+                        name=f"{domain}/{item.slug}",
+                        title=entry.title,
+                        description=f"[{type_label}] {entry.title} (domain: {domain}){tables_suffix}",
+                        mime_type="text/markdown",
+                        fn=lambda d=domain, s=item.slug: _read_entry_resource(d, s),
+                    )
+                )
+        return resources
+
+    mcp._resource_manager = _DynamicKnowledgeResourceManager(
+        _build_dynamic_knowledge_resources,
+        warn_on_duplicate_resources=mcp.settings.warn_on_duplicate_resources,
+    )
+
+    @mcp.resource(
+        "sqlkeeper://domains",
+        name="knowledge_domains",
+        title="SQLKeeper Knowledge Domains",
+        description="Index of all active tribal knowledge domains and entries.",
+        mime_type="text/markdown",
+    )
+    def knowledge_domains_resource() -> str:
+        """List all active knowledge domains and their entries."""
+        return _read_domains_index()
+
+    @mcp.resource(
+        "sqlkeeper://domains/{domain}",
+        name="domain_catalog",
+        title="Domain Knowledge Catalog",
+        description="Active domain catalog and tribal knowledge summary for a specific domain.",
+        mime_type="text/markdown",
+    )
+    def domain_catalog_resource(domain: str) -> str:
+        """Read active domain catalog and tribal knowledge entries for a domain."""
+        return _read_domain_resource(domain)
+
+    @mcp.resource(
+        "sqlkeeper://domains/{domain}/{slug}",
+        name="knowledge_entry",
+        title="Knowledge Entry",
+        description="Individual active tribal knowledge entry by domain and entry slug.",
+        mime_type="text/markdown",
+    )
+    def knowledge_entry_resource(domain: str, slug: str) -> str:
+        """Read an individual active tribal knowledge entry."""
+        return _read_entry_resource(domain, slug)
+
+    @mcp.prompt(
+        title="Explore Domain",
+        description="Guided workflow to explore tables, schemas, and tribal knowledge in a domain.",
+    )
+    def explore_domain(
+        domain: Annotated[
+            str,
+            Field(description="Knowledge domain to explore (e.g. 'commerce', 'billing')."),
+        ],
+        question: Annotated[
+            str,
+            Field(description="Optional analytical question or goal within the domain."),
+        ] = "",
+    ) -> str:
+        """Generate a guided workflow prompt for exploring a data domain."""
+        domain_clean = domain.strip()
+        domain_uri = (
+            _build_domain_uri(domain_clean)
+            if _is_safe_resource_domain(domain_clean)
+            else "sqlkeeper://domains"
+        )
+        question_clean = question.strip()
+        lines = [
+            f"Explore the `{domain_clean or 'general'}` data domain in SQLKeeper.",
+        ]
+        if cfg.dialect:
+            lines.append(f"Target SQL dialect: `{cfg.dialect}`.")
+        if question_clean:
+            lines.append(f"\nGoal / question: {question_clean}")
+
+        lines.extend(
+            [
+                "",
+                "Follow this workflow step by step:",
+                f"1. Read the MCP resource `{domain_uri}` (and `sqlkeeper://domains` to check related domains) to inspect active domain catalogs and tribal knowledge entries.",
+                (
+                    f'2. Call `get_knowledge` for "{domain_clean or "*"}"'
+                    + (f' and key terms from "{question_clean}"' if question_clean else "")
+                    + " to retrieve relevant business definitions, aliases, join patterns, and gotchas."
+                ),
+                (
+                    f'3. Call `discover_tables` (e.g. `question="{question_clean or domain_clean or "*"}"`) '
+                    "to find relevant tables across both the knowledge base and the live database backend."
+                ),
+                "4. Call `get_table_schema` for each candidate table to check column names, types, `partition_by` keys, and `required_filters`.",
+                "5. Summarize the key tables, join keys, caveats/required filters, and recommended next read-only SQL queries.",
+            ]
+        )
+        return "\n".join(lines)
+
+    @mcp.prompt(
+        title="Review SQL",
+        description=(
+            "Guided workflow to review a SQL query against tribal knowledge, "
+            "partition/filter guardrails, and schema metadata."
+        ),
+    )
+    def review_sql(
+        sql: Annotated[str, Field(description="SQL query to review.")],
+        context: Annotated[
+            str,
+            Field(description="Optional business context or question the SQL is intended to answer."),
+        ] = "",
+    ) -> str:
+        """Generate a guided workflow prompt for reviewing a SQL query."""
+        dialect_tag = cfg.dialect if cfg.dialect else "sql"
+        context_clean = context.strip()
+        lines = ["Review the following SQL query using SQLKeeper's tribal knowledge and guardrails."]
+        if cfg.dialect:
+            lines.append(f"Configured SQL dialect: `{cfg.dialect}`.")
+        lines.append(
+            f"Guardrail settings: `default_limit={cfg.default_limit}`, "
+            f"`max_limit={cfg.max_limit}`, "
+            f"`filter_enforcement={cfg.filter_enforcement}`."
+        )
+        if context_clean:
+            lines.append(f"\nBusiness context: {context_clean}")
+        lines.extend(
+            [
+                "",
+                f"```{dialect_tag}",
+                sql.strip(),
+                "```",
+                "",
+                "Follow this review checklist:",
+                "1. Identify all referenced tables, CTEs, joins, filters, date/time predicates, and aggregations.",
+                "2. Call `get_knowledge` for each referenced table and key business terms (and inspect relevant `sqlkeeper://domains` resources if needed) to check documented join patterns, gotchas, and metric definitions.",
+                "3. Call `get_table_schema` for each referenced table to verify table/column names, types, `partition_by` keys, and `required_filters`.",
+                "4. Check for read-only safety, outer `LIMIT` behavior, missing partition/required filters, join fanout risks, null/status edge cases, and dialect compatibility.",
+                "5. Validate or test-run the query with `run_query` (using a small `limit` if probing sample rows) to surface guardrail warnings or errors, then report findings and a revised SQL query if improvements are needed.",
+            ]
+        )
+        return "\n".join(lines)
+
+    @mcp.prompt(
+        title="Capture Learning",
+        description=(
+            "Guided workflow to stage a new tribal knowledge entry in `_staging/` for human review."
+            if cfg.require_approval
+            else "Guided workflow to capture or update a tribal knowledge entry in the knowledge store."
+        ),
+    )
+    def capture_learning(
+        topic: Annotated[
+            str,
+            Field(description="Business term, metric, join pattern, or gotcha to capture."),
+        ],
+        domain: Annotated[
+            str,
+            Field(description="Optional target domain name (e.g. 'sales', 'billing')."),
+        ] = "",
+        sql: Annotated[
+            str,
+            Field(description="Optional example SQL query illustrating the learning."),
+        ] = "",
+    ) -> str:
+        """Generate a guided workflow prompt for capturing tribal knowledge."""
+        topic_clean = topic.strip()
+        domain_clean = domain.strip()
+        sql_clean = sql.strip()
+        domain_uri = (
+            _build_domain_uri(domain_clean)
+            if _is_safe_resource_domain(domain_clean)
+            else "sqlkeeper://domains"
+        )
+        lines = [f"Capture tribal knowledge about: **{topic_clean}**"]
+        if domain_clean:
+            lines.append(f"Target domain: `{domain_clean}`")
+        if cfg.dialect:
+            lines.append(f"SQL dialect: `{cfg.dialect}`")
+        if sql_clean:
+            dialect_tag = cfg.dialect if cfg.dialect else "sql"
+            lines.extend(["", "Reference SQL:", f"```{dialect_tag}", sql_clean, "```"])
+
+        lines.extend(
+            [
+                "",
+                "Follow this workflow:",
+                (
+                    f'1. Check existing knowledge first with `get_knowledge("{topic_clean}")` '
+                    f"and read `{domain_uri}` (or `sqlkeeper://domains`) to avoid duplicating an existing entry."
+                ),
+                "2. Verify any referenced tables and columns with `get_table_schema` so table names, column names, and filter rules are accurate.",
+                (
+                    "3. Choose the best `entry_type`: `term_mapping`, `join_pattern`, "
+                    "`query_template`, `gotcha`, `column_semantic`, or `domain_catalog`."
+                ),
+                (
+                    "4. Populate structured metadata cleanly:\n"
+                    "   - `tables`: referenced table names\n"
+                    "   - `aliases`: synonyms, acronyms, or alternate business terms (e.g. `[\"ARR\", \"annual recurring revenue\"]`)\n"
+                    "   - `partition_by` / `required_filters` for single-table entries, or `table_rules` "
+                    '(`{"schema.table": {"partition_by": [...], "required_filters": [...]}}`) for multi-table entries.'
+                ),
+            ]
+        )
+        if cfg.require_approval:
+            lines.append(
+                "5. Approval mode is enabled (`require_approval=true`): call `propose_learning` to stage "
+                "this draft entry in `_staging/` for human review (promoted later via `sqlkeeper knowledge approve` "
+                "or git PR). Staged drafts remain hidden from active search and MCP resources until approved."
+            )
+        else:
+            lines.append(
+                "5. Call `save_learning` to save the new active entry directly into `.sqlkeeper/domains/`. "
+                "If an active entry already covers this topic, call `update_learning` to refine it, "
+                "or `deprecate_learning` to retire an outdated entry."
+            )
+        return "\n".join(lines)
 
     @mcp.tool()
     async def discover_tables(question: str = "*") -> str:
@@ -857,6 +1144,296 @@ def create_server(
         _sync_passthrough_tools(backend)
 
     return mcp
+
+
+@dataclass(frozen=True)
+class _IndexedKnowledgeEntry:
+    """Active knowledge entry mapped to a deterministic domain, slug, and MCP URI."""
+
+    domain: str
+    slug: str
+    uri: str
+    entry: KnowledgeEntry
+
+
+class _DynamicKnowledgeResourceManager(ResourceManager):
+    """ResourceManager that dynamically enumerates active knowledge resources from disk."""
+
+    def __init__(
+        self,
+        dynamic_provider: Callable[[], list[Resource]],
+        *,
+        warn_on_duplicate_resources: bool = True,
+    ) -> None:
+        super().__init__(warn_on_duplicate_resources=warn_on_duplicate_resources)
+        self._dynamic_provider = dynamic_provider
+
+    def list_resources(self) -> list[Resource]:
+        static_resources = list(self._resources.values())
+        seen_uris = {str(res.uri) for res in static_resources}
+        dynamic_resources = [
+            res for res in self._dynamic_provider() if str(res.uri) not in seen_uris
+        ]
+        return [*static_resources, *dynamic_resources]
+
+
+def _encode_uri_segment(value: str) -> str:
+    return quote(value, safe="-._~")
+
+
+def _build_domain_uri(domain: str) -> str:
+    return f"sqlkeeper://domains/{_encode_uri_segment(domain)}"
+
+
+def _build_entry_uri(domain: str, slug: str) -> str:
+    return f"sqlkeeper://domains/{_encode_uri_segment(domain)}/{_encode_uri_segment(slug)}"
+
+
+def _is_safe_resource_domain(domain: str) -> bool:
+    if not domain or not domain.strip() or domain != domain.strip():
+        return False
+    if domain.startswith((".", "_")):
+        return False
+    if any(ch in domain for ch in ("/", "\\", "\x00")):
+        return False
+    return domain not in (".", "..")
+
+
+def _is_safe_resource_slug(slug: str) -> bool:
+    if not slug or not slug.strip():
+        return False
+    if "\\" in slug or "\x00" in slug:
+        return False
+    parts = slug.split("/")
+    if any(not part or part in (".", "..") for part in parts):
+        return False
+    if any(part.startswith("_") for part in parts[:-1]):
+        return False
+    return not ("_staging" in parts or "_validation" in parts)
+
+
+def _load_active_knowledge_index(
+    store: KnowledgeStore,
+) -> dict[str, list[_IndexedKnowledgeEntry]]:
+    """Build a fresh, deterministic domain -> active entries index directly from disk."""
+    root_resolved = store.root.resolve()
+    domains_resolved = store.domains_dir.resolve()
+    raw_items: list[tuple[str, str, str, KnowledgeEntry]] = []
+
+    for entry in store.get():
+        if entry.status != "active" or entry.is_staged:
+            continue
+        try:
+            filepath = Path(entry.filepath).resolve()
+            rel_to_root = filepath.relative_to(root_resolved)
+        except ValueError:
+            continue
+        if filepath == root_resolved:
+            continue
+        if any(part.startswith("_") for part in rel_to_root.parts[:-1]):
+            continue
+
+        inferred_domain = ""
+        rel_to_domains: Path | None = None
+        try:
+            rel_to_domains = filepath.relative_to(domains_resolved)
+            if len(rel_to_domains.parts) >= 2:
+                inferred_domain = rel_to_domains.parts[0]
+            elif len(rel_to_domains.parts) == 1:
+                inferred_domain = rel_to_domains.stem
+        except ValueError:
+            rel_to_domains = None
+
+        domain = (entry.domain or inferred_domain or "general").strip()
+        if not _is_safe_resource_domain(domain):
+            continue
+
+        if rel_to_domains is not None:
+            domain_dir = domains_resolved / domain
+            try:
+                rel_to_domain_dir = filepath.relative_to(domain_dir)
+                base_slug = rel_to_domain_dir.with_suffix("").as_posix()
+            except ValueError:
+                if len(rel_to_domains.parts) == 1:
+                    base_slug = rel_to_domains.stem
+                else:
+                    base_slug = rel_to_domains.with_suffix("").as_posix()
+        else:
+            base_slug = rel_to_root.with_suffix("").as_posix()
+
+        if not _is_safe_resource_slug(base_slug):
+            continue
+
+        raw_items.append((rel_to_root.as_posix(), domain, base_slug, entry))
+
+    raw_items.sort(key=lambda item: item[0])
+
+    natural_slugs_by_domain: dict[str, set[str]] = {}
+    for _, domain, base_slug, _ in raw_items:
+        natural_slugs_by_domain.setdefault(domain, set()).add(base_slug)
+
+    by_domain: dict[str, list[_IndexedKnowledgeEntry]] = {}
+    used_slugs_by_domain: dict[str, set[str]] = {}
+    for _, domain, base_slug, entry in raw_items:
+        used = used_slugs_by_domain.setdefault(domain, set())
+        slug = base_slug
+        if slug in used:
+            taken = used | natural_slugs_by_domain.get(domain, set())
+            counter = 2
+            while f"{base_slug}_{counter}" in taken:
+                counter += 1
+            slug = f"{base_slug}_{counter}"
+        used.add(slug)
+        by_domain.setdefault(domain, []).append(
+            _IndexedKnowledgeEntry(
+                domain=domain,
+                slug=slug,
+                uri=_build_entry_uri(domain, slug),
+                entry=entry,
+            )
+        )
+
+    for domain_entries in by_domain.values():
+        domain_entries.sort(
+            key=lambda item: (
+                0 if item.entry.entry_type == "domain_catalog" else 1,
+                item.slug,
+            )
+        )
+
+    return dict(sorted(by_domain.items()))
+
+
+def _format_table_rules_inline(table_rules: dict[str, dict[str, list[str]]]) -> str:
+    rule_parts: list[str] = []
+    for rule_tbl, rule_cfg in table_rules.items():
+        details: list[str] = []
+        if rule_cfg.get("partition_by"):
+            details.append(
+                f"partition_by={', '.join(f'`{c}`' for c in rule_cfg['partition_by'])}"
+            )
+        if rule_cfg.get("required_filters"):
+            details.append(
+                f"required_filters={', '.join(f'`{c}`' for c in rule_cfg['required_filters'])}"
+            )
+        if details:
+            rule_parts.append(f"`{rule_tbl}` ({'; '.join(details)})")
+    return ", ".join(rule_parts)
+
+
+def _render_entry_metadata_lines(
+    item: _IndexedKnowledgeEntry,
+    *,
+    include_domain: bool = True,
+) -> list[str]:
+    entry = item.entry
+    lines = [f"- **URI:** `{item.uri}`"]
+    if include_domain:
+        lines.append(f"- **Domain:** `{item.domain}`")
+    if entry.entry_type:
+        lines.append(f"- **Type:** `{entry.entry_type}`")
+    lines.append(f"- **Status:** `{entry.status}`")
+    confidence = entry.metadata.get("confidence")
+    if confidence:
+        lines.append(f"- **Confidence:** `{confidence}`")
+    if entry.aliases:
+        lines.append(f"- **Aliases:** {', '.join(f'`{a}`' for a in entry.aliases)}")
+    if entry.tables:
+        lines.append(f"- **Tables:** {', '.join(f'`{t}`' for t in entry.tables)}")
+    if entry.partition_by:
+        lines.append(f"- **Partitioned by:** {', '.join(f'`{p}`' for p in entry.partition_by)}")
+    if entry.required_filters:
+        lines.append(
+            f"- **Required filters:** {', '.join(f'`{f}`' for f in entry.required_filters)}"
+        )
+    if entry.table_rules:
+        rendered_rules = _format_table_rules_inline(entry.table_rules)
+        if rendered_rules:
+            lines.append(f"- **Table rules:** {rendered_rules}")
+    return lines
+
+
+def _render_domains_index_markdown(
+    index: dict[str, list[_IndexedKnowledgeEntry]],
+) -> str:
+    if not index:
+        return "# SQLKeeper Knowledge Domains\n\nNo active knowledge entries found yet."
+
+    total_entries = sum(len(entries) for entries in index.values())
+    lines = [
+        "# SQLKeeper Knowledge Domains",
+        "",
+        f"Active domains: {len(index)} | Active entries: {total_entries}",
+    ]
+    for domain, entries in index.items():
+        unit = "entry" if len(entries) == 1 else "entries"
+        lines.extend(
+            [
+                "",
+                f"## `{domain}` ({len(entries)} {unit})",
+                "",
+                f"Resource: `{_build_domain_uri(domain)}`",
+                "",
+            ]
+        )
+        for item in entries:
+            entry = item.entry
+            type_label = entry.entry_type or "knowledge"
+            tbl_suffix = ""
+            if entry.tables:
+                sample = ", ".join(f"`{t}`" for t in entry.tables[:5])
+                more = f" (+{len(entry.tables) - 5} more)" if len(entry.tables) > 5 else ""
+                tbl_suffix = f" — tables: {sample}{more}"
+            lines.append(f"- **{entry.title}** (*{type_label}*) — `{item.uri}`{tbl_suffix}")
+    return "\n".join(lines).rstrip()
+
+
+def _render_domain_markdown(
+    domain: str,
+    entries: list[_IndexedKnowledgeEntry],
+) -> str:
+    domain_tables: list[str] = []
+    seen_tables: set[str] = set()
+    for item in entries:
+        for tbl in [*item.entry.tables, *item.entry.table_rules.keys()]:
+            norm = normalize_table_name(tbl)
+            if norm and norm not in seen_tables:
+                seen_tables.add(norm)
+                domain_tables.append(tbl)
+
+    summary = f"Active entries: {len(entries)}"
+    if domain_tables:
+        summary += f" | Tables: {', '.join(f'`{t}`' for t in domain_tables)}"
+
+    lines = [
+        f"# Domain: `{domain}`",
+        "",
+        summary,
+        "",
+        "## Entries",
+        "",
+    ]
+    for item in entries:
+        type_label = item.entry.entry_type or "knowledge"
+        lines.append(f"- **{item.entry.title}** (*{type_label}*) — `{item.uri}`")
+
+    for item in entries:
+        lines.extend(["", "---", "", f"## {item.entry.title}", ""])
+        lines.extend(_render_entry_metadata_lines(item, include_domain=False))
+        body = item.entry.body.strip()
+        if body:
+            lines.extend(["", body])
+
+    return "\n".join(lines).rstrip()
+
+
+def _render_entry_markdown(item: _IndexedKnowledgeEntry) -> str:
+    lines = [f"# {item.entry.title}", ""]
+    lines.extend(_render_entry_metadata_lines(item, include_domain=True))
+    body = item.entry.body.strip()
+    if body:
+        lines.extend(["", body])
+    return "\n".join(lines).rstrip()
 
 
 class _PassthroughServerTool(ServerTool):
