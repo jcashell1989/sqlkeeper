@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import getpass
 import json
+import shlex
 from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from sqlkeeper.config import Config, infer_dialect_from_dsn, load_config
@@ -59,8 +61,20 @@ def _apply_cli_overrides(
 def cli(ctx, config_path, dialect, dsn, prompt_password):
     """sqlkeeper — Git-backed tribal knowledge + SQL guardrail MCP server."""
     ctx.ensure_object(dict)
-    config = load_config(config_path)
-    config = _apply_cli_overrides(config, dialect=dialect, dsn=dsn)
+    ctx.obj["config_path"] = config_path
+    ctx.obj["cli_dialect"] = dialect
+    ctx.obj["cli_dsn"] = dsn
+
+    if ctx.invoked_subcommand == "init" and not prompt_password:
+        ctx.obj["config"] = None
+        return
+
+    try:
+        config = load_config(config_path)
+        config = _apply_cli_overrides(config, dialect=dialect, dsn=dsn)
+    except (ValueError, TypeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
     if prompt_password:
         if not config.trino_username:
             raise click.UsageError(
@@ -75,6 +89,179 @@ def cli(ctx, config_path, dialect, dsn, prompt_password):
             )
         config.trino_password = password
     ctx.obj["config"] = config
+
+
+@cli.command()
+@click.argument("path", required=False, default=None)
+@click.option(
+    "--dialect",
+    "init_dialect",
+    default=None,
+    help="SQL dialect to write into sqlkeeper.yaml (e.g., postgres, sqlite, duckdb, trino)",
+)
+@click.option(
+    "--dsn",
+    "init_dsn",
+    default=None,
+    help="Optional DSN template to write into sqlkeeper.yaml (inline credentials are replaced with ${ENV_VAR})",
+)
+@click.option(
+    "--schema-dir",
+    default=None,
+    help="DDL schema directory to seed from during initialization",
+)
+@click.option(
+    "--dbt-dir",
+    default=None,
+    help="dbt project directory to seed from during initialization",
+)
+@click.option(
+    "--sqlmesh-dir",
+    default=None,
+    help="SQLMesh models directory to seed from during initialization",
+)
+@click.option(
+    "--seed/--no-seed",
+    default=None,
+    help="Auto-seed detected sources on fresh init (default), force re-seeding (--seed), or skip (--no-seed)",
+)
+@click.pass_context
+def init(
+    ctx,
+    path,
+    init_dialect,
+    init_dsn,
+    schema_dir,
+    dbt_dir,
+    sqlmesh_dir,
+    seed,
+):
+    """Scaffold sqlkeeper.yaml and .sqlkeeper/ in the project root."""
+    from sqlkeeper.init import init_project
+
+    dialect = init_dialect or ctx.obj.get("cli_dialect") or ""
+    dsn = init_dsn or ctx.obj.get("cli_dsn") or ""
+    config_path = ctx.obj.get("config_path")
+
+    try:
+        result = init_project(
+            path,
+            config_path=config_path,
+            dialect=dialect,
+            dsn=dsn,
+            schema_dir=schema_dir,
+            dbt_dir=dbt_dir,
+            sqlmesh_dir=sqlmesh_dir,
+            seed=seed,
+        )
+    except (ValueError, TypeError) as exc:
+        console.print(f"[red]Initialization failed:[/red] {exc}")
+        raise SystemExit(1) from exc
+
+    console.print(
+        f"[bold]Initialized sqlkeeper in {rich_escape(str(result.project_root))}[/bold]\n",
+        soft_wrap=True,
+    )
+
+    cfg_status = (
+        "[green]created[/green]"
+        if result.config_created
+        else "[dim]preserved (already exists)[/dim]"
+    )
+    kdir_status = (
+        "[green]created[/green]"
+        if result.knowledge_dir_created
+        else "[dim]preserved (existing knowledge kept)[/dim]"
+    )
+    console.print(
+        f"  Config:    {rich_escape(str(result.config_path))} ({cfg_status})",
+        soft_wrap=True,
+    )
+    console.print(
+        f"  Knowledge: {rich_escape(str(result.knowledge_dir))} ({kdir_status})",
+        soft_wrap=True,
+    )
+
+    if result.credentials_redacted:
+        console.print(
+            "\n[yellow]Note:[/yellow] Inline credentials in --dsn were replaced with "
+            "${...} environment variable placeholders so secrets are not stored in sqlkeeper.yaml."
+        )
+
+    sources = result.detected_sources
+    if result.seeding_ran:
+        console.print("\n[bold]Seeded detected sources:[/bold]")
+        if sources.schema_dir is not None:
+            console.print(
+                f"  DDL ({rich_escape(str(sources.schema_dir))}): "
+                f"[green]{result.seeded_schema_domains} domain(s)[/green]",
+                soft_wrap=True,
+            )
+        if sources.dbt_dir is not None:
+            console.print(
+                f"  dbt ({rich_escape(str(sources.dbt_dir))}): "
+                f"[green]{result.seeded_dbt_models} model(s)[/green]",
+                soft_wrap=True,
+            )
+        if sources.sqlmesh_dir is not None:
+            console.print(
+                f"  SQLMesh ({rich_escape(str(sources.sqlmesh_dir))}): "
+                f"[green]{result.seeded_sqlmesh_models} model(s)[/green]",
+                soft_wrap=True,
+            )
+    elif result.seeding_skipped_existing:
+        console.print(
+            "\n[dim]Existing knowledge preserved; pass --seed or run `sqlkeeper knowledge seed` to refresh catalogs.[/dim]"
+        )
+    elif sources.any_found:
+        console.print(
+            "\n[dim]Detected local schema sources (skipped because --no-seed was set).[/dim]"
+        )
+
+    needs_config_flag = config_path is not None or result.project_root != Path.cwd().resolve()
+    cfg_prefix = (
+        f"--config {shlex.quote(str(result.config_path))} " if needs_config_flag else ""
+    )
+    seed_flags: list[str] = []
+    if schema_dir:
+        seed_flags.append(f"--schema-dir {shlex.quote(str(schema_dir))}")
+    if dbt_dir:
+        seed_flags.append(f"--dbt-dir {shlex.quote(str(dbt_dir))}")
+    if sqlmesh_dir:
+        seed_flags.append(f"--sqlmesh-dir {shlex.quote(str(sqlmesh_dir))}")
+    seed_flags_str = (" " + " ".join(seed_flags)) if seed_flags else ""
+
+    console.print("\n[bold]Next steps:[/bold]")
+    if not result.seeding_ran:
+        console.print(
+            "  1. Seed your knowledge catalog:\n"
+            f"     sqlkeeper {cfg_prefix}knowledge seed{seed_flags_str or ' [--schema-dir ./schema] [--dbt-dir ./dbt] [--sqlmesh-dir ./sqlmesh/models]'}\n"
+            f"     sqlkeeper {cfg_prefix}--dsn <DSN> knowledge seed --from-db --dry-run",
+            markup=False,
+            soft_wrap=True,
+        )
+    else:
+        console.print(
+            "  1. Re-seed anytime after schema changes or validate offline:\n"
+            f"     sqlkeeper {cfg_prefix}knowledge seed{seed_flags_str}\n"
+            f"     sqlkeeper {cfg_prefix}knowledge validate --offline",
+            markup=False,
+            soft_wrap=True,
+        )
+
+    dialect_flag = f"--dialect {shlex.quote(result.dialect)} " if result.dialect else ""
+    console.print(
+        f"  2. Check SQL offline against guardrails:\n"
+        f'     sqlkeeper {cfg_prefix}{dialect_flag}check "SELECT 1" --json',
+        markup=False,
+        soft_wrap=True,
+    )
+    console.print(
+        "  3. Start the MCP server for your coding agent:\n"
+        f"     sqlkeeper {cfg_prefix}serve",
+        markup=False,
+        soft_wrap=True,
+    )
 
 
 @cli.command()
@@ -568,30 +755,32 @@ def knowledge_seed(
             console.print(f"\nKnowledge base: {config.knowledge_dir}")
             return
 
-    resolved_schema = schema_dir or str(repo_root / "schema")
-    resolved_sqlmesh = sqlmesh_dir or str(repo_root / "sqlmesh" / "models")
-    resolved_dbt = dbt_dir
-    if resolved_dbt is None:
-        for candidate in (repo_root / "dbt", repo_root):
-            if (candidate / "target" / "manifest.json").exists() or (
-                candidate / "dbt_project.yml"
-            ).exists():
-                resolved_dbt = str(candidate)
-                break
+    from sqlkeeper.init import detect_local_sources
+
+    detected = detect_local_sources(repo_root)
+    resolved_schema = schema_dir or str(detected.schema_dir or (repo_root / "schema"))
+    resolved_sqlmesh = sqlmesh_dir or str(
+        detected.sqlmesh_dir or (repo_root / "sqlmesh" / "models")
+    )
+    resolved_dbt = dbt_dir or (str(detected.dbt_dir) if detected.dbt_dir else None)
 
     console.print("[bold]Seeding knowledge base...[/bold]\n")
 
-    domains = seed_from_schema(resolved_schema, config.knowledge_dir, dialect=dialect)
-    console.print(f"  Schema:  [green]{domains} domains[/green] seeded")
+    try:
+        domains = seed_from_schema(resolved_schema, config.knowledge_dir, dialect=dialect)
+        console.print(f"  Schema:  [green]{domains} domains[/green] seeded")
 
-    if resolved_dbt:
-        dbt_models = seed_from_dbt(resolved_dbt, config.knowledge_dir)
-        console.print(f"  dbt:     [green]{dbt_models} models[/green] processed")
-    else:
-        console.print("  dbt:     [dim]not detected (use --dbt-dir to specify)[/dim]")
+        if resolved_dbt:
+            dbt_models = seed_from_dbt(resolved_dbt, config.knowledge_dir)
+            console.print(f"  dbt:     [green]{dbt_models} models[/green] processed")
+        else:
+            console.print("  dbt:     [dim]not detected (use --dbt-dir to specify)[/dim]")
 
-    models = seed_from_sqlmesh(resolved_sqlmesh, config.knowledge_dir, dialect=dialect)
-    console.print(f"  SQLMesh: [green]{models} models[/green] processed")
+        models = seed_from_sqlmesh(resolved_sqlmesh, config.knowledge_dir, dialect=dialect)
+        console.print(f"  SQLMesh: [green]{models} models[/green] processed")
+    except ValueError as exc:
+        console.print(f"[red]Seeding failed:[/red] {exc}")
+        raise SystemExit(1) from exc
 
     console.print(f"\nKnowledge base: {config.knowledge_dir}")
 

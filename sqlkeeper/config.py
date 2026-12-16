@@ -626,6 +626,13 @@ class Config:
             elif self.backend.dsn or self.trino_host:
                 self.backend.type = "direct"
 
+        if self.dialect is None:
+            self.dialect = ""
+        if not isinstance(self.dialect, str):
+            raise TypeError(f"dialect must be a string (got {type(self.dialect).__name__}).")
+        if self.dialect:
+            self.dialect = self.dialect.strip()
+
         # Infer SQL dialect when unset
         if not self.dialect:
             dsn_for_dialect = self.backend.dsn or self.dsn
@@ -636,28 +643,85 @@ class Config:
             elif self.trino_host:
                 self.dialect = "trino"
 
-        if not self.repo_root:
+        if self.repo_root is None:
+            self.repo_root = ""
+        if not isinstance(self.repo_root, str):
+            raise TypeError(f"repo_root must be a string (got {type(self.repo_root).__name__}).")
+        if self.knowledge_dir is None:
+            self.knowledge_dir = ""
+        if not isinstance(self.knowledge_dir, str):
+            raise TypeError(
+                f"knowledge_dir must be a string (got {type(self.knowledge_dir).__name__})."
+            )
+
+        if not self.repo_root.strip():
             self.repo_root = str(_find_repo_root())
-        if not self.knowledge_dir:
+        if not self.knowledge_dir.strip():
             self.knowledge_dir = os.path.join(self.repo_root, DEFAULT_KNOWLEDGE_DIRNAME)
+
+
+def _load_yaml_dict(path: Path) -> dict[str, Any]:
+    """Load a YAML mapping from ``path`` without leaking source snippets or tokens on errors."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Cannot read config file {path}: {exc}") from exc
+
+    try:
+        loaded = yaml.safe_load(raw)
+    except Exception as exc:
+        mark = getattr(exc, "problem_mark", None)
+        loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+        raise ValueError(f"Invalid YAML syntax in {path}{loc} ({type(exc).__name__})") from None
+
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise TypeError(f"Invalid config file {path}: top-level YAML value must be a mapping.")
+    return loaded
 
 
 def load_config(config_path: str | None = None) -> Config:
     """Load config from YAML file, env vars, or defaults."""
     data: dict[str, Any] = {}
+    resolved_config_file: Path | None = None
 
     if config_path is not None:
-        if os.path.exists(config_path):
-            with open(config_path) as f:
-                data = yaml.safe_load(f) or {}
+        candidate = Path(config_path).expanduser().resolve()
+        if candidate.exists():
+            data = _load_yaml_dict(candidate)
+            resolved_config_file = candidate
+        rr_val = data.get("repo_root")
+        if rr_val is None or (isinstance(rr_val, str) and not rr_val.strip()):
+            data["repo_root"] = str(candidate.parent)
     else:
-        default_path = os.path.join(_find_repo_root(), CONFIG_FILENAME)
-        if os.path.exists(default_path):
-            with open(default_path) as f:
-                data = yaml.safe_load(f) or {}
+        default_path = _find_repo_root() / CONFIG_FILENAME
+        if default_path.exists():
+            resolved_config_file = default_path.resolve()
+            data = _load_yaml_dict(resolved_config_file)
+            rr_val = data.get("repo_root")
+            if rr_val is None or (isinstance(rr_val, str) and not rr_val.strip()):
+                data["repo_root"] = str(resolved_config_file.parent)
 
-    if not isinstance(data, dict):
-        data = {}
+    # Join relative repo_root and knowledge_dir from YAML against the config file's directory
+    # without collapsing `..` or following symlinks so downstream symlink guards see every segment.
+    if resolved_config_file is not None:
+        if isinstance(data.get("repo_root"), str) and data["repo_root"].strip():
+            yaml_rr = Path(data["repo_root"]).expanduser()
+            if not yaml_rr.is_absolute():
+                data["repo_root"] = os.path.join(
+                    str(resolved_config_file.parent), str(yaml_rr)
+                )
+            else:
+                data["repo_root"] = str(yaml_rr)
+        if isinstance(data.get("knowledge_dir"), str) and data["knowledge_dir"].strip():
+            yaml_kdir = Path(data["knowledge_dir"]).expanduser()
+            if not yaml_kdir.is_absolute():
+                data["knowledge_dir"] = os.path.join(
+                    str(resolved_config_file.parent), str(yaml_kdir)
+                )
+            else:
+                data["knowledge_dir"] = str(yaml_kdir)
 
     # Normalize optional top-level mcp_proxy alias into backend
     backend_data: dict[str, Any] = {}

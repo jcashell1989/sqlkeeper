@@ -105,3 +105,26 @@ See the [Claude Code and Cursor hook setup guide](hooks.md) for tested adapter s
 | `deprecate_learning` | `require_approval: false` | Marks an active entry deprecated so it stops appearing in search. |
 | `propose_learning` | `require_approval: true` | Stages a draft entry in `.sqlkeeper/_staging/` for human approval via CLI or git. |
 | *`<passthrough>`* | Optional (`mcp_proxy`) | Any upstream read-only tool explicitly allowlisted in `backend.passthrough_tools`. |
+
+## Exposed MCP Resources
+
+Active tribal knowledge catalogs and entries under `.sqlkeeper/` are exposed as read-only Markdown MCP Resources (`mime_type: text/markdown`):
+
+| URI / Template | Kind | Description |
+| :--- | :--- | :--- |
+| `sqlkeeper://domains` | Concrete resource | Index of all active knowledge domains and their entries with direct resource URIs. |
+| `sqlkeeper://domains/{domain}` | Template & dynamic resources | Domain summary, table list, active domain catalog, and entries for a specific domain. |
+| `sqlkeeper://domains/{domain}/{slug}` | Template & dynamic resources | Full Markdown content and metadata for an individual active entry (slug derived from its relative file path under `domains/<domain>/`, URL-encoded as needed). |
+
+- **Live disk reflection:** `resources/list` dynamically reflects the current active files on disk—newly saved, approved, updated, deprecated, or deleted entries appear or disappear immediately without restarting the server.
+- **Strict exclusion:** Entries under `_staging/`, reserved `_*` directories, and entries with `status: deprecated` (or any status other than `active`) are excluded from both resource listings and direct `resources/read` requests. Path-traversal attempts (such as `..` or percent-encoded equivalents) and unknown URIs fail cleanly with a not-found error.
+
+## Exposed MCP Prompts
+
+Reusable workflow prompts guide agents through common exploration, review, and knowledge-capture tasks:
+
+| Prompt | Arguments | Description |
+| :--- | :--- | :--- |
+| `explore_domain` | `domain` (required), `question` (optional) | Guided workflow to inspect `sqlkeeper://domains/{domain}`, search tribal knowledge (`get_knowledge`), discover tables (`discover_tables`), and inspect schemas (`get_table_schema`). |
+| `review_sql` | `sql` (required), `context` (optional) | Guided workflow to check a SQL query against tribal knowledge, schema metadata, configured SQL dialect, outer `LIMIT` rules, and partition/filter guardrails (`get_knowledge`, `get_table_schema`, `run_query`). |
+| `capture_learning` | `topic` (required), `domain` (optional), `sql` (optional) | Guided workflow to document a new learning with `aliases` and per-table `table_rules`. Respects `require_approval`: instructs `save_learning` / `update_learning` / `deprecate_learning` when `false`, or `propose_learning` (staging in `_staging/` for human review) when `true`. |

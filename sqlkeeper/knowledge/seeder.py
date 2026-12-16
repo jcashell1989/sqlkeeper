@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -16,7 +17,7 @@ import yaml
 from loguru import logger
 from sqlglot import exp
 
-from sqlkeeper.knowledge.store import _sanitize_domain
+from sqlkeeper.knowledge.store import _ensure_within, _sanitize_domain
 from sqlkeeper.validator import extract_tables, format_table_expr, is_system_table
 
 if TYPE_CHECKING:
@@ -65,6 +66,40 @@ def _table_seed_identifier(info: TableInfo) -> str:
     return info.full_name or info.name
 
 
+def _assert_no_symlink_components(path: Path, *, label: str) -> None:
+    """Reject symlinks on any un-collapsed path component (including before ``..``)."""
+    raw = os.path.expanduser(str(path))
+    if not raw:
+        return
+    if os.path.isabs(raw):
+        p = Path(raw)
+        cur = Path(p.anchor)
+        segments = p.parts[1:]
+    else:
+        cur = Path.cwd()
+        # Check non-system components of cwd itself
+        for anc in reversed((cur, *cur.parents)):
+            if len(anc.parts) > 2 and anc.is_symlink():
+                raise ValueError(f"Refusing to write through symlinked {label}: {anc}")
+        segments = Path(raw).parts
+
+    for part in segments:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if part != ".." and len(cur.parts) > 2 and cur.is_symlink():
+            raise ValueError(f"Refusing to write through symlinked {label}: {cur}")
+
+
+def _assert_safe_knowledge_domains_dir(knowledge_dir: str | Path) -> Path:
+    """Return ``<knowledge_dir>/domains`` after rejecting symlinked directories."""
+    kdir = Path(knowledge_dir).expanduser()
+    _assert_no_symlink_components(kdir, label="knowledge_dir")
+    domains_dir = kdir / "domains"
+    _assert_no_symlink_components(domains_dir, label="domains directory")
+    return domains_dir
+
+
 async def seed_from_backend(
     backend: ExecutionBackend,
     knowledge_dir: str,
@@ -80,7 +115,7 @@ async def seed_from_backend(
     partial metadata (missing comments or column lists), and never overwrites
     human-authored markdown notes or frontmatter rules.
     """
-    knowledge_path = Path(knowledge_dir) / "domains"
+    knowledge_path = _assert_safe_knowledge_domains_dir(knowledge_dir)
     if not dry_run:
         knowledge_path.mkdir(parents=True, exist_ok=True)
 
@@ -228,7 +263,7 @@ def seed_from_schema(
     Returns the number of domains seeded.
     """
     schema_path = Path(schema_dir)
-    knowledge_path = Path(knowledge_dir) / "domains"
+    knowledge_path = _assert_safe_knowledge_domains_dir(knowledge_dir)
     knowledge_path.mkdir(parents=True, exist_ok=True)
 
     if not schema_path.exists():
@@ -285,7 +320,7 @@ def seed_from_dbt(dbt_dir: str, knowledge_dir: str) -> int:
     Returns the number of dbt models/sources processed.
     """
     dbt_path = Path(dbt_dir)
-    knowledge_path = Path(knowledge_dir) / "domains"
+    knowledge_path = _assert_safe_knowledge_domains_dir(knowledge_dir)
     knowledge_path.mkdir(parents=True, exist_ok=True)
 
     if not dbt_path.exists():
@@ -355,7 +390,7 @@ def seed_from_sqlmesh(
     Returns the number of models processed.
     """
     models_path = Path(models_dir)
-    knowledge_path = Path(knowledge_dir) / "domains"
+    knowledge_path = _assert_safe_knowledge_domains_dir(knowledge_dir)
     knowledge_path.mkdir(parents=True, exist_ok=True)
 
     if not models_path.exists():
@@ -699,9 +734,16 @@ def _parse_dbt_yaml(
 ) -> list[tuple[str, dict[str, Any]]]:
     """Parse a dbt schema YAML file (models: / sources:) into (domain, model_dict) pairs."""
     try:
-        data = yaml.safe_load(yml_file.read_text())
-    except (yaml.YAMLError, OSError) as exc:
-        logger.warning("Failed to parse dbt YAML {}: {}", yml_file, exc)
+        raw_text = yml_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Failed to read dbt YAML {} ({})", yml_file, type(exc).__name__)
+        return []
+    try:
+        data = yaml.safe_load(raw_text)
+    except Exception as exc:
+        mark = getattr(exc, "problem_mark", None)
+        loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+        logger.warning("Failed to parse dbt YAML {}{} ({})", yml_file, loc, type(exc).__name__)
         return []
 
     if not isinstance(data, dict):
@@ -886,6 +928,55 @@ def _parse_sqlmesh_model(
     return info if info.get("name") else None
 
 
+_MANAGED_COL_ROW_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|")
+
+
+_SEEDED_COLS_META_RE = re.compile(r"<!--\s*sqlkeeper:seeded_columns:(\{.*?\})\s*-->")
+
+
+def _extract_previously_seeded_columns(
+    body: str, start_marker: str, end_marker: str
+) -> dict[str, set[str]]:
+    """Read the previously seeded columns metadata recorded inside a managed section."""
+    pattern = re.compile(
+        rf"{re.escape(start_marker)}(.*?){re.escape(end_marker)}",
+        re.DOTALL,
+    )
+    match = pattern.search(body)
+    if not match:
+        return {}
+    section_text = match.group(1)
+    merged_meta: dict[str, set[str]] = {}
+    found_meta = False
+    for meta_match in _SEEDED_COLS_META_RE.finditer(section_text):
+        try:
+            loaded = json.loads(meta_match.group(1))
+            if isinstance(loaded, dict):
+                found_meta = True
+                for tbl, cols in loaded.items():
+                    if isinstance(cols, list):
+                        merged_meta[str(tbl)] = {str(c) for c in cols if isinstance(c, str)}
+        except (json.JSONDecodeError, TypeError):
+            pass
+    if found_meta:
+        return merged_meta
+    # Fallback for legacy catalogs seeded before metadata comment existed
+    cols_by_table: dict[str, set[str]] = {}
+    current_table: str | None = None
+    for line in section_text.splitlines():
+        stripped = line.strip()
+        heading = _DB_SUBSECTION_HEADING_RE.match(stripped)
+        if heading:
+            current_table = heading.group(1).strip()
+            cols_by_table.setdefault(current_table, set())
+            continue
+        if current_table is not None:
+            col_match = _MANAGED_COL_ROW_RE.match(stripped)
+            if col_match:
+                cols_by_table[current_table].add(col_match.group(1).strip())
+    return cols_by_table
+
+
 def _upsert_domain_catalog(
     knowledge_path: Path,
     domain: str,
@@ -898,10 +989,13 @@ def _upsert_domain_catalog(
     confidence: str = "high",
 ) -> Path:
     """Create or idempotently update ``domains/<domain>.md`` without duplicate sections."""
+    _assert_no_symlink_components(knowledge_path, label="domains directory")
     filepath = knowledge_path / f"{domain}.md"
+    if filepath.is_symlink():
+        raise ValueError(f"Refusing to write domain catalog through symlink: {filepath}")
+    _ensure_within(filepath, knowledge_path)
     start_marker = _SECTION_START_TMPL.format(name=section_name)
     end_marker = _SECTION_END_TMPL.format(name=section_name)
-    wrapped_section = f"{start_marker}\n{section_markdown.strip()}\n{end_marker}"
 
     if filepath.exists():
         existing_text = filepath.read_text()
@@ -910,17 +1004,46 @@ def _upsert_domain_catalog(
         existing_fm = {}
         existing_body = f"# {domain.replace('_', ' ').title()} Domain\n"
 
-    # Merge frontmatter idempotently
+    # Merge frontmatter idempotently: replace columns previously generated by this
+    # seeder section while preserving any manually added columns not in that section.
     merged_tables = list(
         dict.fromkeys([*_as_list(existing_fm.get("tables")), *tables])
+    )
+    previously_seeded_cols = _extract_previously_seeded_columns(
+        existing_body, start_marker, end_marker
     )
     existing_cols = existing_fm.get("columns")
     merged_cols: dict[str, list[str]] = (
         dict(existing_cols) if isinstance(existing_cols, dict) else {}
     )
-    for tbl, cols in columns_by_table.items():
-        if cols:
-            merged_cols[tbl] = list(dict.fromkeys(cols))
+    affected_tables = list(dict.fromkeys([*tables, *columns_by_table.keys()]))
+    for tbl in affected_tables:
+        cols = list(columns_by_table.get(tbl) or [])
+        prev_generated = previously_seeded_cols.get(tbl, set())
+        existing_tbl_cols = _as_list(merged_cols.get(tbl))
+        manual_cols = [c for c in existing_tbl_cols if c not in prev_generated]
+        combined = list(dict.fromkeys([*cols, *manual_cols]))
+        if combined:
+            merged_cols[tbl] = combined
+        elif prev_generated:
+            merged_cols.pop(tbl, None)
+
+    # Preserve tracked seeded-column metadata for tables not updated in a filtered run,
+    # and emit exactly one metadata comment at the end of the managed section.
+    seeded_cols_payload: dict[str, list[str]] = {
+        tbl: sorted(cols) for tbl, cols in previously_seeded_cols.items() if cols
+    }
+    for tbl in affected_tables:
+        new_cols = list(dict.fromkeys(columns_by_table.get(tbl) or []))
+        if new_cols:
+            seeded_cols_payload[tbl] = new_cols
+        else:
+            seeded_cols_payload.pop(tbl, None)
+    clean_section_markdown = _SEEDED_COLS_META_RE.sub("", section_markdown).strip()
+    meta_comment = (
+        f"<!-- sqlkeeper:seeded_columns:{json.dumps(seeded_cols_payload, sort_keys=True, separators=(',', ':'))} -->"
+    )
+    wrapped_section = f"{start_marker}\n{clean_section_markdown}\n{meta_comment}\n{end_marker}"
 
     existing_rules = existing_fm.get("table_rules")
     merged_rules: dict[str, dict[str, list[str]]] = {}
@@ -951,9 +1074,10 @@ def _upsert_domain_catalog(
     if merged_rules:
         frontmatter["table_rules"] = merged_rules
     # Preserve any additional human-authored frontmatter fields (e.g. partition_by,
-    # required_filters, tags, owner) without clobbering them on re-seed.
+    # required_filters, tags, owner) without clobbering them or restoring emptied managed keys.
+    managed_keys = set(frontmatter.keys()) | {"columns", "table_rules"}
     for key, val in existing_fm.items():
-        if key not in frontmatter and val is not None:
+        if key not in managed_keys and val is not None:
             frontmatter[key] = val
 
     # Replace existing managed section or append cleanly
@@ -1017,6 +1141,8 @@ def _read_existing_database_subsections(filepath: Path) -> dict[str, str]:
     current_lines: list[str] = []
 
     for line in section.splitlines():
+        if _SEEDED_COLS_META_RE.match(line.strip()):
+            continue
         heading = _DB_SUBSECTION_HEADING_RE.match(line.strip())
         if heading:
             if current_table is not None:
