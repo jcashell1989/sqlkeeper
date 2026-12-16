@@ -641,7 +641,7 @@ def inject_limit(
 
 
 def _emit_sql(stmt: exp.Expression, dialect: str | None) -> str:
-    """Render ``stmt`` in ``dialect`` while preserving SQLite CTE column alias lists."""
+    """Render ``stmt`` in ``dialect`` while preserving dialect-specific output semantics."""
     if dialect == "sqlite" and any(
         isinstance(cte.args.get("alias"), exp.TableAlias) and cte.args["alias"].columns
         for cte in stmt.find_all(exp.CTE)
@@ -650,6 +650,24 @@ def _emit_sql(stmt: exp.Expression, dialect: str | None) -> str:
 
         gen = SQLite().generator()
         gen.SUPPORTS_TABLE_ALIAS_COLUMNS = True
+        return gen.sql(stmt)
+    if dialect == "postgres" and any(
+        "start" in (node.meta or {}) for node in stmt.find_all(exp.Substring)
+    ):
+        # Preserve PostgreSQL `SUBSTR(...)` vs `SUBSTRING(...)` spelling so LIMIT
+        # rewriting never breaks `SELECT substr FROM (SELECT substr(...) ...) x`.
+        from sqlglot.dialects.postgres import Postgres
+
+        orig_substring = Postgres.Generator.TRANSFORMS[exp.Substring]
+        gen = Postgres().generator()
+        gen.TRANSFORMS = {
+            **gen.TRANSFORMS,
+            exp.Substring: lambda self, e: (
+                self.func("SUBSTR", e.this, e.args.get("start"), e.args.get("length"))
+                if "start" in (e.meta or {})
+                else orig_substring(self, e)
+            ),
+        }
         return gen.sql(stmt)
     return stmt.sql(dialect=dialect)
 

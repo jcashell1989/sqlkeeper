@@ -3608,3 +3608,175 @@ class TestCodexRound6PiiFixes:
             "SELECT substring FROM (SELECT substr(name, 1), substring(email FROM 1) FROM users) x"
         )
         assert len(analyze_sql_pii(sql_substr_bad, pii_config=pii_block, dialect="postgres").violations) == 1
+
+
+class TestCodexRound7PiiFixes:
+    """Regression tests for all 4 Codex round-7 review findings on PR #49."""
+
+    @pytest.mark.asyncio
+    async def test_r7_finding1_public_alias_cannot_override_restricted_primary_generated_name(
+        self, tmp_path
+    ):
+        """A later public alias matching a restricted primary generated name must not bypass PII."""
+        import sqlite3
+
+        from sqlkeeper.backends.direct import DirectBackend
+        from sqlkeeper.config import Config
+        from sqlkeeper.executor import check_query, execute_query
+
+        sql = 'SELECT "lower(email)" FROM (SELECT lower(email), id AS "lower(email)" FROM users) x'
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        # Block mode
+        chk = check_query(sql, Config(dialect="sqlite", pii=pii_block))
+        assert chk.error is not None
+        assert "Blocked by PII / restricted-column policy:" in chk.error
+
+        # Real SQLite redact & hash modes
+        db_path = tmp_path / "r7_f1.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            "CREATE TABLE users (id INTEGER, email TEXT); INSERT INTO users VALUES (1, 'canary');"
+        )
+        conn.commit()
+        conn.close()
+
+        backend = DirectBackend(dsn=f"sqlite:///{db_path}")
+        try:
+            res_red = await execute_query(backend, sql, Config(dialect="sqlite", pii=pii_redact))
+            assert res_red.rows == [["[REDACTED]"]]
+            res_hash = await execute_query(backend, sql, Config(dialect="sqlite", pii=pii_hash))
+            assert "canary" not in str(res_hash.rows)
+            assert str(res_hash.rows[0][0]).startswith("sha256:")
+        finally:
+            await backend.close()
+
+    def test_r7_finding2_duckdb_union_by_name_auto_quoted_coalesce_merge(self):
+        """Exact DuckDB UNION BY NAME merge with auto-quoted keyword identifier is blocked/redacted."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql = (
+            'SELECT "COALESCE(email, ""name"")" FROM ('
+            '  SELECT id AS "COALESCE(email, ""name"")" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT COALESCE(email, name) FROM users"
+            ") z"
+        )
+        a_block = analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb")
+        assert len(a_block.violations) == 1
+        assert a_block.violations[0].column == "email"
+
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(
+            ['COALESCE(email, "name")'], [["1"], ["canary"]], None, a_red, pii_redact
+        )
+        assert "canary" not in str(red_rows)
+        assert red_rows[1] == ["[REDACTED]"]
+
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(
+            ['COALESCE(email, "name")'], [["1"], ["canary"]], None, a_hash, pii_hash
+        )
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r7_finding3_partial_positional_aliases_on_union_by_name(self):
+        """Partial positional aliases z(a, b) on 3-column DuckDB UNION BY NAME never leak."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql = (
+            "SELECT b FROM ("
+            '  SELECT id AS "COALESCE(email, name)" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT COALESCE(email, name), name FROM users"
+            ") z(a, b)"
+        )
+        a_block = analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb")
+        assert len(a_block.violations) == 1
+        assert a_block.violations[0].column == "email"
+
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r7_finding4_postgres_substr_preserved_through_inject_limit_and_check_query(self):
+        """PostgreSQL check_query + inject_limit preserves SUBSTR vs SUBSTRING without false block."""
+        from sqlkeeper.config import Config
+        from sqlkeeper.executor import check_query
+        from sqlkeeper.validator import inject_limit
+
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        cfg_pg = Config(dialect="postgres", pii=pii_block)
+
+        sql_ok = (
+            "SELECT substr FROM ("
+            "  SELECT substr(name, 1), substring(email FROM 1) FROM users"
+            ") x"
+        )
+        rewritten = inject_limit(sql_ok, 100, dialect="postgres")
+        assert "SUBSTR(name, 1)" in rewritten
+        assert "SUBSTRING(email FROM 1)" in rewritten
+
+        chk_ok = check_query(sql_ok, cfg_pg)
+        assert chk_ok.error is None
+        assert chk_ok.assumptions is not None
+        assert chk_ok.assumptions.pii_violations == []
+
+        # Control: selecting restricted `substring` IS blocked through check_query
+        sql_bad = (
+            "SELECT substring FROM ("
+            "  SELECT substr(name, 1), substring(email FROM 1) FROM users"
+            ") x"
+        )
+        chk_bad = check_query(sql_bad, cfg_pg)
+        assert chk_bad.error is not None
+        assert "Blocked by PII / restricted-column policy:" in chk_bad.error

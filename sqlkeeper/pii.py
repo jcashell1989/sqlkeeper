@@ -1276,12 +1276,34 @@ class _PiiAnalyzer:
             if col_lower in summary.named_direct:
                 origins.extend(summary.named_direct[col_lower])
                 matched_restricted_direct = True
-            elif col_lower not in summary.known_unrestricted_explicit:
-                for variant in col_variants:
-                    if variant in summary.generated_direct:
-                        origins.extend(summary.generated_direct[variant])
+            else:
+                # Primary generated expression names (direct SQL forms like `lower(email)`,
+                # `COALESCE(email, "name")`) ALWAYS take precedence over unrestricted explicit
+                # aliases so SQLite/DuckDB duplicate/merged column resolution cannot leak.
+                for slot in summary.slots:
+                    if slot.is_wildcard or not slot.primary_generated_names:
+                        continue
+                    if not (slot.direct_origins or slot.wildcard_origins):
+                        continue
+                    prim_variants = {
+                        v
+                        for pgn in slot.primary_generated_names
+                        for v in _expr_name_variants(pgn)
+                    }
+                    if any(v in prim_variants for v in col_variants):
+                        origins.extend(slot.direct_origins)
+                        if slot.wildcard_origins:
+                            origins.extend(_wildcards_to_direct_origins(slot.wildcard_origins))
                         matched_restricted_direct = True
                         break
+                # Secondary dialect-generated names (e.g. PG `"btrim"` for `TRIM(email)`) apply
+                # only when no known unrestricted explicit alias owns that exact name.
+                if not matched_restricted_direct and col_lower not in summary.known_unrestricted_explicit:
+                    for variant in col_variants:
+                        if variant in summary.generated_direct:
+                            origins.extend(summary.generated_direct[variant])
+                            matched_restricted_direct = True
+                            break
 
             if not matched_restricted_direct and col_lower not in explicit_slot_names:
                 # Match engine-deduplicated column names (`email:1`, `email_1`, `lower(email):1`,
@@ -2259,12 +2281,27 @@ class _PiiAnalyzer:
                 return built, local_taints_all
 
             slots, local_taints = _build_by_name_slots(allow_explicit_unaliased_merge=True)
-            # If the outer query specifies more positional column aliases than our merged
-            # BY NAME slot count (e.g. `z(a, b)` when DuckDB auto-quoted an identifier in
-            # `COALESCE(email, "name")` so it did NOT merge with `AS "COALESCE(email, name)"`),
-            # keep explicit and unaliased slots separate so positional aliases map accurately.
-            if alias_cols and len(alias_cols) > len(slots):
-                slots, local_taints = _build_by_name_slots(allow_explicit_unaliased_merge=False)
+            # When positional column aliases `z(a, b)` are present and an explicit alias
+            # merged with an unaliased expression under BY NAME, DuckDB may either merge
+            # them or keep them as distinct columns (e.g. auto-quoting `"name"` in
+            # `COALESCE(email, "name")` so it does NOT merge with `AS "COALESCE(email, name)"`).
+            # Conservatively union restricted origins at every positional slot across both
+            # merged and unmerged layouts so neither `a` nor `b` can leak restricted data.
+            if alias_cols:
+                unmerged_slots, unmerged_taints = _build_by_name_slots(
+                    allow_explicit_unaliased_merge=False
+                )
+                if len(unmerged_slots) != len(slots):
+                    for idx, m_slot in enumerate(slots):
+                        if idx < len(unmerged_slots):
+                            unmerged_slots[idx].direct_origins = _dedup_origins(
+                                [*unmerged_slots[idx].direct_origins, *m_slot.direct_origins]
+                            )
+                            unmerged_slots[idx].wildcard_origins = _merge_wildcards(
+                                [*unmerged_slots[idx].wildcard_origins, *m_slot.wildcard_origins]
+                            )
+                    slots = unmerged_slots
+                    local_taints = local_taints or unmerged_taints
             if local_taints:
                 taints_all = True
 
@@ -2460,11 +2497,21 @@ class _PiiAnalyzer:
                 )
                 if not un_origins:
                     continue
-                exact_prim = set(s_un.primary_generated_names)
+                exact_prim_variants = {
+                    v for pgn in s_un.primary_generated_names for v in _expr_name_variants(pgn)
+                }
                 for s_exp in slots:
                     if s_exp.is_wildcard or not s_exp.output_name:
                         continue
-                    if s_exp.output_name in exact_prim:
+                    # Match when an explicit alias equals the unaliased expression's exact
+                    # SQL form OR quote-only variant (e.g. `"COALESCE(email, ""name"")"` vs
+                    # `COALESCE(email, name)`), without collapsing extra internal whitespace
+                    # like `"lower( email)"`.
+                    if s_exp.output_name in s_un.primary_generated_names or (
+                        _unquote_expr_name(s_exp.output_name) in exact_prim_variants
+                        and _unquote_expr_name(s_exp.output_name)
+                        == _unquote_expr_name(s_un.primary_generated_names[0])
+                    ):
                         named_direct[s_exp.output_name] = _dedup_origins(
                             [*named_direct.get(s_exp.output_name, []), *un_origins]
                         )
