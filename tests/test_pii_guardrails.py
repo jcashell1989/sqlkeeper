@@ -5429,3 +5429,102 @@ class TestCodexRound17PiiFixes:
             ") z(a, b)"
         )
         assert len(analyze_sql_pii(sql_ascii, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+
+class TestCodexRound18PiiFixes:
+    """Regression tests for Codex round-18 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r18_finding1_unicode_column_lookup_preserves_ascii_folded_match(self):
+        """Selecting `\"('É' || email)\"` matches the restricted expression despite `\"('é' || email)\"` alias."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            'SELECT "(\'É\' || email)" '
+            "FROM ("
+            '  SELECT (\'É\' || email), id AS "(\'é\' || email)" '
+            "  FROM users"
+            ") z"
+        )
+        for dialect in ("duckdb", "sqlite"):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect=dialect).violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect=dialect)
+            red_rows, _, _ = apply_redaction(
+                ["('É' || email)"], [["Écanary"]], None, a_red, pii_redact
+            )
+            assert red_rows == [["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect=dialect)
+            hash_rows, _, _ = apply_redaction(
+                ["('É' || email)"], [["Écanary"]], None, a_hash, pii_hash
+            )
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[0][0]).startswith("sha256:")
+
+        # Safe control: selecting the unrestricted `id AS "('é' || email)"` stays unrestricted
+        sql_safe = (
+            'SELECT "(\'é\' || email)" '
+            "FROM ("
+            '  SELECT (\'É\' || email), id AS "(\'é\' || email)" '
+            "  FROM users"
+            ") z"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r18_finding2_restricted_expressions_and_aliases_merge_in_by_name(self):
+        """Restricted unaliased expressions and restricted explicit aliases align in BY NAME."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql_case = (
+            "SELECT a FROM ("
+            '  SELECT NULL AS "CASE  WHEN ((id = 1)) THEN (email) ELSE NULL END" '
+            "  UNION ALL BY NAME "
+            "  SELECT CASE WHEN id = 1 THEN email END FROM users"
+            ") z(a)"
+        )
+        assert len(analyze_sql_pii(sql_case, pii_config=pii_block, dialect="duckdb").violations) == 1
+        a_case_red = analyze_sql_pii(sql_case, pii_config=pii_redact, dialect="duckdb")
+        red_case, _, _ = apply_redaction(["a"], [[None], ["canary"]], None, a_case_red, pii_redact)
+        assert red_case == [[None], ["[REDACTED]"]]
+        a_case_hash = analyze_sql_pii(sql_case, pii_config=pii_hash, dialect="duckdb")
+        hash_case, _, _ = apply_redaction(["a"], [[None], ["canary"]], None, a_case_hash, pii_hash)
+        assert "canary" not in str(hash_case)
+
+        sql_restricted_alias = (
+            "SELECT b FROM ("
+            '  SELECT email AS "(id <= 0)" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT NOT (id > 0), email FROM users"
+            ") z(a, b)"
+        )
+        assert (
+            len(
+                analyze_sql_pii(
+                    sql_restricted_alias, pii_config=pii_block, dialect="duckdb"
+                ).violations
+            )
+            == 1
+        )
+        a_ra_red = analyze_sql_pii(sql_restricted_alias, pii_config=pii_redact, dialect="duckdb")
+        red_ra, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_ra_red, pii_redact)
+        assert red_ra == [[None], ["[REDACTED]"]]
+        a_ra_hash = analyze_sql_pii(sql_restricted_alias, pii_config=pii_hash, dialect="duckdb")
+        hash_ra, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_ra_hash, pii_hash)
+        assert "canary" not in str(hash_ra)

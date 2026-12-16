@@ -889,6 +889,14 @@ def _expr_tokens(text: str) -> frozenset[str]:
     return frozenset(_ascii_lower(tok) for tok in _EXPR_TOKEN_RE.findall(text))
 
 
+def _is_whitespace_only_mismatch(alias_key: str, expr_sql: str) -> bool:
+    """Return True when ``alias_key`` and ``expr_sql`` differ solely in whitespace."""
+    return (
+        _unquote_expr_name(alias_key) != _unquote_expr_name(expr_sql)
+        and _unquote_compact_expr_name(alias_key) == _unquote_compact_expr_name(expr_sql)
+    )
+
+
 def _compact_sql_outside_quotes(name: str) -> str:
     """Strip whitespace ONLY outside quoted segments (``"..."``, `` `...` ``, ``'...'``).
 
@@ -1642,6 +1650,7 @@ class _PiiAnalyzer:
         node: exp.Expression,
         source: exp.Expression | Scope,
         *,
+        col_raw: str | None = None,
         include_global: bool = True,
         allow_unaliased_fallback: bool = True,
     ) -> list[_PiiOrigin]:
@@ -1677,10 +1686,29 @@ class _PiiAnalyzer:
         if isinstance(source, Scope):
             summary = self._source_summary(node, source)
             origins: list[_PiiOrigin] = []
-            col_variants = _expr_name_variants(col_lower)
+            col_ascii = _ascii_lower(col_raw) if col_raw else col_lower
+            col_variants_list: list[str] = list(_expr_name_variants(col_raw or col_lower))
+            for v in _expr_name_variants(col_lower):
+                if v not in col_variants_list:
+                    col_variants_list.append(v)
+            col_variants = tuple(col_variants_list)
             all_layouts = _summary_layouts(summary)
             all_slots = _iter_all_summary_slots(summary)
             explicit_slot_names = {s.output_name for s in all_slots if s.output_name}
+            unrestricted_explicit_ascii: set[str] = set()
+            restricted_explicit_ascii: set[str] = set()
+            for s in all_slots:
+                if s.is_wildcard:
+                    continue
+                s_raw = s.display_name if s.display_name is not None else s.output_name
+                if not s_raw:
+                    continue
+                s_ascii = _ascii_lower(s_raw)
+                if s.direct_origins or s.wildcard_origins:
+                    restricted_explicit_ascii.add(s_ascii)
+                else:
+                    unrestricted_explicit_ascii.add(s_ascii)
+            unrestricted_explicit_ascii.difference_update(restricted_explicit_ascii)
             matched_restricted_direct = False
 
             if col_lower in summary.named_direct:
@@ -1688,10 +1716,11 @@ class _PiiAnalyzer:
                 matched_restricted_direct = True
             else:
                 # Primary generated expression names (direct SQL forms like `lower(email)`,
-                # `COALESCE(email, "name")`) take precedence over unrestricted explicit
-                # aliases ONLY on exact verbatim matches; quote-stripped matching applies
-                # when no known unrestricted explicit alias owns that exact name.
-                col_unquoted = _unquote_expr_name(col_lower)
+                # `COALESCE(email, "name")`, `('É' || email)`) take precedence over
+                # unrestricted explicit aliases on exact ASCII-folded matches; quote-stripped
+                # matching applies when no unrestricted explicit alias owns that exact name.
+                col_unquoted = _unquote_expr_name(col_raw or col_lower)
+                col_unquoted_lower = _unquote_expr_name(col_lower)
                 for slot in all_slots:
                     if slot.is_wildcard or not slot.primary_generated_names:
                         continue
@@ -1700,9 +1729,16 @@ class _PiiAnalyzer:
                     prim_unquoted = {
                         _unquote_expr_name(pgn) for pgn in slot.primary_generated_names
                     }
-                    if col_lower in slot.primary_generated_names or (
-                        col_lower not in summary.known_unrestricted_explicit
-                        and col_unquoted in prim_unquoted
+                    if (
+                        col_ascii in slot.primary_generated_names
+                        or col_lower in slot.primary_generated_names
+                        or (
+                            col_ascii not in unrestricted_explicit_ascii
+                            and (
+                                col_unquoted in prim_unquoted
+                                or col_unquoted_lower in prim_unquoted
+                            )
+                        )
                     ):
                         origins.extend(slot.direct_origins)
                         if slot.wildcard_origins:
@@ -1711,7 +1747,10 @@ class _PiiAnalyzer:
                         break
                 # Secondary dialect-generated names (e.g. PG `"btrim"` for `TRIM(email)`) apply
                 # only when no known unrestricted explicit alias owns that exact name.
-                if not matched_restricted_direct and col_lower not in summary.known_unrestricted_explicit:
+                if (
+                    not matched_restricted_direct
+                    and col_ascii not in unrestricted_explicit_ascii
+                ):
                     for variant in col_variants:
                         if variant in summary.generated_direct:
                             origins.extend(summary.generated_direct[variant])
@@ -1831,7 +1870,9 @@ class _PiiAnalyzer:
             if matches:
                 origins: list[_PiiOrigin] = []
                 for _key, node, src in matches:
-                    origins.extend(self._lookup_col_in_source(col_name, node, src))
+                    origins.extend(
+                        self._lookup_col_in_source(col_name, node, src, col_raw=col.name)
+                    )
                 return _dedup_origins(origins)
 
             # Check schema-qualified whole-row reference (e.g. `SELECT main.users FROM main.users`)
@@ -1880,7 +1921,9 @@ class _PiiAnalyzer:
 
         if len(selected) == 1:
             _key, (node, src) = next(iter(selected.items()))
-            local_origins.extend(self._lookup_col_in_source(col_name, node, src))
+            local_origins.extend(
+                self._lookup_col_in_source(col_name, node, src, col_raw=col.name)
+            )
         else:
             # Multi-table JOIN with unqualified column:
             # First prefer sources with table-specific or CTE-tracked restricted column matches;
@@ -1892,6 +1935,7 @@ class _PiiAnalyzer:
                         col_name,
                         node,
                         src,
+                        col_raw=col.name,
                         include_global=False,
                         allow_unaliased_fallback=False,
                     )
@@ -1905,6 +1949,7 @@ class _PiiAnalyzer:
                             col_name,
                             node,
                             src,
+                            col_raw=col.name,
                             include_global=True,
                             allow_unaliased_fallback=False,
                         )
@@ -3026,9 +3071,6 @@ class _PiiAnalyzer:
                         for slot in branch_slots:
                             if slot.is_wildcard:
                                 continue
-                            slot_is_unrestricted = not (
-                                slot.direct_origins or slot.wildcard_origins
-                            )
                             next_slot_states: list[_ByNameState] = []
                             for st in cur_states:
                                 exp_key = _explicit_by_name_key(slot)
@@ -3050,7 +3092,7 @@ class _PiiAnalyzer:
                                     ):
                                         if cand not in cand_ords:
                                             cand_ords.append(cand)
-                                    if slot_is_unrestricted and _is_expr_shaped_alias(exp_key):
+                                    if _is_expr_shaped_alias(exp_key):
                                         exp_toks = _expr_tokens(exp_key)
                                         if exp_toks:
                                             for ex_slot in st.built:
@@ -3058,13 +3100,12 @@ class _PiiAnalyzer:
                                                     ex_slot.ordinal in cand_ords
                                                     or ex_slot.output_name is not None
                                                     or not ex_slot.primary_generated_names
-                                                    or ex_slot.direct_origins
-                                                    or ex_slot.wildcard_origins
                                                 ):
                                                     continue
-                                                if exp_toks & _expr_tokens(
-                                                    ex_slot.primary_generated_names[0]
-                                                ):
+                                                ex_expr = ex_slot.primary_generated_names[0]
+                                                if not _is_whitespace_only_mismatch(
+                                                    exp_key, ex_expr
+                                                ) and (exp_toks & _expr_tokens(ex_expr)):
                                                     cand_ords.append(ex_slot.ordinal)
                                     if cand_ords:
                                         for c_ord in cand_ords:
@@ -3102,7 +3143,7 @@ class _PiiAnalyzer:
                                         for cand in st.by_unaliased_unquoted.get(uform, []):
                                             if cand not in cand_ords:
                                                 cand_ords.append(cand)
-                                    if slot_is_unrestricted and un_forms:
+                                    if un_forms:
                                         un_toks = _expr_tokens(un_forms[0])
                                         if un_toks:
                                             for ex_slot in st.built:
@@ -3111,11 +3152,11 @@ class _PiiAnalyzer:
                                                     ex_slot.ordinal in cand_ords
                                                     or not ex_key
                                                     or not _is_expr_shaped_alias(ex_key)
-                                                    or ex_slot.direct_origins
-                                                    or ex_slot.wildcard_origins
                                                 ):
                                                     continue
-                                                if un_toks & _expr_tokens(ex_key):
+                                                if not _is_whitespace_only_mismatch(
+                                                    ex_key, un_forms[0]
+                                                ) and (un_toks & _expr_tokens(ex_key)):
                                                     cand_ords.append(ex_slot.ordinal)
                                     if cand_ords:
                                         for c_ord in cand_ords:
