@@ -405,6 +405,7 @@ def _slot_signature(slot: _OutputSlot) -> tuple[Any, ...]:
         slot.is_dynamic_columns,
         slot.has_exact_ordinal,
         slot.from_end_offset,
+        slot.has_ambiguous_unaliased_name,
     )
 
 
@@ -1348,6 +1349,7 @@ def _expr_alias_could_match(
     expr_sql: str,
     *,
     allow_pow_bridge: bool = False,
+    allow_ambiguous_ops: bool = False,
 ) -> bool:
     """Return True if an expression-shaped explicit alias could plausibly be DuckDB's name for ``expr_sql``."""
     if _is_whitespace_only_mismatch(alias_key, expr_sql):
@@ -1415,16 +1417,20 @@ def _expr_alias_could_match(
             return False
 
     pow_bridge = False
+    eff_pow_bridge = allow_pow_bridge or allow_ambiguous_ops
     if alias_arith_ops != expr_arith_ops:
         if is_bounded_case and frozenset(alias_arith_ops) == frozenset(expr_arith_ops):
             pass
-        elif allow_pow_bridge:
+        elif eff_pow_bridge:
             alias_no_pow = tuple(op for op in alias_arith_ops if op not in ("**", "^"))
             expr_no_pow = tuple(op for op in expr_arith_ops if op not in ("**", "^"))
             pow_bridge = (alias_no_pow == expr_no_pow) and (
                 (
                     any(op in ("**", "^") for op in alias_arith_ops)
-                    and bool(_POW_CALL_RE.search(expr_sql))
+                    and (
+                        any(op in ("**", "^") for op in expr_arith_ops)
+                        or bool(_POW_CALL_RE.search(expr_sql))
+                    )
                 )
                 or (
                     any(op in ("**", "^") for op in expr_arith_ops)
@@ -1443,6 +1449,16 @@ def _expr_alias_could_match(
     if pow_bridge:
         cmp_alias_funcs = tuple(f for f in cmp_alias_funcs if f not in ("pow", "power"))
         cmp_expr_funcs = tuple(f for f in cmp_expr_funcs if f not in ("pow", "power"))
+    if allow_ambiguous_ops:
+        _ambig_norm = {
+            "not_like_escape": "like_escape",
+            "not_ilike_escape": "ilike_escape",
+        }
+        cmp_alias_funcs = tuple(_ambig_norm.get(f, f) for f in cmp_alias_funcs)
+        cmp_expr_funcs = tuple(_ambig_norm.get(f, f) for f in cmp_expr_funcs)
+        if ("list_value" in cmp_alias_funcs) != ("list_value" in cmp_expr_funcs):
+            cmp_alias_funcs = tuple(f for f in cmp_alias_funcs if f != "list_value")
+            cmp_expr_funcs = tuple(f for f in cmp_expr_funcs if f != "list_value")
     if ("like_escape" in cmp_alias_funcs and any(op in ("~~", "~~*") for op in expr_comp_ops)) or (
         "like_escape" in cmp_expr_funcs and any(op in ("~~", "~~*") for op in alias_comp_ops)
     ):
@@ -1456,14 +1472,25 @@ def _expr_alias_could_match(
         return False
 
     if not (alias_cols or alias_nums or alias_strs or alias_bools):
-        # Allow NULL-only function calls (e.g. `TRIM(NULL)` <-> `main."trim"(NULL)`) when both
-        # sides share compatible function names and matching NULL counts.
-        return (
-            f_alias is not None
-            and f_expr is not None
-            and _funcs_compatible(f_alias, f_expr)
-            and alias_nulls > 0
-            and alias_nulls == expr_nulls
+        # Allow NULL-only expressions (e.g. `TRIM(NULL)` <-> `main."trim"(NULL)`, chained
+        # `NULL = NULL OR NULL = NULL OR NULL = NULL`, or ambiguous DuckDB operator forms)
+        # when both sides have matching NULL counts and compatible operators/functions.
+        if alias_nulls <= 0 or alias_nulls != expr_nulls:
+            return False
+        if allow_ambiguous_ops:
+            return True
+        if f_alias is not None or f_expr is not None:
+            return (
+                f_alias is not None
+                and f_expr is not None
+                and _funcs_compatible(f_alias, f_expr)
+            )
+        return bool(
+            alias_comp_ops
+            or alias_arith_ops
+            or cmp_alias_funcs
+            or alias_has_case
+            or alias_nulls >= 2
         )
     return True
 
@@ -2099,7 +2126,7 @@ def _canonicalize_duckdb_ast(
     dialect: str | None = None,
     proj_tokens: list[Any] | None = None,
     ambiguous_out: list[bool] | None = None,
-    not_escape_ambiguous_as_infix: bool = False,
+    not_escape_infix_mask: int = 0,
     not_escape_ambiguous_seen: list[bool] | None = None,
 ) -> exp.Expression:
     """Return an AST copy rewritten bottom-up for DuckDB canonical unaliased expression naming.
@@ -2116,9 +2143,10 @@ def _canonicalize_duckdb_ast(
     """
     cloned = node.copy()
     case_copied_nodes = 0
+    not_escape_ambig_idx = 0
 
     def _rewrite(cur: exp.Expression, *, in_window_target: bool = False) -> exp.Expression:
-        nonlocal case_copied_nodes
+        nonlocal case_copied_nodes, not_escape_ambig_idx
         # Record before child recursion whether `NOT` was infix `name NOT ILIKE ... ESCAPE ...`
         # (not parenthesized `NOT (name ...)` and not prefix `NOT name ILIKE ... ESCAPE ...`).
         not_escape_kind = _has_infix_not_like(
@@ -2129,7 +2157,8 @@ def _canonicalize_duckdb_ast(
                 ambiguous_out.append(True)
             if not_escape_ambiguous_seen is not None:
                 not_escape_ambiguous_seen.append(True)
-            direct_not_escape = not_escape_ambiguous_as_infix
+            direct_not_escape = bool((not_escape_infix_mask >> not_escape_ambig_idx) & 1)
+            not_escape_ambig_idx += 1
         else:
             direct_not_escape = not_escape_kind
         for arg_key, arg_val in list(cur.args.items()):
@@ -2626,61 +2655,85 @@ def _unaliased_expr_name_groups(
 
             for rn in list(render_nodes):
                 render_nodes.append(rn.copy().transform(_restore_substr, copy=False))
-        is_pow_ambiguous = any(
-            isinstance(p, exp.Pow) and (p.meta or {}).get("duckdb_pow_ambiguous")
+        ambig_pow_count = sum(
+            1
             for p in base_node.find_all(exp.Pow)
+            if isinstance(p, exp.Pow) and (p.meta or {}).get("duckdb_pow_ambiguous")
         )
-        if is_pow_ambiguous:
+        if ambig_pow_count:
             if ambiguous_out is not None:
                 ambiguous_out.append(True)
             # When neither operand of an infix `Pow` has token offsets (e.g. `NULL ^ NULL`),
-            # emit both `^` and `**` forms conservatively.
-            for op in ("^", "**"):
-                for rn in list(render_nodes):
+            # emit mixed `^` / `**` combinations (bounded to keep form counts O(1)).
+            pow_masks: Any = (
+                range(1 << ambig_pow_count)
+                if ambig_pow_count <= 4 and len(render_nodes) * (1 << ambig_pow_count) <= 32
+                else (0, (1 << ambig_pow_count) - 1)
+            )
+            for rn in list(render_nodes):
+                for mask in pow_masks:
                     clone_pow = rn.copy()
+                    p_idx = 0
                     for p in clone_pow.find_all(exp.Pow):
                         if (p.meta or {}).get("duckdb_pow_ambiguous"):
-                            p.meta["duckdb_pow_op"] = op
+                            p.meta["duckdb_pow_op"] = "**" if ((mask >> p_idx) & 1) else "^"
+                            p_idx += 1
                     render_nodes.append(clone_pow)
-        is_arr_ambiguous = any(
-            isinstance(a, exp.Array) and (a.meta or {}).get("duckdb_array_ambiguous")
+        ambig_arr_count = sum(
+            1
             for a in base_node.find_all(exp.Array)
+            if isinstance(a, exp.Array) and (a.meta or {}).get("duckdb_array_ambiguous")
         )
-        if is_arr_ambiguous:
+        if ambig_arr_count:
             if ambiguous_out is not None:
                 ambiguous_out.append(True)
-            for rn in list(render_nodes):
-                clone_arr = rn.copy()
-                for a in clone_arr.find_all(exp.Array):
-                    if (a.meta or {}).get("duckdb_array_ambiguous"):
-                        a.meta["duckdb_array_kw"] = True
-                render_nodes.append(clone_arr)
-        not_esc_ambig: list[bool] = []
-        duckdb_ast_nodes = [
-            _canonicalize_duckdb_ast(
-                rn,
-                source_sql=source_sql,
-                dialect=dialect,
-                proj_tokens=proj_tokens,
-                ambiguous_out=ambiguous_out,
-                not_escape_ambiguous_seen=not_esc_ambig,
+            arr_masks: Any = (
+                range(1, 1 << ambig_arr_count)
+                if ambig_arr_count <= 4 and len(render_nodes) * (1 << ambig_arr_count) <= 32
+                else ((1 << ambig_arr_count) - 1,)
             )
-            for rn in render_nodes
-        ]
-        if not_esc_ambig:
-            # When prefix vs infix `NOT ... LIKE/ILIKE ESCAPE` is ambiguous (e.g. all-NULL
-            # operands with no anchor or multiple matching LIKE/ILIKE operators), emit BOTH
-            # prefix and infix canonical forms conservatively.
-            duckdb_ast_nodes.extend(
+            for rn in list(render_nodes):
+                for mask in arr_masks:
+                    clone_arr = rn.copy()
+                    a_idx = 0
+                    for a in clone_arr.find_all(exp.Array):
+                        if (a.meta or {}).get("duckdb_array_ambiguous"):
+                            a.meta["duckdb_array_kw"] = bool((mask >> a_idx) & 1)
+                            a_idx += 1
+                    render_nodes.append(clone_arr)
+        duckdb_ast_nodes: list[exp.Expression] = []
+        for rn in render_nodes:
+            not_esc_ambig: list[bool] = []
+            duckdb_ast_nodes.append(
                 _canonicalize_duckdb_ast(
                     rn,
                     source_sql=source_sql,
                     dialect=dialect,
                     proj_tokens=proj_tokens,
-                    not_escape_ambiguous_as_infix=True,
+                    ambiguous_out=ambiguous_out,
+                    not_escape_ambiguous_seen=not_esc_ambig,
                 )
-                for rn in render_nodes
             )
+            not_esc_k = len(not_esc_ambig)
+            if not_esc_k:
+                # When prefix vs infix `NOT ... LIKE/ILIKE ESCAPE` is ambiguous for one or more
+                # operators (e.g. all-NULL operands or repeated operators), emit mixed prefix and
+                # infix canonical combinations (bounded to <= 32 total AST forms).
+                not_esc_masks: Any = (
+                    range(1, 1 << not_esc_k)
+                    if not_esc_k <= 4 and len(duckdb_ast_nodes) + ((1 << not_esc_k) - 1) <= 32
+                    else ((1 << not_esc_k) - 1,)
+                )
+                for mask in not_esc_masks:
+                    duckdb_ast_nodes.append(
+                        _canonicalize_duckdb_ast(
+                            rn,
+                            source_sql=source_sql,
+                            dialect=dialect,
+                            proj_tokens=proj_tokens,
+                            not_escape_infix_mask=mask,
+                        )
+                    )
         if base_node.find(exp.Interval) is not None:
             duckdb_ast_nodes.extend(
                 _canonicalize_duckdb_ast(
@@ -3762,6 +3815,9 @@ class _PiiAnalyzer:
                                     else child_slot.quoted
                                 ),
                                 primary_generated_names=child_slot.primary_generated_names,
+                                has_ambiguous_unaliased_name=(
+                                    child_slot.has_ambiguous_unaliased_name
+                                ),
                             )
                         )
                         ordinal += 1
@@ -3818,6 +3874,9 @@ class _PiiAnalyzer:
                                     else child_slot.quoted
                                 ),
                                 primary_generated_names=child_slot.primary_generated_names,
+                                has_ambiguous_unaliased_name=(
+                                    child_slot.has_ambiguous_unaliased_name
+                                ),
                             )
                         )
                         ordinal += 1
@@ -3872,6 +3931,9 @@ class _PiiAnalyzer:
                                     else child_slot.quoted
                                 ),
                                 primary_generated_names=child_slot.primary_generated_names,
+                                has_ambiguous_unaliased_name=(
+                                    child_slot.has_ambiguous_unaliased_name
+                                ),
                             )
                         )
                         ordinal += 1
@@ -3975,6 +4037,9 @@ class _PiiAnalyzer:
                                     else child_slot.quoted
                                 ),
                                 primary_generated_names=child_slot.primary_generated_names,
+                                has_ambiguous_unaliased_name=(
+                                    child_slot.has_ambiguous_unaliased_name
+                                ),
                             )
                         )
                         ordinal += 1
@@ -4483,6 +4548,10 @@ class _PiiAnalyzer:
                         existing.output_name = slot.output_name
                         existing.display_name = slot.display_name
                         existing.quoted = slot.quoted
+                    existing.has_ambiguous_unaliased_name = (
+                        existing.has_ambiguous_unaliased_name
+                        or slot.has_ambiguous_unaliased_name
+                    )
                     merged_prim = list(existing.primary_generated_names)
                     for pgn in slot.primary_generated_names:
                         if pgn not in merged_prim:
@@ -4524,6 +4593,7 @@ class _PiiAnalyzer:
                         generated_names=slot.generated_names,
                         quoted=slot.quoted,
                         primary_generated_names=slot.primary_generated_names,
+                        has_ambiguous_unaliased_name=slot.has_ambiguous_unaliased_name,
                     )
                     self.built.append(new_slot)
                     exp_key = _explicit_by_name_key(slot)
@@ -4628,6 +4698,9 @@ class _PiiAnalyzer:
                                                     exp_key,
                                                     ex_expr,
                                                     allow_pow_bridge=(self._source_sql is None),
+                                                    allow_ambiguous_ops=(
+                                                        ex_slot.has_ambiguous_unaliased_name
+                                                    ),
                                                 )
                                                 for ex_expr in ex_slot.primary_generated_names
                                             ):
@@ -4687,20 +4760,38 @@ class _PiiAnalyzer:
                                                 cand_ords.append(cand)
                                     if un_forms:
                                         for ex_slot in st.built:
-                                            ex_key = _explicit_by_name_key(ex_slot)
-                                            if (
-                                                ex_slot.ordinal in cand_ords
-                                                or not ex_key
-                                                or not _is_expr_shaped_alias(ex_key)
-                                            ):
+                                            if ex_slot.ordinal in cand_ords:
                                                 continue
-                                            if any(
-                                                _expr_alias_could_match(
-                                                    ex_key,
-                                                    uf,
-                                                    allow_pow_bridge=(self._source_sql is None),
+                                            ex_key = _explicit_by_name_key(ex_slot)
+                                            if ex_key and _is_expr_shaped_alias(ex_key):
+                                                if any(
+                                                    _expr_alias_could_match(
+                                                        ex_key,
+                                                        uf,
+                                                        allow_pow_bridge=(
+                                                            self._source_sql is None
+                                                        ),
+                                                        allow_ambiguous_ops=(
+                                                            slot.has_ambiguous_unaliased_name
+                                                            or ex_slot.has_ambiguous_unaliased_name
+                                                        ),
+                                                    )
+                                                    for uf in un_forms
+                                                ):
+                                                    cand_ords.append(ex_slot.ordinal)
+                                            elif (
+                                                ex_slot.output_name is None
+                                                and ex_slot.primary_generated_names
+                                                and (
+                                                    slot.has_ambiguous_unaliased_name
+                                                    or ex_slot.has_ambiguous_unaliased_name
                                                 )
-                                                for uf in un_forms
+                                                and _expr_alias_could_match(
+                                                    un_forms[0],
+                                                    ex_slot.primary_generated_names[0],
+                                                    allow_pow_bridge=True,
+                                                    allow_ambiguous_ops=True,
+                                                )
                                             ):
                                                 cand_ords.append(ex_slot.ordinal)
                                     if cand_ords:
@@ -4889,6 +4980,7 @@ class _PiiAnalyzer:
                         slot_quoted = l_slot.quoted
                         prim_gen_names = l_slot.primary_generated_names
                         gen_names = l_slot.generated_names
+                        has_ambig_name = l_slot.has_ambiguous_unaliased_name
                     elif left.has_wildcard:
                         # Output names come from the leftmost branch; when `left` has an
                         # unknown-width wildcard before `idx`, do not borrow `right`'s name.
@@ -4897,6 +4989,7 @@ class _PiiAnalyzer:
                         slot_quoted = False
                         prim_gen_names = ()
                         gen_names = ()
+                        has_ambig_name = False
                     else:
                         out_name = r_slot.output_name if r_slot is not None else None
                         disp_name = r_slot.display_name if r_slot is not None else None
@@ -4905,6 +4998,9 @@ class _PiiAnalyzer:
                             r_slot.primary_generated_names if r_slot is not None else ()
                         )
                         gen_names = r_slot.generated_names if r_slot is not None else ()
+                        has_ambig_name = (
+                            r_slot.has_ambiguous_unaliased_name if r_slot is not None else False
+                        )
                     direct = _dedup_origins(
                         [
                             *(l_slot.direct_origins if l_slot else []),
@@ -4931,6 +5027,7 @@ class _PiiAnalyzer:
                             generated_names=gen_names,
                             quoted=slot_quoted,
                             primary_generated_names=prim_gen_names,
+                            has_ambiguous_unaliased_name=has_ambig_name,
                         )
                     )
 
@@ -4964,6 +5061,9 @@ class _PiiAnalyzer:
                                 target.quoted = s.quoted
                                 target.primary_generated_names = s.primary_generated_names
                                 target.generated_names = s.generated_names
+                                target.has_ambiguous_unaliased_name = (
+                                    s.has_ambiguous_unaliased_name
+                                )
                         elif s.direct_origins or s.wildcard_origins:
                             if s.from_end_offset is None and known_total_width and max_exact > 0:
                                 for target in pair_slots[prefix_len:max_exact]:
@@ -4993,6 +5093,9 @@ class _PiiAnalyzer:
                                         generated_names=s.generated_names,
                                         quoted=s.quoted,
                                         primary_generated_names=s.primary_generated_names,
+                                        has_ambiguous_unaliased_name=(
+                                            s.has_ambiguous_unaliased_name
+                                        ),
                                     )
                                 )
                                 if s.from_end_offset is None:

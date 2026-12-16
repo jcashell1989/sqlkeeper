@@ -7478,3 +7478,153 @@ class TestCodexRound32PiiFixes:
             hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
             assert "canary" not in str(hash_rows)
             assert str(hash_rows[1][0]).startswith("sha256:")
+
+
+class TestCodexRound33PiiFixes:
+    """Regression tests for Codex round-33 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r33_finding1_first_branch_ambiguity_preserved_in_by_name_state(self):
+        """Ambiguity flag on the first BY NAME branch survives storage, merge, and nested wrappers."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT c FROM ("
+                "  SELECT NULL NOT ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL "
+                "  UNION ALL BY NAME "
+                "  SELECT NOT NULL ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL, email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT c FROM ("
+                "  SELECT * FROM (SELECT NULL NOT ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL) s "
+                "  UNION ALL BY NAME "
+                "  SELECT NOT NULL ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL, email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT c FROM ("
+                "  (SELECT NULL NOT ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL "
+                "   UNION ALL SELECT NULL) "
+                "  UNION ALL BY NAME "
+                "  SELECT NOT NULL ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL, email FROM users"
+                ") z(a, b, c)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # Safe control: column `a` never holds `email`
+        sql_safe = (
+            "SELECT a FROM ("
+            "  SELECT NULL NOT ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL "
+            "  UNION ALL BY NAME "
+            "  SELECT NOT NULL ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL, email FROM users"
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r33_finding2_multiple_ambiguous_not_escape_pow_array_mixed_combinations(self):
+        """Multiple ambiguous NOT ... LIKE/ILIKE ESCAPE, Pow, and Array operators emit mixed forms."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        # Two mixed ambiguous NOT ... LIKE/ILIKE ESCAPE (both identical -> b, and swapped -> c)
+        sql_b = (
+            "SELECT b FROM ("
+            "  SELECT NULL NOT ILIKE NULL ESCAPE NULL OR NOT NULL LIKE NULL ESCAPE NULL "
+            "  UNION ALL BY NAME "
+            "  SELECT NULL NOT ILIKE NULL ESCAPE NULL OR NOT NULL LIKE NULL ESCAPE NULL, "
+            "         email FROM users"
+            ") z(a, b)"
+        )
+        sql_c = (
+            "SELECT c FROM ("
+            "  SELECT NULL NOT ILIKE NULL ESCAPE NULL OR NOT NULL LIKE NULL ESCAPE NULL "
+            "  UNION ALL BY NAME "
+            "  SELECT NOT NULL ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL ESCAPE NULL, "
+            "         email FROM users"
+            ") z(a, b, c)"
+        )
+        # >4 ambiguous operators (k=5, exceeds bitmask cap, falls back conservatively without blowup)
+        expr5 = (
+            "NULL NOT ILIKE NULL ESCAPE NULL OR NOT NULL LIKE NULL ESCAPE NULL "
+            "OR NULL NOT ILIKE NULL ESCAPE NULL OR NOT NULL LIKE NULL ESCAPE NULL "
+            "OR NULL NOT ILIKE NULL ESCAPE NULL"
+        )
+        sql_k5_b = (
+            f"SELECT b FROM (SELECT {expr5} UNION ALL BY NAME SELECT {expr5}, email FROM users) z(a, b)"
+        )
+        sql_k5_alias = (
+            f"SELECT b FROM (SELECT {expr5} UNION ALL BY NAME "
+            'SELECT NULL AS "(main.not_ilike_escape(NULL, NULL, NULL) OR (NOT main.like_escape(NULL, NULL, NULL)) '
+            "OR main.not_ilike_escape(NULL, NULL, NULL) OR (NOT main.like_escape(NULL, NULL, NULL)) "
+            'OR main.not_ilike_escape(NULL, NULL, NULL))", email FROM users) z(a, b)'
+        )
+        # Mixed ambiguous Pow and Array operators
+        sql_pow_b = (
+            "SELECT b FROM ("
+            "  SELECT NULL ^ NULL + NULL ** NULL "
+            "  UNION ALL BY NAME "
+            "  SELECT NULL ^ NULL + NULL ** NULL, email FROM users"
+            ") z(a, b)"
+        )
+        sql_arr_b = (
+            "SELECT b FROM ("
+            "  SELECT [NULL] || ARRAY[NULL] "
+            "  UNION ALL BY NAME "
+            "  SELECT [NULL] || ARRAY[NULL], email FROM users"
+            ") z(a, b)"
+        )
+        # Chained NULL-only OR explicit alias
+        sql_null_or = (
+            "SELECT b FROM ("
+            "  SELECT NULL = NULL OR NULL = NULL OR NULL = NULL "
+            "  UNION ALL BY NAME "
+            '  SELECT NULL AS "((NULL = NULL) OR (NULL = NULL) OR (NULL = NULL))", email FROM users'
+            ") z(a, b)"
+        )
+
+        for col_name, sql in (
+            ("b", sql_b),
+            ("c", sql_c),
+            ("b", sql_k5_b),
+            ("b", sql_k5_alias),
+            ("b", sql_pow_b),
+            ("b", sql_arr_b),
+            ("b", sql_null_or),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col_name], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(
+                [col_name], [[None], ["canary"]], None, a_hash, pii_hash
+            )
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
