@@ -127,23 +127,49 @@ def check(ctx, sql, limit, strict, preflight, as_json):
     )
     if should_preflight:
         if config.is_backend_configured:
-            backend = create_backend(config)
-            if backend is not None:
+            try:
+                backend = create_backend(config)
+            except BackendAuthError as exc:
+                result.error = f"Authentication error during pre-flight: {exc}"
+                backend = None
+            except Exception as exc:
+                result.preflight = PreflightEstimate(
+                    supported=False,
+                    engine=config.effective_backend_type,
+                    diagnostic=f"Pre-flight estimation failed and was skipped: {exc}",
+                )
+                backend = None
 
-                async def _run_preflight():
-                    async with backend:
+            if backend is not None:
+                if not backend.supports_preflight:
+
+                    async def _run_preflight_unsupported():
                         return await run_preflight_check(backend, result, config)
 
-                try:
-                    result = asyncio.run(_run_preflight())
-                except BackendAuthError as exc:
-                    result.error = f"Authentication error during pre-flight: {exc}"
-                except Exception as exc:
-                    result.preflight = PreflightEstimate(
-                        supported=False,
-                        engine=config.effective_backend_type,
-                        diagnostic=f"Pre-flight estimation failed and was skipped: {exc}",
-                    )
+                    try:
+                        result = asyncio.run(_run_preflight_unsupported())
+                    except Exception as exc:
+                        result.preflight = PreflightEstimate(
+                            supported=False,
+                            engine=config.effective_backend_type,
+                            diagnostic=f"Pre-flight estimation failed and was skipped: {exc}",
+                        )
+                else:
+
+                    async def _run_preflight():
+                        async with backend:
+                            return await run_preflight_check(backend, result, config)
+
+                    try:
+                        result = asyncio.run(_run_preflight())
+                    except BackendAuthError as exc:
+                        result.error = f"Authentication error during pre-flight: {exc}"
+                    except Exception as exc:
+                        result.preflight = PreflightEstimate(
+                            supported=False,
+                            engine=config.effective_backend_type,
+                            diagnostic=f"Pre-flight estimation failed and was skipped: {exc}",
+                        )
         elif preflight:
             result.preflight = PreflightEstimate(
                 supported=False,
@@ -200,7 +226,7 @@ def check(ctx, sql, limit, strict, preflight, as_json):
         if result.preflight is not None:
             if result.preflight.summary:
                 console.print(f"[dim]Pre-flight estimate: {result.preflight.summary}[/dim]")
-            elif result.preflight.diagnostic:
+            if result.preflight.diagnostic:
                 console.print(f"[dim]Pre-flight note: {result.preflight.diagnostic}[/dim]")
         for warning in preflight_warnings:
             console.print(f"[yellow]Pre-flight warning:[/yellow] {warning}")
@@ -213,7 +239,7 @@ def check(ctx, sql, limit, strict, preflight, as_json):
                 console.print(
                     f"\n[bold]Pre-flight estimate:[/bold] {result.preflight.summary}"
                 )
-            elif result.preflight.diagnostic:
+            if result.preflight.diagnostic:
                 console.print(
                     f"\n[dim]Pre-flight note: {result.preflight.diagnostic}[/dim]"
                 )
@@ -630,11 +656,18 @@ def discover(ctx, question):
 @click.pass_context
 def query(ctx, sql, limit):
     """Execute a SQL query with validation, LIMIT clamping, and knowledge guardrails."""
-    from sqlkeeper.backends import create_backend
+    from sqlkeeper.backends import BackendAuthError, BackendError, create_backend
     from sqlkeeper.executor import execute_query
 
     config: Config = ctx.obj["config"]
-    backend = create_backend(config)
+    try:
+        backend = create_backend(config)
+    except BackendAuthError as exc:
+        console.print(f"[red]Authentication Error:[/red] {exc}")
+        raise SystemExit(1) from None
+    except BackendError as exc:
+        console.print(f"[red]Backend Error:[/red] {exc}")
+        raise SystemExit(1) from None
     if backend is None:
         console.print(
             "[red]No backend configured.[/red] Pass --dsn or configure a backend in sqlkeeper.yaml."
@@ -654,13 +687,20 @@ def query(ctx, sql, limit):
                 table_rules=store.get_table_rules(),
             )
 
-    result = asyncio.run(_run())
+    try:
+        result = asyncio.run(_run())
+    except BackendAuthError as exc:
+        console.print(f"[red]Authentication Error:[/red] {exc}")
+        raise SystemExit(1) from None
+    except BackendError as exc:
+        console.print(f"[red]Backend Error:[/red] {exc}")
+        raise SystemExit(1) from None
     if result.error:
         console.print(f"[red]Error:[/red] {result.error}")
         if result.preflight is not None:
             if result.preflight.summary:
                 console.print(f"[dim]Pre-flight estimate: {result.preflight.summary}[/dim]")
-            elif result.preflight.diagnostic:
+            if result.preflight.diagnostic:
                 console.print(f"[dim]Pre-flight note: {result.preflight.diagnostic}[/dim]")
         for warning in result.preflight_warnings:
             console.print(f"[yellow]Pre-flight warning:[/yellow] {warning}")
@@ -678,7 +718,7 @@ def query(ctx, sql, limit):
     if result.preflight is not None:
         if result.preflight.summary:
             console.print(f"[dim]Pre-flight estimate: {result.preflight.summary}[/dim]")
-        elif result.preflight.diagnostic:
+        if result.preflight.diagnostic:
             console.print(f"[dim]Pre-flight note: {result.preflight.diagnostic}[/dim]")
     for warning in result.preflight_warnings:
         console.print(f"[yellow]Pre-flight warning:[/yellow] {warning}")

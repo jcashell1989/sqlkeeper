@@ -101,6 +101,11 @@ class ExecutionBackend(ABC):
     async def execute(self, sql: str, max_rows: int = 100) -> BackendExecutionResult:
         """Execute a validated SQL query and return bounded results."""
 
+    @property
+    def supports_preflight(self) -> bool:
+        """Return True if this backend implements live pre-flight cost estimation."""
+        return type(self).estimate_query_cost is not ExecutionBackend.estimate_query_cost
+
     async def estimate_query_cost(self, sql: str) -> PreflightEstimate:
         """Estimate query scan volume, row count, or planner cost without executing it.
 

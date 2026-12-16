@@ -543,7 +543,7 @@ def create_server(
             if result.preflight is not None:
                 if result.preflight.summary:
                     lines.append(f"\n**Pre-flight estimate:** {result.preflight.summary}")
-                elif result.preflight.diagnostic:
+                if result.preflight.diagnostic:
                     lines.append(f"\n**Pre-flight note:** {result.preflight.diagnostic}")
             if result.preflight_warnings:
                 lines.append("\n**Pre-flight warnings:**")
@@ -561,7 +561,7 @@ def create_server(
         if result.preflight is not None:
             if result.preflight.summary:
                 lines.append(f"**Pre-flight estimate:** {result.preflight.summary}")
-            elif result.preflight.diagnostic:
+            if result.preflight.diagnostic:
                 lines.append(f"> ℹ️ **Pre-flight note:** {result.preflight.diagnostic}")
             for warning in result.preflight_warnings:
                 lines.append(f"> ⚠️ **Pre-flight warning:** {warning}")

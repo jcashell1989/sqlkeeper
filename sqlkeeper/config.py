@@ -344,31 +344,49 @@ class PreflightConfig:
         )
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> PreflightConfig:
-        """Construct PreflightConfig from a YAML dict, rejecting unknown keys."""
+    def _normalize_raw_dict(
+        cls,
+        raw: dict[str, Any],
+        *,
+        seen_sources: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Map preflight keys/aliases to canonical names, rejecting unknown or duplicate keys."""
         normalized: dict[str, Any] = {}
+        seen = seen_sources if seen_sources is not None else {}
+        allowed = ", ".join(
+            sorted(
+                {
+                    "enabled",
+                    "warn_bytes",
+                    "block_bytes",
+                    "warn_rows",
+                    "block_rows",
+                    "warn_cost",
+                    "block_cost",
+                }
+            )
+        )
         for key, value in raw.items():
-            canonical = _PREFLIGHT_KEY_ALIASES.get(str(key).strip().lower())
+            raw_key = str(key)
+            canonical = _PREFLIGHT_KEY_ALIASES.get(raw_key.strip().lower())
             if canonical is None:
-                allowed = ", ".join(
-                    sorted(
-                        {
-                            "enabled",
-                            "warn_bytes",
-                            "block_bytes",
-                            "warn_rows",
-                            "block_rows",
-                            "warn_cost",
-                            "block_cost",
-                        }
-                    )
-                )
                 raise ValueError(
                     f"Unknown preflight config key {key!r} (allowed keys: {allowed})"
                 )
+            if canonical in seen:
+                raise ValueError(
+                    f"Duplicate preflight config setting for '{canonical}': "
+                    f"both {seen[canonical]!r} and {raw_key!r} were specified"
+                )
+            seen[canonical] = raw_key
             if value is not None:
                 normalized[canonical] = value
-        return cls(**normalized)
+        return normalized
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PreflightConfig:
+        """Construct PreflightConfig from a YAML dict, rejecting unknown or duplicate keys."""
+        return cls(**cls._normalize_raw_dict(raw))
 
 
 @dataclass
@@ -650,7 +668,9 @@ def load_config(config_path: str | None = None) -> Config:
         backend_data.setdefault("type", "mcp_proxy")
 
     # Normalize optional preflight / cost_guardrails YAML blocks and top-level toggle
+    # into canonical keys BEFORE applying environment variable overrides.
     preflight_data: dict[str, Any] = {}
+    preflight_seen_sources: dict[str, str] = {}
     for block_name in ("cost_guardrails", "preflight"):
         if block_name in data:
             raw_block = data.pop(block_name)
@@ -659,11 +679,22 @@ def load_config(config_path: str | None = None) -> Config:
                     raise ValueError(
                         f"'{block_name}' configuration must be a YAML mapping, got {type(raw_block).__name__}"
                     )
-                preflight_data.update(raw_block)
+                preflight_data.update(
+                    PreflightConfig._normalize_raw_dict(
+                        raw_block,
+                        seen_sources=preflight_seen_sources,
+                    )
+                )
     if "preflight_cost_check" in data:
         raw_toggle = data.pop("preflight_cost_check")
         if raw_toggle is not None:
-            preflight_data.setdefault("enabled", raw_toggle)
+            if "enabled" in preflight_seen_sources:
+                raise ValueError(
+                    "Duplicate preflight config setting for 'enabled': "
+                    f"both {preflight_seen_sources['enabled']!r} and 'preflight_cost_check' were specified"
+                )
+            preflight_seen_sources["enabled"] = "preflight_cost_check"
+            preflight_data["enabled"] = raw_toggle
 
     # Env var overrides for top-level Config fields
     env_map = {

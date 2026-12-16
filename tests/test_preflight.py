@@ -413,8 +413,8 @@ class TestTrinoPreflight:
         est = await backend.estimate_query_cost("SELECT * FROM iceberg.sales.orders LIMIT 100")
         assert est.supported is True
         assert est.engine == "trino"
-        assert est.estimated_rows == 5_000_100
-        assert est.estimated_bytes == 1_500_006_400
+        assert est.estimated_rows == 5_000_000
+        assert est.estimated_bytes == 1_500_000_000
         assert "1.5 GB" in est.summary
 
         cfg = Config(preflight=PreflightConfig(warn_bytes="500MB", block_bytes="1GB"))
@@ -471,8 +471,33 @@ Fragment 0 [SINGLE]
 
 
 class TestBigQueryPreflight:
+    @staticmethod
+    def _install_fake_bq(monkeypatch, *, job_config_cls=None, client_cls=None):
+        import sys
+        import types
+
+        class _QueryJobConfig:
+            def __init__(self, *, dry_run: bool = False, use_query_cache: bool = True):
+                self.dry_run = dry_run
+                self.use_query_cache = use_query_cache
+
+        bq_mod = types.ModuleType("google.cloud.bigquery")
+        bq_mod.QueryJobConfig = job_config_cls or _QueryJobConfig
+        bq_mod.Client = client_cls or MagicMock(
+            side_effect=AssertionError("Fallback bigquery.Client() must never be constructed")
+        )
+        cloud_mod = types.ModuleType("google.cloud")
+        cloud_mod.bigquery = bq_mod
+        google_mod = types.ModuleType("google")
+        google_mod.cloud = cloud_mod
+        monkeypatch.setitem(sys.modules, "google", google_mod)
+        monkeypatch.setitem(sys.modules, "google.cloud", cloud_mod)
+        monkeypatch.setitem(sys.modules, "google.cloud.bigquery", bq_mod)
+        return bq_mod
+
     @pytest.mark.asyncio
-    async def test_bigquery_dry_run_via_client(self):
+    async def test_bigquery_dry_run_via_configured_client(self, monkeypatch):
+        self._install_fake_bq(monkeypatch)
         fake_client = MagicMock()
         fake_client.query.return_value = SimpleNamespace(total_bytes_processed=3_200_000_000)
 
@@ -506,9 +531,13 @@ class TestBigQueryPreflight:
         assert "3.2 GB" in block_reason
 
     @pytest.mark.asyncio
-    async def test_bigquery_dry_run_via_cursor_and_graceful_unavailable(self):
+    async def test_bigquery_reuses_client_propagates_auth_and_rejects_unverified_paths(
+        self, monkeypatch
+    ):
+        # 1. Connection with only cursor() (no configured BigQuery client) -> unsupported,
+        # never runs cursor.execute and never constructs fallback bigquery.Client()
+        self._install_fake_bq(monkeypatch)
         fake_cursor = MagicMock()
-        fake_cursor._query_job = SimpleNamespace(total_bytes_processed=600_000_000)
         raw_conn = MagicMock(spec=["cursor"])
         raw_conn.cursor.return_value = fake_cursor
 
@@ -517,32 +546,50 @@ class TestBigQueryPreflight:
         ctx = MagicMock()
         ctx.__enter__.return_value = mock_conn
         ctx.__exit__.return_value = False
-
         mock_engine = MagicMock()
         mock_engine.dialect = SimpleNamespace(name="bigquery")
         mock_engine.connect.return_value = ctx
 
         backend = DirectBackend(dsn="bigquery://my-project/analytics", engine=mock_engine)
         est = await backend.estimate_query_cost("SELECT * FROM events LIMIT 100")
-        assert est.supported is True
-        assert est.estimated_bytes == 600_000_000
-        fake_cursor.execute.assert_called_once()
-        assert fake_cursor.execute.call_args.kwargs["job_config"].dry_run is True
+        assert est.supported is False
+        assert "BigQuery dry-run estimation unavailable" in est.diagnostic
+        fake_cursor.execute.assert_not_called()
 
-        # Unavailable client/cursor degrades gracefully
-        empty_conn = MagicMock()
-        empty_conn.connection = SimpleNamespace(dbapi_connection=SimpleNamespace())
-        ctx2 = MagicMock()
-        ctx2.__enter__.return_value = empty_conn
-        ctx2.__exit__.return_value = False
-        mock_engine2 = MagicMock()
-        mock_engine2.dialect = SimpleNamespace(name="bigquery")
-        mock_engine2.connect.return_value = ctx2
+        # 2. Explicit BackendAuthError from configured client propagates (never swallowed)
+        auth_client = MagicMock()
+        auth_client.query.side_effect = BackendAuthError("Access denied")
+        mock_conn_auth = MagicMock()
+        mock_conn_auth.connection = SimpleNamespace(
+            dbapi_connection=SimpleNamespace(_client=auth_client)
+        )
+        ctx_auth = MagicMock()
+        ctx_auth.__enter__.return_value = mock_conn_auth
+        ctx_auth.__exit__.return_value = False
+        mock_engine_auth = MagicMock()
+        mock_engine_auth.dialect = SimpleNamespace(name="bigquery")
+        mock_engine_auth.connect.return_value = ctx_auth
 
-        backend2 = DirectBackend(dsn="bigquery://my-project/analytics", engine=mock_engine2)
-        est2 = await backend2.estimate_query_cost("SELECT 1")
-        assert est2.supported is False
-        assert "BigQuery dry-run estimation unavailable" in est2.diagnostic
+        backend_auth = DirectBackend(
+            dsn="bigquery://my-project/analytics", engine=mock_engine_auth
+        )
+        with pytest.raises(BackendAuthError, match="Access denied"):
+            await backend_auth.estimate_query_cost("SELECT 1")
+
+        # 3. Failed QueryJobConfig constructor makes zero engine calls
+        def _bad_job_config(**_kwargs):
+            raise RuntimeError("bad QueryJobConfig")
+
+        self._install_fake_bq(monkeypatch, job_config_cls=_bad_job_config)
+        untouched_engine = MagicMock()
+        untouched_engine.dialect = SimpleNamespace(name="bigquery")
+        backend_bad_cfg = DirectBackend(
+            dsn="bigquery://my-project/analytics", engine=untouched_engine
+        )
+        est_bad = await backend_bad_cfg.estimate_query_cost("SELECT 1")
+        assert est_bad.supported is False
+        assert "QueryJobConfig" in est_bad.diagnostic
+        untouched_engine.connect.assert_not_called()
 
 
 class TestPreflightDegradationAndSafety:
@@ -933,3 +980,395 @@ class TestPreflightSurfacing:
         assert sqlite_payload["ok"] is True
         assert sqlite_payload["preflight"]["supported"] is False
         assert "SQLite EXPLAIN" in sqlite_payload["preflight"]["diagnostic"]
+
+
+class TestPreflightReviewRegressions:
+    @pytest.mark.asyncio
+    async def test_direct_estimator_rejects_unvalidated_and_non_select_sql(self):
+        mock_engine, mock_conn = _make_mock_sa_engine("trino", lambda _s: MagicMock())
+        backend = DirectBackend(dsn="trino://user@trino.local:8080/iceberg", engine=mock_engine)
+
+        for bad_sql in (
+            "ANALYZE SELECT 1",
+            "EXPLAIN ANALYZE SELECT 1",
+            "DELETE FROM orders",
+            "SELECT 1; DROP TABLE orders",
+            "SHOW TABLES",
+        ):
+            est = await backend.estimate_query_cost(bad_sql)
+            assert est.supported is False
+            assert est.diagnostic
+
+        mock_engine.connect.assert_not_called()
+        mock_conn.execute.assert_not_called()
+
+    def test_trino_scan_accounting_remote_source_and_scan_filter_project(self):
+        cfg = Config(preflight=PreflightConfig(block_bytes="1GB"))
+
+        # 1. TableScan (600 MB) + RemoteSource (600 MB) -> 600 MB, NOT 1.2 GB
+        plan_remote = {
+            "0": {
+                "name": "Output",
+                "estimates": [{"outputRowCount": 100.0, "outputSizeInBytes": 600_000_000.0}],
+                "children": [
+                    {
+                        "name": "RemoteSource",
+                        "estimates": [
+                            {"outputRowCount": 1_000_000.0, "outputSizeInBytes": 600_000_000.0}
+                        ],
+                        "children": [],
+                    }
+                ],
+            },
+            "1": {
+                "name": "TableScan",
+                "estimates": [
+                    {
+                        "outputRowCount": 1_000_000.0,
+                        "outputSizeInBytes": 600_000_000.0,
+                        "cpuCost": 600_000_000.0,
+                    }
+                ],
+                "children": [],
+            },
+        }
+        est_remote = parse_trino_explain_json(plan_remote)
+        assert est_remote.supported is True
+        assert est_remote.estimated_bytes == 600_000_000
+        _, blk_remote = evaluate_preflight_estimate(est_remote, cfg)
+        assert blk_remote is None
+
+        # 2. Combined ScanFilterProject JSON [scan=600MB, filter=500MB, project=400MB] -> 600 MB
+        plan_sfp_json = {
+            "0": {
+                "name": "ScanFilterProject",
+                "estimates": [
+                    {
+                        "outputRowCount": 2_000_000.0,
+                        "outputSizeInBytes": 600_000_000.0,
+                        "cpuCost": 600_000_000.0,
+                    },
+                    {
+                        "outputRowCount": 1_500_000.0,
+                        "outputSizeInBytes": 500_000_000.0,
+                        "cpuCost": 500_000_000.0,
+                    },
+                    {
+                        "outputRowCount": 1_000_000.0,
+                        "outputSizeInBytes": 400_000_000.0,
+                        "cpuCost": 400_000_000.0,
+                    },
+                ],
+                "children": [],
+            }
+        }
+        est_sfp_json = parse_trino_explain_json(plan_sfp_json)
+        assert est_sfp_json.supported is True
+        assert est_sfp_json.estimated_bytes == 600_000_000
+        assert est_sfp_json.estimated_rows == 2_000_000
+        _, blk_sfp_json = evaluate_preflight_estimate(est_sfp_json, cfg)
+        assert blk_sfp_json is None
+
+        # 3. Two ScanFilterProject nodes in text EXPLAIN (600 MB each) -> 1.2 GB, blocked at 1 GB
+        text_two_sfp = """
+Fragment 0 [SINGLE]
+    - Output[id] => [id:bigint]
+            Estimates: {rows: 100 (800B), cpu: 0, memory: 0B, network: 0B}
+        - InnerJoin => [id:bigint]
+                Estimates: {rows: 1000 (8kB), cpu: 10k, memory: 8kB, network: 0B}
+            - ScanFilterProject[table = iceberg:sales.orders] => [id:bigint]
+                    Estimates: {rows: 2000000 (600MB), cpu: 600M, memory: 0B, network: 0B}/{rows: 500000 (150MB), cpu: 150M, memory: 0B, network: 0B}/{rows: 500000 (150MB), cpu: 150M, memory: 0B, network: 0B}
+            - ScanFilterProject[table = iceberg:sales.items] => [id:bigint]
+                    Estimates: {rows: 3000000 (600MB), cpu: 600M, memory: 0B, network: 0B}
+                              /{rows: 1000000 (200MB), cpu: 200M, memory: 0B, network: 0B}
+"""
+        est_two_sfp = parse_trino_explain_text(text_two_sfp)
+        assert est_two_sfp.supported is True
+        assert est_two_sfp.estimated_bytes == 1_200_000_000
+        assert est_two_sfp.estimated_rows == 5_000_000
+        _, blk_two_sfp = evaluate_preflight_estimate(est_two_sfp, cfg)
+        assert blk_two_sfp is not None
+        assert "1.2 GB" in blk_two_sfp
+
+    def test_unknown_scan_stats_and_missing_threshold_diagnostics_across_interfaces(
+        self, tmp_path
+    ):
+        import asyncio
+
+        # 1. Trino plan with unknown scan stats + 100-byte Limit must NOT report 100-byte scan
+        unknown_scan_with_limit = {
+            "0": {
+                "name": "Limit",
+                "estimates": [
+                    {"outputRowCount": 100.0, "outputSizeInBytes": 100.0, "cpuCost": 100.0}
+                ],
+                "children": [
+                    {
+                        "name": "TableScan",
+                        "estimates": [
+                            {
+                                "outputRowCount": "NaN",
+                                "outputSizeInBytes": "NaN",
+                                "cpuCost": "NaN",
+                            }
+                        ],
+                        "children": [],
+                    }
+                ],
+            }
+        }
+        est_unk = parse_trino_explain_json(unknown_scan_with_limit)
+        assert est_unk.supported is False
+        assert est_unk.estimated_bytes is None
+        assert est_unk.estimated_rows is None
+
+        # 2. PostgreSQL with block_bytes configured surfaces missing-bytes diagnostic alongside summary
+        pg_est = PreflightEstimate(
+            supported=True,
+            engine="postgres",
+            estimated_rows=500,
+            estimated_cost=42.5,
+            summary="PostgreSQL EXPLAIN: ~500 rows, cost 42.50",
+        )
+        cfg = Config(
+            dialect="postgres",
+            dsn="postgresql://user@localhost/db",
+            knowledge_dir=str(tmp_path / "k_diag"),
+            preflight=PreflightConfig(block_bytes="1GB"),
+        )
+        mock_backend = AsyncMock(spec=ExecutionBackend)
+        mock_backend.__aenter__.return_value = mock_backend
+        mock_backend.__aexit__.return_value = False
+        mock_backend.estimate_query_cost.side_effect = lambda _sql: PreflightEstimate(
+            supported=pg_est.supported,
+            engine=pg_est.engine,
+            estimated_rows=pg_est.estimated_rows,
+            estimated_cost=pg_est.estimated_cost,
+            summary=pg_est.summary,
+        )
+        mock_backend.execute.return_value = BackendExecutionResult(
+            columns=["id"], rows=[[1]], row_count=1, execution_time_ms=2
+        )
+
+        # MCP run_query
+        server = create_server(cfg, backend=mock_backend)
+        mcp_text = _extract_mcp_text(
+            asyncio.run(server.call_tool("run_query", {"sql": "SELECT id FROM orders"}))
+        )
+        assert "Pre-flight estimate:" in mcp_text
+        assert "Pre-flight note:" in mcp_text
+        assert "estimated_bytes" in mcp_text
+
+        # CLI check (human + JSON) and CLI query
+        cfg_file = tmp_path / "pg_bytes.yaml"
+        cfg_file.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "postgres",
+                    "dsn": "postgresql://user@localhost/db",
+                    "knowledge_dir": str(tmp_path / "k_diag"),
+                    "preflight": {"block_bytes": "1GB"},
+                }
+            )
+        )
+        runner = CliRunner()
+        with patch("sqlkeeper.backends.create_backend", return_value=mock_backend):
+            chk_human = runner.invoke(
+                cli, ["--config", str(cfg_file), "check", "SELECT id FROM orders"]
+            )
+            chk_json = runner.invoke(
+                cli, ["--config", str(cfg_file), "check", "SELECT id FROM orders", "--json"]
+            )
+            qry_human = runner.invoke(
+                cli, ["--config", str(cfg_file), "query", "SELECT id FROM orders"]
+            )
+        assert chk_human.exit_code == 0, chk_human.output
+        assert "Pre-flight estimate:" in chk_human.output
+        assert "Pre-flight note:" in chk_human.output
+        assert "estimated_bytes" in chk_human.output
+
+        assert chk_json.exit_code == 0, chk_json.output
+        chk_payload = json.loads(chk_json.output)
+        assert "estimated_bytes" in chk_payload["preflight"]["diagnostic"]
+
+        assert qry_human.exit_code == 0, qry_human.output
+        assert "Pre-flight estimate:" in qry_human.output
+        assert "Pre-flight note:" in qry_human.output
+        assert "estimated_bytes" in qry_human.output
+
+    @pytest.mark.asyncio
+    async def test_trino_explain_timeout_cancels_and_does_not_retry(self):
+        import threading
+
+        calls: list[str] = []
+        cancelled = threading.Event()
+
+        class _SlowTrinoCursor:
+            def execute(self, sql: str):
+                calls.append(sql)
+                cancelled.wait(timeout=2.0)
+                raise RuntimeError("Query was cancelled")
+
+            def fetchall(self):
+                return []
+
+            def cancel(self):
+                cancelled.set()
+
+            def close(self):
+                pass
+
+        from sqlalchemy.engine import Connection
+
+        raw_conn = MagicMock()
+        raw_conn.cursor.return_value = _SlowTrinoCursor()
+        mock_conn = MagicMock(spec=Connection)
+        mock_conn.connection = SimpleNamespace(dbapi_connection=raw_conn)
+        ctx = MagicMock()
+        ctx.__enter__.return_value = mock_conn
+        ctx.__exit__.return_value = False
+        mock_engine = MagicMock()
+        mock_engine.dialect = SimpleNamespace(name="trino")
+        mock_engine.connect.return_value = ctx
+
+        backend = DirectBackend(
+            dsn="trino://user@trino.local:8080/iceberg",
+            engine=mock_engine,
+            query_timeout_seconds=0.05,
+        )
+        est = await backend.estimate_query_cost("SELECT * FROM sales.orders LIMIT 10")
+        assert est.supported is False
+        assert "timed out" in est.diagnostic.lower()
+        assert cancelled.is_set()
+        assert len(calls) == 1  # Never retried plain EXPLAIN after timeout
+
+    def test_cli_check_skips_unsupported_mcp_connect_and_preserves_json_on_bad_backend(
+        self, tmp_path
+    ):
+        runner = CliRunner()
+
+        # 1. Valid MCP proxy backend must NOT call connect() during check --preflight
+        mcp_cfg = tmp_path / "mcp.yaml"
+        mcp_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "postgres",
+                    "knowledge_dir": str(tmp_path / "k_mcp"),
+                    "backend": {"type": "mcp_proxy", "command": "nonexistent-mcp-server"},
+                    "preflight": {"enabled": True},
+                }
+            )
+        )
+        with patch.object(
+            McpProxyBackend,
+            "connect",
+            side_effect=AssertionError("connect() must not be called for unsupported backend"),
+        ):
+            res = runner.invoke(
+                cli,
+                ["--config", str(mcp_cfg), "check", "SELECT 1", "--json"],
+            )
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert payload["ok"] is True
+        assert payload["preflight"]["supported"] is False
+
+        # 2. Incomplete proxy config stays inside error boundary and emits valid JSON
+        bad_proxy_cfg = tmp_path / "bad_proxy.yaml"
+        bad_proxy_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "postgres",
+                    "knowledge_dir": str(tmp_path / "k_bad_proxy"),
+                    "backend": {"type": "mcp_proxy"},
+                    "preflight": {"enabled": True},
+                }
+            )
+        )
+        bad_res = runner.invoke(
+            cli,
+            ["--config", str(bad_proxy_cfg), "check", "SELECT 1", "--json"],
+        )
+        assert bad_res.exit_code == 0, bad_res.output
+        bad_payload = json.loads(bad_res.output)
+        assert bad_payload["ok"] is True
+        assert bad_payload["preflight"]["supported"] is False
+        assert "Pre-flight estimation failed" in bad_payload["preflight"]["diagnostic"]
+
+    def test_auth_classification_ignores_sql_text_and_cli_query_handles_auth_error(
+        self, tmp_path
+    ):
+        from sqlalchemy.exc import ProgrammingError
+
+        from sqlkeeper.backends.direct import _is_auth_failure
+
+        # Ordinary planner error whose SQL contains `SELECT 401` must NOT become BackendAuthError
+        planner_err = ProgrammingError(
+            "EXPLAIN (FORMAT JSON) SELECT 401 FROM missing_table",
+            {},
+            RuntimeError('relation "missing_table" does not exist'),
+        )
+        assert _is_auth_failure(planner_err) is False
+
+        # Structured pgcode 28P01 IS classified as auth failure
+        pg_auth_orig = RuntimeError("fatal error")
+        pg_auth_orig.pgcode = "28P01"  # type: ignore[attr-defined]
+        pg_auth_err = ProgrammingError("SELECT 1", {}, pg_auth_orig)
+        assert _is_auth_failure(pg_auth_err) is True
+
+        # sqlkeeper query handles BackendAuthError cleanly with exit 1 (no traceback)
+        cfg_file = tmp_path / "q_auth.yaml"
+        cfg_file.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "postgres",
+                    "dsn": "postgresql://user@localhost/db",
+                    "knowledge_dir": str(tmp_path / "k_qauth"),
+                    "preflight": {"block_rows": 1000},
+                }
+            )
+        )
+        mock_backend = AsyncMock(spec=ExecutionBackend)
+        mock_backend.__aenter__.return_value = mock_backend
+        mock_backend.__aexit__.return_value = False
+        mock_backend.estimate_query_cost.side_effect = BackendAuthError("401 Unauthorized")
+
+        runner = CliRunner()
+        with patch("sqlkeeper.backends.create_backend", return_value=mock_backend):
+            res = runner.invoke(cli, ["--config", str(cfg_file), "query", "SELECT 1"])
+        assert res.exit_code == 1
+        assert "Authentication Error:" in res.output
+        assert res.exception is None or isinstance(res.exception, SystemExit)
+
+    def test_yaml_preflight_aliases_normalized_before_env_and_duplicates_rejected(
+        self, tmp_path, monkeypatch
+    ):
+        # 1. Duplicate canonical aliases in YAML are rejected
+        dup_yaml = tmp_path / "dup.yaml"
+        dup_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "preflight": {
+                        "block_bytes": "10GB",
+                        "max_estimated_bytes_block": "20GB",
+                    }
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="Duplicate preflight config setting"):
+            load_config(str(dup_yaml))
+
+        # 2. Single YAML alias is cleanly overridden by env var
+        alias_yaml = tmp_path / "alias.yaml"
+        alias_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "preflight": {
+                        "max_estimated_bytes_block": "20GB",
+                    }
+                }
+            )
+        )
+        monkeypatch.setenv("SQLKEEPER_MAX_ESTIMATED_BYTES_BLOCK", "2GB")
+        cfg = load_config(str(alias_yaml))
+        assert cfg.preflight.block_bytes == 2_000_000_000

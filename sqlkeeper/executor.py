@@ -82,6 +82,9 @@ def evaluate_preflight_estimate(
     warnings: list[str] = []
     block_reasons: list[str] = []
 
+    missing_notes: list[str] = []
+    engine_label = estimate.engine or "this backend"
+
     if estimate.estimated_bytes is not None:
         est_b = estimate.estimated_bytes
         if pf.block_bytes is not None and est_b > pf.block_bytes:
@@ -94,6 +97,16 @@ def evaluate_preflight_estimate(
                 f"Estimated scan size {format_byte_size(est_b)} ({est_b:,} bytes) "
                 f"exceeds warn threshold {format_byte_size(pf.warn_bytes)} ({pf.warn_bytes:,} bytes)"
             )
+    elif pf.warn_bytes is not None or pf.block_bytes is not None:
+        configured = [
+            f"warn={format_byte_size(pf.warn_bytes)}" if pf.warn_bytes is not None else "",
+            f"block={format_byte_size(pf.block_bytes)}" if pf.block_bytes is not None else "",
+        ]
+        spec = ", ".join(p for p in configured if p)
+        missing_notes.append(
+            f"Configured bytes threshold ({spec}) could not be evaluated because "
+            f"{engine_label} did not report estimated_bytes."
+        )
 
     if estimate.estimated_rows is not None:
         est_r = estimate.estimated_rows
@@ -105,6 +118,16 @@ def evaluate_preflight_estimate(
             warnings.append(
                 f"Estimated rows {est_r:,} exceeds warn threshold {pf.warn_rows:,}"
             )
+    elif pf.warn_rows is not None or pf.block_rows is not None:
+        configured = [
+            f"warn={pf.warn_rows:,}" if pf.warn_rows is not None else "",
+            f"block={pf.block_rows:,}" if pf.block_rows is not None else "",
+        ]
+        spec = ", ".join(p for p in configured if p)
+        missing_notes.append(
+            f"Configured rows threshold ({spec}) could not be evaluated because "
+            f"{engine_label} did not report estimated_rows."
+        )
 
     if estimate.estimated_cost is not None:
         est_c = estimate.estimated_cost
@@ -116,6 +139,22 @@ def evaluate_preflight_estimate(
             warnings.append(
                 f"Estimated planner cost {est_c:,.2f} exceeds warn threshold {pf.warn_cost:,.2f}"
             )
+    elif pf.warn_cost is not None or pf.block_cost is not None:
+        configured = [
+            f"warn={pf.warn_cost:,.2f}" if pf.warn_cost is not None else "",
+            f"block={pf.block_cost:,.2f}" if pf.block_cost is not None else "",
+        ]
+        spec = ", ".join(p for p in configured if p)
+        missing_notes.append(
+            f"Configured cost threshold ({spec}) could not be evaluated because "
+            f"{engine_label} did not report estimated_cost."
+        )
+
+    if missing_notes:
+        existing = estimate.diagnostic.strip()
+        additions = [note for note in missing_notes if note not in existing]
+        if additions:
+            estimate.diagnostic = " ".join([existing, *additions]).strip()
 
     block_reason = (
         "Blocked by pre-flight cost guardrail: " + "; ".join(block_reasons)
