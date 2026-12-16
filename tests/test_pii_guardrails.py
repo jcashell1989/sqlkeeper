@@ -7756,3 +7756,133 @@ class TestCodexRound34PiiFixes:
         a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
         red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
         assert red_rows == [[None], [1]]
+
+
+class TestCodexRound35PiiFixes:
+    """Regression tests for Codex round-35 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r35_findings_1_and_2_commented_and_nested_arrays(self):
+        """Comments between ARRAY and '[' and nested arrays preserve distinct DuckDB names."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        cases = (
+            # Finding 1: block and line comments between ARRAY and '['
+            (
+                "SELECT c FROM ("
+                "  SELECT ARRAY/**/[] "
+                "  UNION ALL BY NAME "
+                "  SELECT [], email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT c FROM ("
+                "  SELECT ARRAY -- note\n [] "
+                "  UNION ALL BY NAME "
+                "  SELECT [], email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT c FROM ("
+                "  SELECT ARRAY/**/[1] "
+                "  UNION ALL BY NAME "
+                "  SELECT [1], email FROM users"
+                ") z(a, b, c)"
+            ),
+            # Finding 2: nested arrays and subscript-inside-array
+            (
+                "SELECT c FROM ("
+                "  SELECT ARRAY[[1]] "
+                "  UNION ALL BY NAME "
+                "  SELECT [[1]], email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT c FROM ("
+                "  SELECT ARRAY[[[1]]] "
+                "  UNION ALL BY NAME "
+                "  SELECT [[[1]]], email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT c FROM ("
+                "  SELECT ARRAY[[NULL][1]] "
+                "  UNION ALL BY NAME "
+                "  SELECT [[NULL][1]], email FROM users"
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r35_findings_3_and_4_array_vs_scalar_and_boolean_grouping_precision(self):
+        """Arrays do not match scalar aliases, and boolean grouping/negation mismatches stay safe."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        safe_cases = (
+            # Finding 3: array vs scalar alias
+            (
+                "SELECT b FROM ("
+                "  SELECT ARRAY[1] "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "(1)", email FROM users'
+                ") z(a, b, c)"
+            ),
+            # Finding 4: distinct boolean grouping
+            (
+                "SELECT b FROM ("
+                "  SELECT (NULL AND NULL) OR NULL "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "(NULL AND (NULL OR NULL))", email FROM users'
+                ") z(a, b, c)"
+            ),
+            # Finding 4: extra NOT in boolean alias
+            (
+                "SELECT b FROM ("
+                "  SELECT NULL AND NULL "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "(NULL AND (NOT NULL))", email FROM users'
+                ") z(a, b, c)"
+            ),
+            # Finding 4: NOT on different operand position
+            (
+                "SELECT b FROM ("
+                "  SELECT (NOT NULL) AND NULL "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "(NULL AND (NOT NULL))", email FROM users'
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in safe_cases:
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]

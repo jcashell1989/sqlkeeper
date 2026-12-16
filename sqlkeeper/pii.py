@@ -1093,6 +1093,7 @@ def _expr_column_and_literal_tokens(
     bool,
     bool,
     tuple[str, ...],
+    int,
 ]:
     """Return ordered ``(cols, nums, strs, bools, funcs, comp_ops, arith_ops, not_count, null_count, has_case, has_simple_case)``.
 
@@ -1188,6 +1189,7 @@ def _expr_column_and_literal_tokens(
     logic_ops: list[str] = []
     not_count = 0
     null_count = 0
+    array_ctor_count = 0
     has_case = bool(_ANY_CASE_ANYWHERE_RE.search(masked_no_nums))
     has_simple_case = bool(_SIMPLE_CASE_ANYWHERE_RE.search(masked_no_nums))
     seg_n = len(masked_no_nums)
@@ -1221,9 +1223,12 @@ def _expr_column_and_literal_tokens(
             and pos < seg_n
             and masked_no_nums[pos] == "["
         ):
+            array_ctor_count += 1
             continue
         if pos < seg_n and masked_no_nums[pos] == "(":
             func_tokens.append(tok)
+            if tok == "list_value":
+                array_ctor_count += 1
             continue
         if (
             pos < seg_n
@@ -1245,6 +1250,7 @@ def _expr_column_and_literal_tokens(
         has_case,
         has_simple_case,
         tuple(logic_ops),
+        array_ctor_count,
     )
 
 
@@ -1357,6 +1363,49 @@ def _comp_ops_valid_negation(
     return inverted > 0
 
 
+def _bool_grouping_shape(
+    text: str,
+    *,
+    ignore_leaf_not: bool = False,
+) -> Any | None:
+    """Return a flattened AND/OR/NOT grouping skeleton for ``text``, or None if unparseable."""
+    try:
+        parsed = sqlglot.parse_one(text, read="duckdb")
+    except Exception:
+        return None
+
+    def _shape(node: exp.Expression) -> Any:
+        while isinstance(node, exp.Paren) and node.this is not None:
+            node = node.this
+        if isinstance(node, (exp.And, exp.Or)):
+            op_cls = type(node)
+            parts: list[Any] = []
+
+            def _flatten(cur: exp.Expression) -> None:
+                while isinstance(cur, exp.Paren) and cur.this is not None:
+                    cur = cur.this
+                if isinstance(cur, op_cls):
+                    if cur.this is not None:
+                        _flatten(cur.this)
+                    if cur.expression is not None:
+                        _flatten(cur.expression)
+                else:
+                    parts.append(_shape(cur))
+
+            _flatten(node)
+            return (op_cls.__name__, tuple(parts))
+        if isinstance(node, exp.Not) and node.this is not None:
+            inner = node.this
+            while isinstance(inner, exp.Paren) and inner.this is not None:
+                inner = inner.this
+            if isinstance(inner, (exp.And, exp.Or, exp.Not)):
+                return ("Not", _shape(inner))
+            return "leaf" if ignore_leaf_not else ("Not", "leaf")
+        return "leaf"
+
+    return _shape(parsed)
+
+
 def _expr_alias_could_match(
     alias_key: str,
     expr_sql: str,
@@ -1380,6 +1429,7 @@ def _expr_alias_could_match(
         alias_has_case,
         _alias_has_simple_case,
         alias_logic_ops,
+        alias_array_ctors,
     ) = _expr_column_and_literal_tokens(alias_key)
     (
         expr_cols,
@@ -1394,6 +1444,7 @@ def _expr_alias_could_match(
         _expr_has_case,
         expr_has_simple_case,
         expr_logic_ops,
+        expr_array_ctors,
     ) = _expr_column_and_literal_tokens(expr_sql)
 
     f_alias = _leading_func_name(alias_key)
@@ -1422,6 +1473,9 @@ def _expr_alias_could_match(
         if not is_bounded_case:
             return False
 
+    if not is_bounded_case and alias_array_ctors != expr_array_ctors:
+        return False
+
     if not is_bounded_case and alias_logic_ops != expr_logic_ops:
         return False
 
@@ -1429,15 +1483,35 @@ def _expr_alias_could_match(
         f in ("like_escape", "ilike_escape", "not_like_escape", "not_ilike_escape")
         for f in (*alias_funcs, *expr_funcs)
     )
-    if not is_bounded_case and alias_comp_ops and expr_comp_ops:
+    if not is_bounded_case:
         if alias_not_count == expr_not_count:
-            if alias_comp_ops != expr_comp_ops:
+            if alias_comp_ops and expr_comp_ops and alias_comp_ops != expr_comp_ops:
                 return False
-        elif alias_comp_ops == expr_comp_ops and has_escape_not_diff:
-            pass
-        elif not _comp_ops_valid_negation(alias_comp_ops, expr_comp_ops):
-            # When NOT counts differ, every differing comparison operator must be an exact
-            # DuckDB negation pair (e.g. `~~*` <-> `!~~*`, NOT `~~*` <-> `!~~` or `~~*` <-> `~~*`).
+        elif has_escape_not_diff:
+            if (
+                alias_comp_ops
+                and expr_comp_ops
+                and alias_comp_ops != expr_comp_ops
+                and not _comp_ops_valid_negation(alias_comp_ops, expr_comp_ops)
+            ):
+                return False
+        elif not (
+            alias_comp_ops
+            and expr_comp_ops
+            and _comp_ops_valid_negation(alias_comp_ops, expr_comp_ops)
+        ):
+            # When NOT counts differ without ambiguous escape rewrites, every differing
+            # comparison operator must be an exact DuckDB negation pair (e.g. `~~*` <-> `!~~*`).
+            return False
+
+    if not is_bounded_case and (alias_logic_ops or expr_logic_ops):
+        ignore_leaf_not = bool(
+            has_escape_not_diff
+            or (alias_comp_ops and expr_comp_ops and alias_not_count != expr_not_count)
+        )
+        alias_shape = _bool_grouping_shape(alias_key, ignore_leaf_not=ignore_leaf_not)
+        expr_shape = _bool_grouping_shape(expr_sql, ignore_leaf_not=ignore_leaf_not)
+        if alias_shape is not None and expr_shape is not None and alias_shape != expr_shape:
             return False
 
     pow_bridge = False
@@ -1887,6 +1961,7 @@ def _node_source_span(node: exp.Expression) -> tuple[int | None, int | None]:
 
 
 _ARRAY_KW_RE = re.compile(r"\barray\s*\[", re.IGNORECASE)
+_ARRAY_WORD_RE = re.compile(r"\barray\b", re.IGNORECASE)
 
 
 def _is_array_keyword_syntax(
@@ -1897,25 +1972,40 @@ def _is_array_keyword_syntax(
     """Return True for ``ARRAY[...]``, False for ``[...]``, or None when ambiguous (e.g. ``ARRAY[NULL]``, ``ARRAY[]``)."""
     if not source_sql:
         return False
-    if not _ARRAY_KW_RE.search(source_sql):
+    if not _ARRAY_WORD_RE.search(source_sql):
         return False
     if not arr_node.expressions:
         return None
-    # Find the earliest element with a source token offset.
+    # Find the earliest descendant with a source token offset inside `arr_node.expressions`
+    # and count how many nested `exp.Array` ancestors wrap it inside `arr_node` (so `ARRAY[[1]]`
+    # skips the inner `[` of `[1]` and inspects the outer `[` of `ARRAY[[1]]`).
     elem_start: int | None = None
+    elem_node: exp.Expression | None = None
     for elem in arr_node.expressions:
-        s, _ = _node_source_span(elem)
-        if s is not None:
-            elem_start = s
-            break
-    if elem_start is None or elem_start <= 0 or elem_start > len(source_sql):
+        for sub in elem.walk():
+            s = (sub.meta or {}).get("start")
+            if isinstance(s, int) and (elem_start is None or s < elem_start):
+                elem_start = s
+                elem_node = sub
+    if elem_start is None or elem_node is None or elem_start <= 0 or elem_start > len(source_sql):
         return None
+    skip_enclosing_brackets = 0
+    prev_child: exp.Expression = elem_node
+    cur_parent = elem_node.parent
+    while cur_parent is not None and cur_parent is not arr_node:
+        if isinstance(cur_parent, exp.Array) or (
+            isinstance(cur_parent, exp.Bracket) and prev_child is not cur_parent.this
+        ):
+            skip_enclosing_brackets += 1
+        prev_child = cur_parent
+        cur_parent = cur_parent.parent
     try:
         from sqlglot.dialects.dialect import Dialect
         from sqlglot.tokens import TokenType
 
         tokens = Dialect.get_or_raise(dialect).tokenize(source_sql[:elem_start])
-        # Walk back to the enclosing `[` matching nested `()` / `[]`.
+        # Walk back to `arr_node`'s own opening `[`, skipping matched `[]` / `()` and
+        # `skip_enclosing_brackets` inner array opening brackets.
         bracket_depth = 0
         paren_depth = 0
         idx = len(tokens) - 1
@@ -1924,9 +2014,13 @@ def _is_array_keyword_syntax(
             if tt == TokenType.R_BRACKET:
                 bracket_depth += 1
             elif tt == TokenType.L_BRACKET:
-                if bracket_depth == 0 and paren_depth == 0:
-                    return idx > 0 and tokens[idx - 1].token_type == TokenType.ARRAY
-                bracket_depth -= 1
+                if bracket_depth > 0:
+                    bracket_depth -= 1
+                elif paren_depth == 0:
+                    if skip_enclosing_brackets > 0:
+                        skip_enclosing_brackets -= 1
+                    else:
+                        return idx > 0 and tokens[idx - 1].token_type == TokenType.ARRAY
             elif tt == TokenType.R_PAREN:
                 paren_depth += 1
             elif tt == TokenType.L_PAREN and paren_depth > 0:
