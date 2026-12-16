@@ -7,8 +7,10 @@ Knowledge lives as plain git-tracked markdown files in `.sqlkeeper/` (override w
 ```text
 .sqlkeeper/
 ├── _staging/      # Draft entries awaiting human approval (when require_approval: true)
+├── _sync/         # Optional remote sync manifest (atproto_state.json; never stores tokens)
 ├── _validation/   # Live/offline validation reports (report.md)
-└── domains/       # Active domain catalogs and tribal knowledge entries
+├── domains/       # Locally authored active domain catalogs and tribal knowledge entries
+└── remotes/       # Optional offline cache of pulled ATProto entries (partitioned by DID/space)
 ```
 
 `KnowledgeStore` sanitizes domains and slugs, validates `entry_type`, prevents same-day filename overwrites, and enforces strict path containment within `.sqlkeeper/` (and `.sqlkeeper/_staging/` for `approve` / `reject`).
@@ -105,3 +107,79 @@ sqlkeeper knowledge list --staged
 sqlkeeper knowledge approve <filename>   # or --all
 sqlkeeper knowledge reject <filename>
 ```
+
+## Pluggable Backends & Opt-In ATProto Sync
+
+Knowledge persistence is defined by the `KnowledgeBackend` protocol (`sqlkeeper/knowledge/backend.py`). The default backend is `LocalMarkdownBackend` (`KnowledgeStore`), keeping plain git-tracked markdown in `.sqlkeeper/` with zero external services or runtime dependencies.
+
+For portable personal knowledge across repositories or federated sharing of public/team dataset lore, you can opt in to `AtprotoKnowledgeBackend` (`sqlkeeper/knowledge/atproto.py`), which uses Python's standard library (`urllib.request`) and introduces no new mandatory runtime dependencies.
+
+### Configuration (Disabled by Default)
+
+Configure an `atproto:` (or `knowledge_backend:`) block in `sqlkeeper.yaml` and supply credentials **only** through environment variables:
+
+```yaml
+atproto:
+  enabled: true
+  # Public PDS or your own self-hosted PDS (only https:// and http:// are allowed)
+  pds_url: https://pds.example.org
+  did: did:plc:yourdidhere
+  handle: alice.example.org
+  # Restrict pulls strictly to trusted DIDs
+  allowed_dids:
+    - did:plc:yourdidhere
+    - did:plc:teammatedid
+  # Optional scope identifier for future ATProto Spaces partitioning
+  space: space:data-platform
+```
+
+Environment variables:
+
+- `SQLKEEPER_ATPROTO_PDS_URL` — Target PDS URL (`https://bsky.social`, `https://<host>.host.bsky.network`, or self-hosted PDS).
+- `SQLKEEPER_ATPROTO_DID` — Author/target DID (`did:plc:...` or `did:web:...`).
+- `SQLKEEPER_ATPROTO_HANDLE` — Login handle used with `com.atproto.server.createSession`.
+- `SQLKEEPER_ATPROTO_APP_PASSWORD` — App password for authenticated pushes. **Never** put literal passwords or session tokens in `sqlkeeper.yaml` (literal credentials in YAML are rejected at config load time; `${ENV_VAR}` placeholders or `SQLKEEPER_ATPROTO_APP_PASSWORD` are required).
+- `SQLKEEPER_ATPROTO_ALLOWED_DIDS` — Comma-, space-, or JSON-separated DID allowlist enforced on `pull`.
+- `SQLKEEPER_ATPROTO_SPACE` — Optional space identifier for scoping pushes and pulls.
+
+### Custom Lexicon (`dev.sqlkeeper.knowledge.entry`)
+
+Records follow the bundled ATProto Lexicon schema at [`sqlkeeper/knowledge/lexicons/dev.sqlkeeper.knowledge.entry.json`](../sqlkeeper/knowledge/lexicons/dev.sqlkeeper.knowledge.entry.json) (`dev.sqlkeeper.knowledge.entry`), encoding:
+
+- `type`, `domain`, `title`, `tables`, `aliases`, `partition_by`, `required_filters`, `table_rules`, `columns` (`#columnList` or `#tableColumnCatalog`)
+- `status`, `confidence`, `created`, `validated`, `deprecated`
+- `authority`, `space`, `body`, `contentHash`, and `updatedAt`
+
+### Sync-on-Demand CLI Commands
+
+```bash
+# Preview active local entries that would be published (offline, zero writes)
+sqlkeeper knowledge push --dry-run
+
+# Publish active entries from .sqlkeeper/domains/ to the configured PDS
+sqlkeeper knowledge push --yes
+
+# Pull records from allowlisted DIDs into the offline .sqlkeeper/remotes/ cache
+sqlkeeper knowledge pull --dry-run
+sqlkeeper knowledge pull
+
+# Bidirectional sync (pull then push), or scoped with --pull-only / --push-only / --space
+sqlkeeper knowledge sync --yes
+sqlkeeper knowledge sync --pull-only --did did:plc:teammatedid
+```
+
+### Offline Cache, Public PDS Warnings & Security Guards
+
+- **100% offline reads & guardrails:** `sqlkeeper check`, `KnowledgeStore.search()`, `get_table_rules()`, `get_known_tables()`, and MCP server reads operate exclusively on local markdown files under `.sqlkeeper/` (including cached entries under `.sqlkeeper/remotes/`). Live XRPC calls occur only when you run explicit `push`, `pull`, or `sync` commands.
+- **Public PDS warning & confirmation:** Standard ATProto repo records are **always publicly readable** on the network (even on custom PDS hosts or with `visibility: private` / `space` metadata until private ATProto Spaces storage exists). Publishing always displays a prominent warning and requires explicit confirmation (`--yes` / `--allow-public` or `allow_public_push: true` in CLI, and `allow_public=True` in direct Python calls). Dry runs work without confirmation and never create directories.
+- **`_staging/` drafts are never published to a public PDS:** Local drafts in `.sqlkeeper/_staging/` (and any entry with `status: staged`) are strictly excluded and refused from public PDS pushes.
+- **DID allowlists & untrusted input sanitization:** When `allowed_dids` is set, `pull` refuses non-allowlisted DIDs before contacting the network and verifies each record's AT-URI DID and `authority` field. Remote `domain`, `rkey`, `title`, `type`, `body`, and symlinks are strictly validated so untrusted records cannot traverse paths or inject frontmatter.
+
+### Authorities, Spaces & ATProto Spaces Roadmap
+
+Every backend is scoped by `KnowledgeScope(authority, space, visibility)` and records preserve optional `authority` and `space` metadata in both the lexicon and local cache layout (`.sqlkeeper/remotes/<did>/spaces/<space>/<domain>/...`).
+
+Today, standard ATProto PDS records are public and `_staging/` drafts remain local-only. Structuring configuration, cache partitioning, and the `dev.sqlkeeper.knowledge.entry` lexicon around `authority` and `space` allows **ATProto Spaces** to be layered in later for:
+
+1. **Private personal drafts:** Syncing `_staging/` entries across your own devices in a private personal Space without ever exposing drafts publicly.
+2. **Permissioned team/org knowledge bases:** Sharing internal warehouse rules, table guardrails, and domain catalogs inside access-controlled team Spaces without breaking existing config or lexicon schemas.

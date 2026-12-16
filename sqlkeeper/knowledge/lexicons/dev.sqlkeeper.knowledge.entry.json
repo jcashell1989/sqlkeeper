@@ -1,0 +1,251 @@
+{
+  "lexicon": 1,
+  "id": "dev.sqlkeeper.knowledge.entry",
+  "description": "A SQL tribal knowledge entry managed by sqlkeeper, structured with authority and optional ATProto Spaces scoping.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "A single sqlkeeper knowledge entry containing structured SQL guardrail metadata and markdown prose.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "type",
+          "domain",
+          "title",
+          "status",
+          "body",
+          "updatedAt"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Category of tribal knowledge entry.",
+            "knownValues": [
+              "term_mapping",
+              "join_pattern",
+              "query_template",
+              "gotcha",
+              "column_semantic",
+              "domain_catalog"
+            ],
+            "maxLength": 64
+          },
+          "domain": {
+            "type": "string",
+            "description": "Sanitized domain namespace (e.g. commerce, billing, growth).",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "title": {
+            "type": "string",
+            "description": "Human-readable entry title.",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "tables": {
+            "type": "array",
+            "description": "Referenced table names (unqualified, schema.table, or catalog.schema.table).",
+            "items": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "maxLength": 500
+          },
+          "aliases": {
+            "type": "array",
+            "description": "Business synonyms, acronyms, and alternate names for search retrieval.",
+            "items": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "maxLength": 200
+          },
+          "partition_by": {
+            "type": "array",
+            "description": "Entry-level partition columns (for single-table entries).",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "maxLength": 100
+          },
+          "required_filters": {
+            "type": "array",
+            "description": "Entry-level required filter columns (for single-table entries).",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "maxLength": 100
+          },
+          "table_rules": {
+            "type": "array",
+            "description": "Per-table guardrail rules scoped to individual tables.",
+            "items": {
+              "type": "ref",
+              "ref": "#tableRule"
+            },
+            "maxLength": 500
+          },
+          "columns": {
+            "type": "union",
+            "description": "Either a flat list of column names or a per-table column catalog.",
+            "refs": [
+              "#columnList",
+              "#tableColumnCatalog"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "Lifecycle status of the entry.",
+            "knownValues": [
+              "active",
+              "deprecated",
+              "staged"
+            ],
+            "maxLength": 32
+          },
+          "confidence": {
+            "type": "string",
+            "description": "Confidence level for the documented knowledge.",
+            "knownValues": [
+              "high",
+              "medium",
+              "low"
+            ],
+            "maxLength": 32
+          },
+          "created": {
+            "type": "string",
+            "description": "ISO date when the entry was created.",
+            "maxLength": 64
+          },
+          "validated": {
+            "type": "string",
+            "description": "ISO date when the entry was last validated.",
+            "maxLength": 64
+          },
+          "deprecated": {
+            "type": "string",
+            "description": "ISO date when the entry was deprecated.",
+            "maxLength": 64
+          },
+          "space": {
+            "type": "string",
+            "description": "Optional ATProto Space identifier or URI for permissioned team/org or private personal scopes.",
+            "maxLength": 256
+          },
+          "authority": {
+            "type": "string",
+            "description": "Authoritative DID owning this knowledge entry.",
+            "maxLength": 256
+          },
+          "body": {
+            "type": "string",
+            "description": "Markdown body content without YAML frontmatter or duplicated leading H1 heading.",
+            "maxLength": 100000
+          },
+          "contentHash": {
+            "type": "string",
+            "description": "SHA-256 hex digest of canonical entry metadata and markdown body.",
+            "maxLength": 128
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "datetime",
+            "description": "UTC RFC 3339 timestamp of the last record update.",
+            "maxLength": 64
+          }
+        }
+      }
+    },
+    "tableRule": {
+      "type": "object",
+      "description": "Per-table partition and required-filter guardrails.",
+      "required": [
+        "table"
+      ],
+      "properties": {
+        "table": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "partition_by": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "maxLength": 100
+        },
+        "required_filters": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "maxLength": 100
+        }
+      }
+    },
+    "columnList": {
+      "type": "object",
+      "description": "Flat list of column names associated with an entry.",
+      "required": [
+        "items"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "maxLength": 2000
+        }
+      }
+    },
+    "tableColumnEntry": {
+      "type": "object",
+      "description": "Columns belonging to a single table within a domain catalog.",
+      "required": [
+        "table",
+        "columns"
+      ],
+      "properties": {
+        "table": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "maxLength": 1000
+        }
+      }
+    },
+    "tableColumnCatalog": {
+      "type": "object",
+      "description": "Per-table column catalog for multi-table entries such as domain_catalog.",
+      "required": [
+        "tables"
+      ],
+      "properties": {
+        "tables": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#tableColumnEntry"
+          },
+          "maxLength": 500
+        }
+      }
+    }
+  }
+}
