@@ -67,14 +67,28 @@ def _table_seed_identifier(info: TableInfo) -> str:
 
 
 def _assert_no_symlink_components(path: Path, *, label: str) -> None:
-    """Reject symlinks on ``path`` or any non-system ancestor component."""
-    abs_path = Path(os.path.abspath(os.path.expanduser(str(path))))
-    # Walk from top-level down, skipping depth <= 2 system prefixes like /var or /tmp
-    for parent in reversed((abs_path, *abs_path.parents)):
-        if len(parent.parts) <= 2:
+    """Reject symlinks on any un-collapsed path component (including before ``..``)."""
+    raw = os.path.expanduser(str(path))
+    if not raw:
+        return
+    if os.path.isabs(raw):
+        p = Path(raw)
+        cur = Path(p.anchor)
+        segments = p.parts[1:]
+    else:
+        cur = Path.cwd()
+        # Check non-system components of cwd itself
+        for anc in reversed((cur, *cur.parents)):
+            if len(anc.parts) > 2 and anc.is_symlink():
+                raise ValueError(f"Refusing to write through symlinked {label}: {anc}")
+        segments = Path(raw).parts
+
+    for part in segments:
+        if part in ("", "."):
             continue
-        if parent.is_symlink():
-            raise ValueError(f"Refusing to write through symlinked {label}: {parent}")
+        cur = cur / part
+        if part != ".." and len(cur.parts) > 2 and cur.is_symlink():
+            raise ValueError(f"Refusing to write through symlinked {label}: {cur}")
 
 
 def _assert_safe_knowledge_domains_dir(knowledge_dir: str | Path) -> Path:
@@ -720,14 +734,16 @@ def _parse_dbt_yaml(
 ) -> list[tuple[str, dict[str, Any]]]:
     """Parse a dbt schema YAML file (models: / sources:) into (domain, model_dict) pairs."""
     try:
-        data = yaml.safe_load(yml_file.read_text())
-    except (yaml.YAMLError, ValueError) as exc:
+        raw_text = yml_file.read_text()
+    except OSError as exc:
+        logger.warning("Failed to read dbt YAML {}: {}", yml_file, exc)
+        return []
+    try:
+        data = yaml.safe_load(raw_text)
+    except Exception as exc:
         mark = getattr(exc, "problem_mark", None)
         loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
         logger.warning("Failed to parse dbt YAML {}{} ({})", yml_file, loc, type(exc).__name__)
-        return []
-    except OSError as exc:
-        logger.warning("Failed to read dbt YAML {}: {}", yml_file, exc)
         return []
 
     if not isinstance(data, dict):
@@ -915,10 +931,13 @@ def _parse_sqlmesh_model(
 _MANAGED_COL_ROW_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|")
 
 
-def _extract_managed_section_columns(
+_SEEDED_COLS_META_RE = re.compile(r"<!--\s*sqlkeeper:seeded_columns:(\{.*?\})\s*-->")
+
+
+def _extract_previously_seeded_columns(
     body: str, start_marker: str, end_marker: str
 ) -> dict[str, set[str]]:
-    """Extract table -> column names currently rendered inside a managed seeder section."""
+    """Read the previously seeded columns metadata recorded inside a managed section."""
     pattern = re.compile(
         rf"{re.escape(start_marker)}(.*?){re.escape(end_marker)}",
         re.DOTALL,
@@ -926,17 +945,28 @@ def _extract_managed_section_columns(
     match = pattern.search(body)
     if not match:
         return {}
+    section_text = match.group(1)
+    meta_match = _SEEDED_COLS_META_RE.search(section_text)
+    if meta_match:
+        try:
+            loaded = json.loads(meta_match.group(1))
+            if isinstance(loaded, dict):
+                return {
+                    str(tbl): {str(c) for c in cols if isinstance(c, str)}
+                    for tbl, cols in loaded.items()
+                    if isinstance(cols, list)
+                }
+        except (json.JSONDecodeError, TypeError):
+            pass
+    # Fallback for legacy catalogs seeded before metadata comment existed
     cols_by_table: dict[str, set[str]] = {}
     current_table: str | None = None
-    for line in match.group(1).splitlines():
+    for line in section_text.splitlines():
         stripped = line.strip()
         heading = _DB_SUBSECTION_HEADING_RE.match(stripped)
         if heading:
             current_table = heading.group(1).strip()
             cols_by_table.setdefault(current_table, set())
-            continue
-        if stripped.startswith("## "):
-            current_table = None
             continue
         if current_table is not None:
             col_match = _MANAGED_COL_ROW_RE.match(stripped)
@@ -964,7 +994,14 @@ def _upsert_domain_catalog(
     _ensure_within(filepath, knowledge_path)
     start_marker = _SECTION_START_TMPL.format(name=section_name)
     end_marker = _SECTION_END_TMPL.format(name=section_name)
-    wrapped_section = f"{start_marker}\n{section_markdown.strip()}\n{end_marker}"
+    seeded_cols_payload = {
+        tbl: list(dict.fromkeys(columns_by_table.get(tbl) or []))
+        for tbl in dict.fromkeys([*tables, *columns_by_table.keys()])
+    }
+    meta_comment = (
+        f"<!-- sqlkeeper:seeded_columns:{json.dumps(seeded_cols_payload, sort_keys=True, separators=(',', ':'))} -->"
+    )
+    wrapped_section = f"{start_marker}\n{section_markdown.strip()}\n{meta_comment}\n{end_marker}"
 
     if filepath.exists():
         existing_text = filepath.read_text()
@@ -978,7 +1015,7 @@ def _upsert_domain_catalog(
     merged_tables = list(
         dict.fromkeys([*_as_list(existing_fm.get("tables")), *tables])
     )
-    previously_seeded_cols = _extract_managed_section_columns(
+    previously_seeded_cols = _extract_previously_seeded_columns(
         existing_body, start_marker, end_marker
     )
     existing_cols = existing_fm.get("columns")
@@ -994,7 +1031,7 @@ def _upsert_domain_catalog(
         combined = list(dict.fromkeys([*cols, *manual_cols]))
         if combined:
             merged_cols[tbl] = combined
-        elif tbl in prev_generated or prev_generated:
+        elif prev_generated:
             merged_cols.pop(tbl, None)
 
     existing_rules = existing_fm.get("table_rules")

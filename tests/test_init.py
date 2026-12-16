@@ -657,3 +657,115 @@ class TestSqlkeeperInitExistingProject:
         assert res_tricky.exit_code == 0, res_tricky.output
         assert "[demo]" in res_tricky.output
         assert shlex.quote(str(tmp_path / "my ddl dir")) in res_tricky.output
+
+    def test_round4_regressions_dotdot_symlink_bool_tag_double_hash_and_sqlmesh_columns(
+        self, tmp_path, monkeypatch
+    ):
+        runner = CliRunner()
+        outside = tmp_path / "outside_r4"
+        outside.mkdir()
+        outside_sibling = tmp_path / "outside_r4_kb"
+
+        # 1. `link/../kb` symlink traversal rejected in both `init` and `knowledge seed`,
+        #    and YAML `repo_root` pointing through a symlink is rejected too
+        proj_dotdot = tmp_path / "proj_dotdot_sym"
+        (proj_dotdot / "schema" / "sales").mkdir(parents=True)
+        (proj_dotdot / "schema" / "sales" / "orders.sql").write_text(
+            "CREATE TABLE sales.orders (id INT);"
+        )
+        (proj_dotdot / "link").symlink_to(outside)
+        tricky_env_kdir = f"{proj_dotdot / 'link'}/../outside_r4_kb"
+        monkeypatch.setenv("SQLKEEPER_KNOWLEDGE_DIR", tricky_env_kdir)
+        res_init_dd = runner.invoke(cli, ["init", str(proj_dotdot)])
+        res_seed_dd = runner.invoke(
+            cli, ["--config", str(proj_dotdot / "sqlkeeper.yaml"), "knowledge", "seed"]
+        )
+        monkeypatch.delenv("SQLKEEPER_KNOWLEDGE_DIR", raising=False)
+        assert res_init_dd.exit_code == 1
+        assert res_seed_dd.exit_code == 1
+        assert not outside_sibling.exists()
+
+        proj_rr = tmp_path / "proj_repo_root_sym"
+        proj_rr.mkdir()
+        (proj_rr / "rr_link").symlink_to(outside)
+        (proj_rr / "sqlkeeper.yaml").write_text(f"repo_root: {proj_rr / 'rr_link'}\n")
+        res_rr = runner.invoke(cli, ["init", str(proj_rr)])
+        assert res_rr.exit_code == 1
+        assert "symlink" in res_rr.output.lower()
+        assert list(outside.iterdir()) == []
+
+        # 2. Invalid !!bool scalar (PyYAML KeyError) does not leak secret in config or dbt YAML
+        proj_bool_cfg = tmp_path / "proj_bool_cfg"
+        proj_bool_cfg.mkdir()
+        (proj_bool_cfg / "sqlkeeper.yaml").write_text(
+            "require_approval: !!bool secret_bool_val_666\n"
+        )
+        res_bool_cfg = runner.invoke(cli, ["init", str(proj_bool_cfg)])
+        assert res_bool_cfg.exit_code == 1
+        assert "secret_bool_val_666" not in res_bool_cfg.output
+
+        proj_bool_dbt = tmp_path / "proj_bool_dbt"
+        (proj_bool_dbt / "dbt" / "models").mkdir(parents=True)
+        (proj_bool_dbt / "dbt" / "dbt_project.yml").write_text("name: demo\n")
+        (proj_bool_dbt / "dbt" / "models" / "m.yml").write_text(
+            "models:\n  - name: !!bool dbt_secret_bool_555\n"
+        )
+        res_bool_dbt = runner.invoke(cli, ["init", str(proj_bool_dbt)])
+        assert res_bool_dbt.exit_code == 0, res_bool_dbt.output
+        assert "dbt_secret_bool_555" not in res_bool_dbt.output
+
+        # 3. COMMENT '## Orders' and SQLMesh model column renames/removals never leave stale columns
+        proj_h2 = tmp_path / "proj_h2_sqlmesh"
+        (proj_h2 / "schema" / "sales").mkdir(parents=True)
+        (proj_h2 / "sqlmesh" / "models" / "finance").mkdir(parents=True)
+        ddl = proj_h2 / "schema" / "sales" / "orders.sql"
+        ddl.write_text(
+            "CREATE TABLE sales.orders (order_id BIGINT, old_col TEXT) COMMENT '## Orders';"
+        )
+        sm = proj_h2 / "sqlmesh" / "models" / "finance" / "m.sql"
+        sm.write_text(
+            "MODEL (\n"
+            "  name finance.metrics,\n"
+            "  kind FULL,\n"
+            "  columns (\n"
+            "    id BIGINT,\n"
+            "    old_metric DOUBLE\n"
+            "  )\n"
+            ");\n"
+            "SELECT 1 AS id, 2.0 AS old_metric"
+        )
+        assert runner.invoke(cli, ["init", str(proj_h2)]).exit_code == 0
+
+        ddl.write_text(
+            "CREATE TABLE sales.orders (order_id BIGINT, new_col TEXT) COMMENT '## Orders';"
+        )
+        sm.write_text(
+            "MODEL (\n"
+            "  name finance.metrics,\n"
+            "  kind FULL,\n"
+            "  columns (\n"
+            "    id BIGINT,\n"
+            "    new_metric DOUBLE\n"
+            "  )\n"
+            ");\n"
+            "SELECT 1 AS id, 2.0 AS new_metric"
+        )
+        assert runner.invoke(cli, ["init", str(proj_h2), "--seed"]).exit_code == 0
+
+        sales_fm = yaml.safe_load(
+            (proj_h2 / ".sqlkeeper" / "domains" / "sales.md").read_text().split("---", 2)[1]
+        )
+        assert sales_fm["columns"]["sales.orders"] == ["order_id", "new_col"]
+
+        fin_fm = yaml.safe_load(
+            (proj_h2 / ".sqlkeeper" / "domains" / "finance.md").read_text().split("---", 2)[1]
+        )
+        assert fin_fm["columns"]["finance.metrics"] == ["id", "new_metric"]
+
+        # Removing all SQLMesh declared columns clears generated columns cleanly
+        sm.write_text("MODEL (name finance.metrics, kind FULL);\nSELECT 1 AS id")
+        assert runner.invoke(cli, ["init", str(proj_h2), "--seed"]).exit_code == 0
+        fin_fm2 = yaml.safe_load(
+            (proj_h2 / ".sqlkeeper" / "domains" / "finance.md").read_text().split("---", 2)[1]
+        )
+        assert "finance.metrics" not in (fin_fm2.get("columns") or {})

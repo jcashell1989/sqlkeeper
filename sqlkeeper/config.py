@@ -378,13 +378,15 @@ def _load_yaml_dict(path: Path) -> dict[str, Any]:
     """Load a YAML mapping from ``path`` without leaking source snippets or tokens on errors."""
     try:
         raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Cannot read config file {path}: {exc}") from exc
+
+    try:
         loaded = yaml.safe_load(raw)
-    except (yaml.YAMLError, ValueError) as exc:
+    except Exception as exc:
         mark = getattr(exc, "problem_mark", None)
         loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
         raise ValueError(f"Invalid YAML syntax in {path}{loc} ({type(exc).__name__})") from None
-    except OSError as exc:
-        raise ValueError(f"Cannot read config file {path}: {exc}") from exc
 
     if loaded is None:
         return {}
@@ -411,8 +413,8 @@ def load_config(config_path: str | None = None) -> Config:
             data = _load_yaml_dict(resolved_config_file)
             data.setdefault("repo_root", str(resolved_config_file.parent))
 
-    # Resolve relative knowledge_dir from YAML against the config file's directory
-    # without calling Path.resolve() so downstream symlink guards still see symlink components.
+    # Join relative knowledge_dir from YAML against the config file's directory
+    # without collapsing `..` or following symlinks so downstream symlink guards see every segment.
     if (
         resolved_config_file is not None
         and isinstance(data.get("knowledge_dir"), str)
@@ -420,11 +422,11 @@ def load_config(config_path: str | None = None) -> Config:
     ):
         yaml_kdir = Path(data["knowledge_dir"].strip()).expanduser()
         if not yaml_kdir.is_absolute():
-            data["knowledge_dir"] = os.path.normpath(
-                str(resolved_config_file.parent / yaml_kdir)
+            data["knowledge_dir"] = os.path.join(
+                str(resolved_config_file.parent), str(yaml_kdir)
             )
         else:
-            data["knowledge_dir"] = os.path.normpath(str(yaml_kdir))
+            data["knowledge_dir"] = str(yaml_kdir)
 
     # Normalize optional top-level mcp_proxy alias into backend
     backend_data: dict[str, Any] = {}

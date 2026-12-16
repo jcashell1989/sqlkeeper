@@ -387,7 +387,7 @@ def _assert_no_symlink_under(base: Path, target: Path, *, label: str) -> None:
 
 
 def _resolve_raw_knowledge_dir(project_root: Path, raw_yaml_cfg: dict) -> Path:
-    """Compute the un-resolved knowledge_dir path honoring SQLKEEPER_KNOWLEDGE_DIR > YAML > default."""
+    """Compute the un-resolved knowledge_dir path honoring SQLKEEPER_KNOWLEDGE_DIR > YAML > repo_root > default."""
     env_kdir = os.environ.get("SQLKEEPER_KNOWLEDGE_DIR")
     if env_kdir is not None and env_kdir.strip():
         return Path(env_kdir.strip()).expanduser()
@@ -399,7 +399,18 @@ def _resolve_raw_knowledge_dir(project_root: Path, raw_yaml_cfg: dict) -> Path:
             )
         if yaml_kdir.strip():
             candidate = Path(yaml_kdir.strip()).expanduser()
-            return candidate if candidate.is_absolute() else (project_root / candidate)
+            return candidate if candidate.is_absolute() else Path(os.path.join(str(project_root), str(candidate)))
+    yaml_repo_root = raw_yaml_cfg.get("repo_root")
+    if yaml_repo_root is not None:
+        if not isinstance(yaml_repo_root, str):
+            raise TypeError(
+                f"repo_root in sqlkeeper.yaml must be a string (got {type(yaml_repo_root).__name__})."
+            )
+        if yaml_repo_root.strip():
+            base = Path(yaml_repo_root.strip()).expanduser()
+            if not base.is_absolute():
+                base = Path(os.path.join(str(project_root), str(base)))
+            return base / DEFAULT_KNOWLEDGE_DIRNAME
     return project_root / DEFAULT_KNOWLEDGE_DIRNAME
 
 
