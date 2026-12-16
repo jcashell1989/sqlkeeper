@@ -171,6 +171,7 @@ def create_server(
         try:
             yield {"config": cfg, "store": store, "backend": state["backend"]}
         finally:
+            store.close()
             if state["backend"] is not None and state["owns_backend"]:
                 try:
                     await state["backend"].close()
@@ -777,7 +778,7 @@ def create_server(
                     table_rules=table_rules,
                     columns=columns,
                 )
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 return f"**Error:** {exc}"
             return (
                 f"Learning staged at `{filepath}` for human review. "
@@ -827,7 +828,7 @@ def create_server(
                     table_rules=table_rules,
                     columns=columns,
                 )
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 return f"**Error:** {exc}"
             return f"Saved active learning at `{filepath}`."
 

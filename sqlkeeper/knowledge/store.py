@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import sqlite3
 import threading
@@ -112,11 +113,36 @@ def _as_str_list(value: Any) -> list[str]:
     return []
 
 
-def _normalize_aliases(value: Any) -> list[str]:
-    """Normalize optional alias strings, trimming whitespace and deduplicating."""
+def _normalize_aliases(value: Any, *, strict: bool = False) -> list[str]:
+    """Normalize optional alias strings, trimming whitespace and deduplicating.
+
+    When ``strict=True``, rejects non-string values with ``ValueError`` (matching
+    MCP tool schemas) while skipping blank/whitespace-only string entries.
+    """
+    if value is None:
+        return []
+    raw_items: list[str]
+    if strict:
+        if isinstance(value, str):
+            raw_items = [value]
+        elif isinstance(value, (list, tuple, set)):
+            raw_items = []
+            for item in value:
+                if not isinstance(item, str):
+                    raise TypeError(
+                        f"aliases must be a list of strings (got {type(item).__name__})."
+                    )
+                raw_items.append(item)
+        else:
+            raise TypeError(
+                f"aliases must be a list of strings (got {type(value).__name__})."
+            )
+    else:
+        raw_items = _as_str_list(value)
+
     cleaned: list[str] = []
     seen: set[str] = set()
-    for item in _as_str_list(value):
+    for item in raw_items:
         text = item.strip()
         key = text.lower()
         if text and key not in seen:
@@ -320,6 +346,7 @@ class KnowledgeStore:
         )
         self._indexed_files: dict[str, tuple[int, int, int, int]] = {}
         self._entries_by_path: dict[str, KnowledgeEntry] = {}
+        self._rowids_by_path: dict[str, int] = {}
         self._init_fts_schema()
 
     def _init_fts_schema(self) -> None:
@@ -346,6 +373,7 @@ class KnowledgeStore:
             self._fts_conn = sqlite3.connect(":memory:", check_same_thread=False)
             self._indexed_files.clear()
             self._entries_by_path.clear()
+            self._rowids_by_path.clear()
             self._fts_conn.execute(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
@@ -371,6 +399,7 @@ class KnowledgeStore:
                 self._fts_conn = None
             self._indexed_files.clear()
             self._entries_by_path.clear()
+            self._rowids_by_path.clear()
 
     def __del__(self) -> None:
         try:
@@ -378,10 +407,20 @@ class KnowledgeStore:
         except Exception:
             pass
 
+    def _delete_fts_row(self, conn: sqlite3.Connection, path: str) -> bool:
+        rowid = self._rowids_by_path.pop(path, None)
+        if rowid is None:
+            return False
+        conn.execute("DELETE FROM knowledge_fts WHERE rowid = ?", (rowid,))
+        return True
+
     def _invalidate_path(self, filepath: str | Path) -> None:
         resolved = str(Path(filepath).resolve())
         with self._fts_lock:
             self._indexed_files.pop(resolved, None)
+            self._entries_by_path.pop(resolved, None)
+            if self._fts_conn is not None and self._delete_fts_row(self._fts_conn, resolved):
+                self._fts_conn.commit()
 
     def _sync_fts_index(self) -> None:
         """Synchronize the in-memory FTS5 index with active markdown files on disk."""
@@ -411,41 +450,50 @@ class KnowledgeStore:
                 )
 
             dirty = False
-            removed = set(self._indexed_files.keys()) - set(disk_fingerprints.keys())
+            tracked_paths = (
+                set(self._indexed_files.keys())
+                | set(self._entries_by_path.keys())
+                | set(self._rowids_by_path.keys())
+            )
+            removed = tracked_paths - set(disk_fingerprints.keys())
             for path in removed:
-                conn.execute("DELETE FROM knowledge_fts WHERE filepath = ?", (path,))
+                if self._delete_fts_row(conn, path):
+                    dirty = True
                 self._indexed_files.pop(path, None)
                 self._entries_by_path.pop(path, None)
-                dirty = True
 
             for path, fingerprint in disk_fingerprints.items():
                 if self._indexed_files.get(path) == fingerprint:
                     continue
-                conn.execute("DELETE FROM knowledge_fts WHERE filepath = ?", (path,))
-                dirty = True
+                if self._delete_fts_row(conn, path):
+                    dirty = True
                 try:
                     entry = _parse_md(path)
                 except Exception:
+                    # Do not cache failed reads so transient I/O errors recover on next sync.
                     self._entries_by_path.pop(path, None)
-                    self._indexed_files[path] = fingerprint
+                    self._indexed_files.pop(path, None)
                     continue
 
                 if entry.status == "active" and not entry.is_staged:
-                    conn.execute(
+                    cursor = conn.execute(
                         "INSERT INTO knowledge_fts "
                         "(filepath, tables, aliases, title, domain, columns, body) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (
                             path,
                             _flatten_tables_text(entry),
-                            " ".join(entry.aliases),
+                            _join_fts_values(entry.aliases),
                             entry.title,
                             entry.domain,
                             _flatten_columns_text(entry.columns),
                             entry.body,
                         ),
                     )
+                    assert cursor.lastrowid is not None
+                    self._rowids_by_path[path] = int(cursor.lastrowid)
                     self._entries_by_path[path] = entry
+                    dirty = True
                 else:
                     self._entries_by_path.pop(path, None)
 
@@ -508,7 +556,15 @@ class KnowledgeStore:
                 )
 
         results.sort(key=lambda item: (-item[0], item[1], item[2]))
-        return [item[3] for item in results]
+        return [
+            KnowledgeEntry(
+                filepath=item[3].filepath,
+                title=item[3].title,
+                body=item[3].body,
+                metadata=copy.deepcopy(item[3].metadata),
+            )
+            for item in results
+        ]
 
     def get(
         self,
@@ -586,6 +642,7 @@ class KnowledgeStore:
         valid_type = _validate_entry_type(entry_type)
         safe_domain = _sanitize_domain(domain)
         slug = _slugify_title(title)
+        norm_aliases = _normalize_aliases(aliases, strict=True)
         norm_table_rules = _normalize_table_rules(table_rules, strict=True)
         effective_tables = _merge_tables(tables, norm_table_rules)
         _validate_guardrail_scoping(
@@ -605,7 +662,7 @@ class KnowledgeStore:
             status="active",
             confidence=confidence,
             tables=effective_tables,
-            aliases=aliases,
+            aliases=norm_aliases,
             partition_by=partition_by,
             required_filters=required_filters,
             table_rules=norm_table_rules,
@@ -635,6 +692,7 @@ class KnowledgeStore:
         valid_type = _validate_entry_type(entry_type)
         safe_domain = _sanitize_domain(domain)
         slug = _slugify_title(title)
+        norm_aliases = _normalize_aliases(aliases, strict=True)
         norm_table_rules = _normalize_table_rules(table_rules, strict=True)
         effective_tables = _merge_tables(tables, norm_table_rules)
         _validate_guardrail_scoping(
@@ -656,7 +714,7 @@ class KnowledgeStore:
             status="staged",
             confidence=confidence,
             tables=effective_tables,
-            aliases=aliases,
+            aliases=norm_aliases,
             partition_by=partition_by,
             required_filters=required_filters,
             table_rules=norm_table_rules,
@@ -816,6 +874,19 @@ class KnowledgeStore:
         return entries
 
 
+_FTS_VALUE_BOUNDARY_TOKEN = "xsksep9q7z"
+
+
+def _join_fts_values(values: list[str]) -> str:
+    """Join distinct metadata values with a boundary token so FTS phrases never cross values."""
+    cleaned = [v.strip() for v in values if v and v.strip()]
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return cleaned[0]
+    return f" {_FTS_VALUE_BOUNDARY_TOKEN} ".join(cleaned)
+
+
 def _flatten_tables_text(entry: KnowledgeEntry) -> str:
     """Flatten table names from entry.tables and entry.table_rules for FTS indexing."""
     names: list[str] = []
@@ -826,11 +897,11 @@ def _flatten_tables_text(entry: KnowledgeEntry) -> str:
         if cleaned and key not in seen:
             seen.add(key)
             names.append(cleaned)
-    return " ".join(names)
+    return _join_fts_values(names)
 
 
 def _flatten_columns_text(columns: Any) -> str:
-    """Flatten list or per-table dict column metadata into space-separated text."""
+    """Flatten list or per-table dict column metadata with value boundaries."""
     parts: list[str] = []
     if isinstance(columns, list):
         parts.extend(str(col).strip() for col in columns if str(col).strip())
@@ -842,7 +913,7 @@ def _flatten_columns_text(columns: Any) -> str:
                 parts.append(tbl_cols.strip())
     elif isinstance(columns, str) and columns.strip():
         parts.append(columns.strip())
-    return " ".join(parts)
+    return _join_fts_values(parts)
 
 
 def _build_fts_query(query: str) -> str | None:
@@ -861,7 +932,9 @@ def _build_fts_query(query: str) -> str | None:
     seen_phrases: set[str] = set()
 
     def _collect_phrase(match: re.Match[str]) -> str:
-        words = _FTS_WORD_RE.findall(match.group(1))
+        words = [
+            w for w in _FTS_WORD_RE.findall(match.group(1)) if w.lower() != _FTS_VALUE_BOUNDARY_TOKEN
+        ]
         if words:
             clause = '"' + " ".join(words) + '"'
             key = clause.lower()
@@ -875,7 +948,9 @@ def _build_fts_query(query: str) -> str | None:
     terms: list[str] = []
     seen_terms: set[str] = set()
     for part in _UNQUOTED_PART_RE.findall(remainder):
-        words = _FTS_WORD_RE.findall(part)
+        words = [
+            w for w in _FTS_WORD_RE.findall(part) if w.lower() != _FTS_VALUE_BOUNDARY_TOKEN
+        ]
         if not words:
             continue
         clause = '"' + " ".join(words) + '"'
@@ -1036,22 +1111,34 @@ def _render_md(frontmatter: dict[str, Any], title: str, body: str) -> str:
     )
 
 
+def _split_frontmatter_lines(text: str) -> tuple[str | None, str]:
+    """Split YAML frontmatter bounded by standalone ``---`` lines from Markdown body."""
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return None, text
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            fm_text = "".join(lines[1:idx])
+            body_text = "".join(lines[idx + 1 :])
+            return fm_text, body_text
+    return None, text
+
+
 def _parse_md(filepath: str) -> KnowledgeEntry:
     """Parse a markdown file with optional YAML frontmatter."""
     text = Path(filepath).read_text()
     metadata: dict[str, Any] = {}
     body = text
 
-    if text.startswith("---"):
-        parts = text.split("---", 2)
-        if len(parts) >= 3:
-            try:
-                loaded = yaml.safe_load(parts[1])
-                if isinstance(loaded, dict):
-                    metadata = loaded
-            except yaml.YAMLError:
-                pass
-            body = parts[2].strip()
+    fm_text, body_text = _split_frontmatter_lines(text)
+    if fm_text is not None:
+        try:
+            loaded = yaml.safe_load(fm_text)
+            if isinstance(loaded, dict):
+                metadata = loaded
+        except yaml.YAMLError:
+            pass
+        body = body_text.strip()
 
     title = ""
     for line in body.split("\n"):

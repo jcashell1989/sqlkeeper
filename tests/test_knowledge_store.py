@@ -695,3 +695,155 @@ class TestAliasesAndFts5Search:
         assert store.search("^orders")[0].title == "Foo-Bar Pipeline"
         assert store.search("*** --- ... \"\" () :") == []
         assert store.search('"""') == []
+
+    def test_deprecate_then_delete_and_update_then_move_to_staging_evict_from_search(
+        self, store
+    ):
+        p1 = Path(
+            store.save_active(
+                "term_mapping",
+                "finance",
+                "Temporary Metric",
+                "Tracks quarterly bookings.",
+                tables=["finance.bookings"],
+                aliases=["QBK"],
+            )
+        )
+        p2 = Path(
+            store.save_active(
+                "gotcha",
+                "finance",
+                "Movable Rule",
+                "Tracks pipeline stage drift.",
+                tables=["finance.pipeline"],
+                aliases=["PIPE_DRIFT"],
+            )
+        )
+        # Prime the index
+        assert len(store.search("QBK")) == 1
+        assert len(store.search("PIPE_DRIFT")) == 1
+
+        # deprecate() followed by deletion before next search must evict completely
+        store.deprecate("Temporary Metric")
+        p1.unlink()
+        assert store.search("QBK") == []
+        assert store.search("Temporary Metric") == []
+
+        # update_entry() followed by moving into _staging/ before next search must evict completely
+        store.update_entry("Movable Rule", "Updated text before move.")
+        staged_dest = store.staging_dir / p2.name
+        p2.rename(staged_dest)
+        assert store.search("PIPE_DRIFT") == []
+        assert store.search("Movable Rule") == []
+
+    def test_triple_dash_in_alias_preserves_frontmatter_and_guardrails(self, store):
+        store.save_active(
+            "gotcha",
+            "finance",
+            "Gross To Net Adjustment",
+            "Always apply tenant filter.",
+            tables=["finance.revenue"],
+            aliases=["gross---net"],
+            required_filters=["tenant_id"],
+        )
+        hits = store.search("gross---net")
+        assert len(hits) == 1
+        assert hits[0].aliases == ["gross---net"]
+        assert hits[0].required_filters == ["tenant_id"]
+
+        # Deprecated entry with '---' inside alias before status must stay excluded
+        dep_file = store.domains_dir / "finance" / "2026-03-01_deprecated_dash.md"
+        dep_file.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: finance\n"
+            "aliases:\n"
+            "  - legacy---metric\n"
+            "status: deprecated\n"
+            "tables:\n"
+            "  - finance.old_rev\n"
+            "---\n"
+            "# Deprecated Dash Entry\n\nDo not return this.\n"
+        )
+        assert store.search("legacy---metric") == []
+
+    def test_quoted_phrases_do_not_match_across_distinct_metadata_values(self, store):
+        store.save_active(
+            "term_mapping",
+            "growth",
+            "Customer Metrics",
+            "Customer lifecycle definitions.",
+            tables=["sales.orders", "billing.invoices"],
+            aliases=["new customers", "churn"],
+            columns=["customer_name", "signup_date"],
+        )
+
+        # Phrases within a single alias still match
+        assert len(store.search('"new customers"')) == 1
+        # Cross-boundary phrases across distinct aliases/tables/columns must NOT match
+        assert store.search('"customers churn"') == []
+        assert store.search('"orders billing"') == []
+        assert store.search('"name signup"') == []
+
+    def test_transient_read_failure_recovers_on_next_sync(self, store, monkeypatch):
+        from sqlkeeper.knowledge import store as store_mod
+
+        path = store.save_active(
+            "gotcha",
+            "ops",
+            "Transient Entry",
+            "Contains unique_transient_token.",
+            tables=["ops.events"],
+        )
+        orig_parse = store_mod._parse_md
+        failed_once = {"done": False}
+
+        def flaky_parse(filepath: str):
+            if filepath == str(Path(path).resolve()) and not failed_once["done"]:
+                failed_once["done"] = True
+                raise OSError("temporary I/O glitch")
+            return orig_parse(filepath)
+
+        monkeypatch.setattr(store_mod, "_parse_md", flaky_parse)
+        # First search hits transient OSError
+        assert store.search("unique_transient_token") == []
+        # Next search retries and succeeds even though file mtime/size did not change
+        recovered = store.search("unique_transient_token")
+        assert len(recovered) == 1
+        assert recovered[0].title == "Transient Entry"
+
+    def test_strict_alias_validation_and_isolated_returned_entries(self, store):
+        with pytest.raises(TypeError, match="aliases"):
+            store.save_active(
+                "term_mapping",
+                "sales",
+                "Bad Alias Type",
+                "Body",
+                aliases=[123],  # type: ignore[list-item]
+            )
+        with pytest.raises(TypeError, match="aliases"):
+            store.propose(
+                "term_mapping",
+                "sales",
+                "Bad Staged Alias Type",
+                "Body",
+                aliases={"k": "v"},  # type: ignore[arg-type]
+            )
+
+        store.save_active(
+            "term_mapping",
+            "sales",
+            "Immutable Result Test",
+            "Original body.",
+            tables=["sales.orders"],
+            aliases=["IMM"],
+        )
+        first = store.search("IMM")
+        assert len(first) == 1
+        first[0].metadata["aliases"] = ["MUTATED"]
+        first[0].metadata["status"] = "deprecated"
+
+        second = store.search("IMM")
+        assert len(second) == 1
+        assert second[0].aliases == ["IMM"]
+        assert second[0].status == "active"
