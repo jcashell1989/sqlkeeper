@@ -23,6 +23,9 @@ type: gotcha
 domain: commerce
 tables:
   - commerce.orders
+aliases:
+  - GMV
+  - gross merchandise value
 partition_by:
   - order_date
 required_filters:
@@ -43,8 +46,16 @@ Always filter `commerce.orders` by `order_date` and `tenant_id`.
 Unfiltered scans read the entire table history.
 ```
 
+- `aliases` (optional list of strings) records business synonyms, acronyms, and alternate names (for example, `ARR`, `annual recurring revenue`, `churn`, `GMV`) so entries are retrieved reliably even when a user's wording does not appear in the title or body. Pass `aliases` via `save_learning` or `propose_learning`, or add them directly to frontmatter; `approve`, `update_entry`, and `deprecate` preserve them automatically.
 - `partition_by` and `required_filters` (or per-table `table_rules` in `domain_catalog` files) feed directly into SQL guardrail warnings.
-- Search uses tokenized relevance scoring across table identifiers (trailing-segment matching), titles, domains, columns, and body, searching **active entries only** (`_staging/` and `deprecated` entries are excluded).
+
+## Search & Ranking (SQLite FTS5 BM25)
+
+`KnowledgeStore.search()` uses a zero-dependency, in-memory SQLite FTS5 index (`porter unicode61` tokenizer) with weighted `bm25()` ranking across `tables`, `aliases`, `title`, `domain`, `columns`, and `body`:
+
+- **Automatic synchronization:** Before each search, the in-memory index checks file fingerprints (`mtime`, `size`, inode) across active markdown files and updates only created, modified, or removed entries—including external edits from `git pull` or a manual editor. No binary or untracked index files are written to `.sqlkeeper/`.
+- **Active-only filtering:** Entries under `_staging/` and entries with `status: deprecated` are never indexed or returned in search results.
+- **Structural boosts & phrase queries:** Weighted BM25 scores are combined with boosts for trailing table-segment matches (for example, querying `orders` or `sales.orders` boosts `analytics.sales.orders`), exact/phrase alias matches, title/domain matches, and multi-word phrases. Double-quoted spans (such as `"annual recurring revenue"`) run as exact FTS5 phrase queries, and punctuation or FTS5 operators (`*`, `.`, `-`, `OR`, `NOT`, `NEAR`) are safely escaped.
 
 ## Idempotent Seeding (DDL, dbt, SQLMesh, and Live Database)
 
