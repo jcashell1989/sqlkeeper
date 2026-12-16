@@ -1378,6 +1378,31 @@ class AtprotoXrpcClient:
             for secret in self._known_secrets
         )
 
+    def _payload_contains_known_secret(
+        self,
+        obj: Any,
+        *,
+        skip_keys: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Recursively check whether any string key or value in an XRPC JSON payload leaks a secret."""
+        if isinstance(obj, str):
+            return self._contains_known_secret(obj)
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str) and k in skip_keys:
+                    continue
+                if isinstance(k, str) and self._contains_known_secret(k):
+                    return True
+                if self._payload_contains_known_secret(v, skip_keys=skip_keys):
+                    return True
+            return False
+        if isinstance(obj, list):
+            return any(
+                self._payload_contains_known_secret(item, skip_keys=skip_keys)
+                for item in obj
+            )
+        return False
+
     def _call(
         self,
         method: str,
@@ -1433,6 +1458,15 @@ class AtprotoXrpcClient:
             )
         if not isinstance(resp.body, dict):
             raise AtprotoTransportError(f"ATProto XRPC {nsid} returned non-object JSON.")
+        if not is_auth_call and self._payload_contains_known_secret(resp.body):
+            raw_cid = resp.body.get("cid")
+            if isinstance(raw_cid, str) and self._contains_known_secret(raw_cid):
+                raise AtprotoTransportError(
+                    f"ATProto XRPC {nsid} returned invalid CID containing sensitive credential material."
+                )
+            raise AtprotoTransportError(
+                f"ATProto XRPC {nsid} response contained sensitive credential material."
+            )
         return resp.body
 
     def create_session(self, identifier: str, app_password: str) -> AtprotoSession:
@@ -2228,6 +2262,74 @@ class AtprotoKnowledgeBackend:
             )
         return session, session.did
 
+    def _unlink_pulled_state_entry(
+        self,
+        pmeta: dict[str, Any],
+        *,
+        skip_rel: str = "",
+        report: SyncReport | None = None,
+        handled_paths: set[Path] | None = None,
+    ) -> bool:
+        """Unlink both the primary cached file and any pending ``stale_filepaths`` for ``pmeta``.
+
+        Returns ``True`` only when every tracked file for this entry has been removed (or
+        skipped via ``skip_rel``). Any file whose unlink fails stays tracked on ``pmeta``
+        so a later pull/sync cleans it up once permissions recover.
+        """
+        primary_rel = str(pmeta.get("filepath", ""))
+        primary_ok = True
+        if primary_rel and primary_rel != skip_rel:
+            cached_path = self.root / primary_rel
+            if handled_paths is not None:
+                handled_paths.add(cached_path)
+            try:
+                _assert_no_symlink_components(cached_path, stop_at=self.root)
+                resolved_cached = _ensure_within(cached_path, self.remotes_dir)
+                if resolved_cached.exists():
+                    resolved_cached.unlink()
+                    self._store._invalidate_path(resolved_cached)
+            except (ValueError, OSError) as exc:
+                primary_ok = False
+                err_msg = f"Failed to remove cached remote file '{primary_rel}': {exc}"
+                if report is not None:
+                    report.errors.append(err_msg)
+                logger.warning("{}", err_msg)
+
+        prior_stale = (
+            list(pmeta.get("stale_filepaths", []))
+            if isinstance(pmeta.get("stale_filepaths"), list)
+            else []
+        )
+        remaining_stale: list[str] = []
+        for stale_rel in prior_stale:
+            stale_str = str(stale_rel)
+            if not stale_str or stale_str == skip_rel or stale_str == primary_rel:
+                continue
+            stale_path = self.root / stale_str
+            if handled_paths is not None:
+                handled_paths.add(stale_path)
+            try:
+                _assert_no_symlink_components(stale_path, stop_at=self.root)
+                stale_resolved = _ensure_within(stale_path, self.remotes_dir)
+                if stale_resolved.exists():
+                    stale_resolved.unlink()
+                    self._store._invalidate_path(stale_resolved)
+            except (ValueError, OSError) as exc:
+                remaining_stale.append(stale_str)
+                err_msg = f"Failed to remove superseded cached file '{stale_str}': {exc}"
+                if report is not None:
+                    report.errors.append(err_msg)
+                logger.warning("{}", err_msg)
+
+        if remaining_stale:
+            pmeta["stale_filepaths"] = remaining_stale
+            if primary_ok and primary_rel and primary_rel != skip_rel:
+                pmeta["filepath"] = ""
+        else:
+            pmeta.pop("stale_filepaths", None)
+
+        return primary_ok and not remaining_stale
+
     def _remove_cached_remote_record(
         self,
         pulled_state: dict[str, dict[str, Any]],
@@ -2258,26 +2360,15 @@ class AtprotoKnowledgeBackend:
                 and pmeta.get("collection") == collection
                 and str(pmeta.get("rkey", "")) == rkey
             ):
-                rel_cached = str(pmeta.get("filepath", ""))
-                removed_ok = True
-                if rel_cached:
-                    cached_path = self.root / rel_cached
-                    handled_paths.add(cached_path)
-                    try:
-                        _assert_no_symlink_components(cached_path, stop_at=self.root)
-                        resolved_cached = _ensure_within(cached_path, self.remotes_dir)
-                        if resolved_cached.exists():
-                            resolved_cached.unlink()
-                            self._store._invalidate_path(resolved_cached)
-                    except (ValueError, OSError) as exc:
-                        removed_ok = False
-                        all_ok = False
-                        err_msg = f"Failed to remove cached remote file '{rel_cached}': {exc}"
-                        if report is not None:
-                            report.errors.append(err_msg)
-                        logger.warning("{}", err_msg)
+                removed_ok = self._unlink_pulled_state_entry(
+                    pmeta,
+                    report=report,
+                    handled_paths=handled_paths,
+                )
                 if removed_ok:
                     del pulled_state[pkey]
+                else:
+                    all_ok = False
 
         if domain:
             try:
@@ -3006,6 +3097,7 @@ class AtprotoKnowledgeBackend:
         )
 
         client = self._get_client()
+        session_did: str | None = None
         if (
             access_jwt is None
             and effective_scope.is_private
@@ -3017,6 +3109,7 @@ class AtprotoKnowledgeBackend:
                 self._config.app_password,
             )
             access_jwt = session.access_jwt
+            session_did = session.did
 
         state = self._load_sync_state()
         pushed_state: dict[str, dict[str, Any]] = state["pushed"]
@@ -3025,6 +3118,8 @@ class AtprotoKnowledgeBackend:
         own_did: str | None = _own_did
         if own_did is None and self._config.did and self._config.did.strip():
             own_did = validate_did(self._config.did)
+        if own_did is None and session_did is not None:
+            own_did = session_did
 
         # Build lookup of local authored files under domains/ by (space, rkey) AND bare rkey
         # for BOTH pull() and sync() so fresh checkouts without prior sync state never
@@ -3850,7 +3945,8 @@ class AtprotoKnowledgeBackend:
                             prev_pulled.pop("stale_filepaths", None)
 
                     # Also clean up any superseded pulled_state entry for the same
-                    # (pds_url, did, collection, rkey) in a different space (even on retry!).
+                    # (pds_url, did, collection, rkey) in a different space (even on retry!),
+                    # including any pending stale_filepaths recorded on that entry.
                     for old_pkey, old_pmeta in list(pulled_state.items()):
                         if old_pkey == skey or not isinstance(old_pmeta, dict):
                             continue
@@ -3860,23 +3956,11 @@ class AtprotoKnowledgeBackend:
                             and old_pmeta.get("collection") == collection
                             and str(old_pmeta.get("rkey", "")) == rkey
                         ):
-                            old_rel = str(old_pmeta.get("filepath", ""))
-                            removed_ok = True
-                            if old_rel and old_rel != rel_dest:
-                                old_path = self.root / old_rel
-                                try:
-                                    _assert_no_symlink_components(old_path, stop_at=self.root)
-                                    old_resolved = _ensure_within(old_path, self.remotes_dir)
-                                    if old_resolved.exists():
-                                        old_resolved.unlink()
-                                        self._store._invalidate_path(old_resolved)
-                                except (ValueError, OSError) as exc:
-                                    removed_ok = False
-                                    err_msg = (
-                                        f"Failed to remove superseded cached file '{old_rel}': {exc}"
-                                    )
-                                    report.errors.append(err_msg)
-                                    logger.warning("{}", err_msg)
+                            removed_ok = self._unlink_pulled_state_entry(
+                                old_pmeta,
+                                skip_rel=rel_dest,
+                                report=report,
+                            )
                             if removed_ok:
                                 del pulled_state[old_pkey]
 
@@ -4025,20 +4109,7 @@ class AtprotoKnowledgeBackend:
                         )
                     )
                     continue
-                removed_ok = True
-                if rel_cached:
-                    cached_path = self.root / rel_cached
-                    try:
-                        _assert_no_symlink_components(cached_path, stop_at=self.root)
-                        resolved_cached = _ensure_within(cached_path, self.remotes_dir)
-                        if resolved_cached.exists():
-                            resolved_cached.unlink()
-                            self._store._invalidate_path(resolved_cached)
-                    except (ValueError, OSError) as exc:
-                        removed_ok = False
-                        err_msg = f"Failed to remove cached remote file '{rel_cached}': {exc}"
-                        report.errors.append(err_msg)
-                        logger.warning("{}", err_msg)
+                removed_ok = self._unlink_pulled_state_entry(meta, report=report)
                 if not removed_ok:
                     continue
                 del pulled_state[cached_key]

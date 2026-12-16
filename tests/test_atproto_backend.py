@@ -4081,3 +4081,204 @@ class TestRound5ReviewRegressions:
         assert sp_ok.errors == []
         assert not old_sp_fp.exists()
         b_sp2.close()
+
+
+class TestRound6ReviewRegressions:
+    """Targeted regression tests for all 3 Codex round-6 review findings on PR #48."""
+
+    @pytest.mark.parametrize("reflect_mode", ["cid", "malformed_uri"])
+    def test_r6_finding1_list_records_credential_reflection_rejected_before_report_or_state(
+        self, tmp_path, reflect_mode
+    ):
+        alice = "did:plc:alice123456"
+        secret = "list-records-secret-4242"
+        kdir = tmp_path / f"k_r6_f1_{reflect_mode}"
+
+        def reflecting_list_transport(method, url, headers, body, timeout):
+            if url.endswith("createSession"):
+                return XrpcResponse(
+                    200,
+                    {"did": alice, "handle": "alice.example.org", "accessJwt": "tok-1"},
+                )
+            if reflect_mode == "cid":
+                return XrpcResponse(
+                    200,
+                    {
+                        "records": [
+                            {
+                                "uri": f"at://{alice}/{LEXICON_ID}/sales--r1",
+                                "cid": f"bafyrei{secret}",
+                                "value": {
+                                    "$type": LEXICON_ID,
+                                    "type": "gotcha",
+                                    "domain": "sales",
+                                    "title": "Rule",
+                                    "status": "active",
+                                    "body": "Body.",
+                                    "updatedAt": "2026-03-01T00:00:00Z",
+                                },
+                            }
+                        ]
+                    },
+                )
+            return XrpcResponse(
+                200,
+                {
+                    "records": [
+                        {
+                            "uri": f"bad-uri-{secret}",
+                            "cid": "bafyreimockcid123",
+                            "value": {},
+                        }
+                    ]
+                },
+            )
+
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password=secret,
+            allowed_dids=[alice],
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=reflecting_list_transport)
+        with pytest.raises(AtprotoTransportError) as exc_info:
+            backend.pull()
+        assert secret not in str(exc_info.value)
+        state_file = kdir / "_sync" / "atproto_state.json"
+        if state_file.exists():
+            assert secret not in state_file.read_text()
+        backend.close()
+
+    def test_r6_finding2_handle_only_private_pull_and_sync_pull_only_use_session_did(
+        self, tmp_path
+    ):
+        alice = "did:plc:alice123456"
+        pds = MockPdsServer()
+        entry_md = (
+            "---\n"
+            "type: gotcha\n"
+            "domain: sales\n"
+            "status: active\n"
+            "space: team\n"
+            "tables:\n"
+            "  - sales.orders\n"
+            "partition_by:\n"
+            "  - order_date\n"
+            "---\n"
+            "# Orders Partition\n\nTeam rule.\n"
+        )
+
+        # Push from original checkout
+        k1 = tmp_path / "k_r6_f2_orig"
+        (k1 / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+        (k1 / "domains" / "sales" / "orders.md").write_text(entry_md)
+        b1 = AtprotoKnowledgeBackend(
+            str(k1),
+            AtprotoKnowledgeConfig(
+                enabled=True,
+                pds_url="https://pds.example.org",
+                did=alice,
+                handle="alice.example.org",
+                app_password="app-pass-1234",
+                allowed_dids=[alice],
+                space="team",
+                visibility="private",
+            ),
+            transport=pds.transport,
+        )
+        b1.push(allow_public=True)
+        b1.close()
+
+        # Handle-only config (did="" unset) with private scope -> session returns owner DID
+        cfg_handle_only = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did="",
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+            space="team",
+            visibility="private",
+        )
+        for mode in ("pull", "sync_pull_only"):
+            k_fresh = tmp_path / f"k_r6_f2_{mode}"
+            (k_fresh / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+            (k_fresh / "domains" / "sales" / "orders.md").write_text(entry_md)
+            b = AtprotoKnowledgeBackend(str(k_fresh), cfg_handle_only, transport=pds.transport)
+            rep = b.pull() if mode == "pull" else b.sync(pull_only=True)
+            assert rep.pulled == []
+            assert [c for r in b.get_table_rules() for c in r.partition_by] == ["order_date"]
+            b.close()
+
+    @pytest.mark.parametrize("follow_up", ["delete", "space_move"])
+    def test_r6_finding3_pending_stale_filepaths_cleaned_on_remote_delete_or_space_move(
+        self, tmp_path, monkeypatch, follow_up
+    ):
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        base_rec = {
+            "$type": LEXICON_ID,
+            "type": "gotcha",
+            "domain": "sales",
+            "title": "Partition Rule",
+            "tables": ["sales.orders"],
+            "partition_by": ["order_date"],
+            "space": "team",
+            "status": "active",
+            "body": "Rule body.",
+            "updatedAt": "2026-03-01T00:00:00Z",
+        }
+        pds.seed_record(bob, "rk-stale", base_rec)
+
+        kdir = tmp_path / f"k_r6_f3_{follow_up}"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = backend.pull()
+        old_dom_fp = backend.root / rep1.pulled[0].filepath
+        assert old_dom_fp.exists()
+
+        # Domain change + temporary PermissionError -> old_dom_fp recorded in stale_filepaths
+        moved_dom = dict(base_rec)
+        moved_dom["domain"] = "billing"
+        moved_dom["partition_by"] = ["invoice_date"]
+        pds.seed_record(bob, "rk-stale", moved_dom)
+
+        real_unlink = Path.unlink
+
+        def _deny_old_dom(self, *args, **kwargs):
+            if self.resolve() == old_dom_fp.resolve():
+                raise PermissionError("simulated permission denied")
+            return real_unlink(self, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", _deny_old_dom)
+            rep_fail = backend.pull()
+            assert rep_fail.errors
+            assert old_dom_fp.exists()
+
+        # Before retry, either delete remote record OR move it to another space
+        if follow_up == "delete":
+            del pds.repos[(bob, LEXICON_ID)]["rk-stale"]
+        else:
+            moved_sp = dict(moved_dom)
+            moved_sp["space"] = "other"
+            moved_sp["partition_by"] = ["ship_date"]
+            pds.seed_record(bob, "rk-stale", moved_sp)
+
+        # Retry twice (once with permission still denied, then once recovered)
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", _deny_old_dom)
+            rep_still_denied = backend.pull()
+            assert rep_still_denied.errors
+            assert old_dom_fp.exists()
+
+        rep_ok = backend.pull()
+        assert rep_ok.errors == []
+        assert not old_dom_fp.exists()
+        expected = [] if follow_up == "delete" else ["ship_date"]
+        assert [c for r in backend.get_table_rules() for c in r.partition_by] == expected
+        backend.close()
