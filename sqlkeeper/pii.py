@@ -1083,12 +1083,12 @@ def _expr_column_and_literal_tokens(
     tuple[str, ...],
     tuple[str, ...],
     tuple[str, ...],
-    bool,
+    int,
     int,
     bool,
     bool,
 ]:
-    """Return ordered ``(cols, nums, strs, bools, funcs, comp_ops, arith_ops, has_not, null_count, has_case, has_simple_case)``.
+    """Return ordered ``(cols, nums, strs, bools, funcs, comp_ops, arith_ops, not_count, null_count, has_case, has_simple_case)``.
 
     Excludes SQL keywords/type names and schema/catalog qualifiers preceding a function call
     (e.g. ``main.`` in ``main."trim"(email)``). Records non-keyword function call names in order.
@@ -1179,7 +1179,7 @@ def _expr_column_and_literal_tokens(
     col_tokens: list[str] = []
     bool_tokens: list[str] = []
     func_tokens: list[str] = []
-    has_not = False
+    not_count = 0
     null_count = 0
     has_case = bool(_ANY_CASE_ANYWHERE_RE.search(masked_no_nums))
     has_simple_case = bool(_SIMPLE_CASE_ANYWHERE_RE.search(masked_no_nums))
@@ -1190,7 +1190,7 @@ def _expr_column_and_literal_tokens(
         start = match.start()
         prev_char = masked_no_nums[start - 1] if start > 0 else ""
         if tok == "not" and prev_char not in ('"', "`", "."):
-            has_not = True
+            not_count += 1
             continue
         if tok == "null" and prev_char not in ('"', "`", "."):
             null_count += 1
@@ -1223,7 +1223,7 @@ def _expr_column_and_literal_tokens(
         tuple(func_tokens),
         tuple(comp_ops),
         tuple(arith_ops),
-        has_not,
+        not_count,
         null_count,
         has_case,
         has_simple_case,
@@ -1307,7 +1307,12 @@ def _is_whitespace_only_mismatch(alias_key: str, expr_sql: str) -> bool:
     )
 
 
-def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
+def _expr_alias_could_match(
+    alias_key: str,
+    expr_sql: str,
+    *,
+    allow_pow_bridge: bool = False,
+) -> bool:
     """Return True if an expression-shaped explicit alias could plausibly be DuckDB's name for ``expr_sql``."""
     if _is_whitespace_only_mismatch(alias_key, expr_sql):
         return False
@@ -1319,7 +1324,7 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
         alias_funcs,
         alias_comp_ops,
         alias_arith_ops,
-        alias_has_not,
+        alias_not_count,
         alias_nulls,
         alias_has_case,
         _alias_has_simple_case,
@@ -1332,7 +1337,7 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
         expr_funcs,
         expr_comp_ops,
         expr_arith_ops,
-        expr_has_not,
+        expr_not_count,
         expr_nulls,
         _expr_has_case,
         expr_has_simple_case,
@@ -1365,7 +1370,7 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
             return False
 
     if not is_bounded_case and alias_comp_ops and expr_comp_ops:
-        if alias_has_not == expr_has_not:
+        if alias_not_count == expr_not_count:
             if alias_comp_ops != expr_comp_ops:
                 return False
         elif alias_comp_ops == expr_comp_ops:
@@ -1377,15 +1382,23 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
     if alias_arith_ops != expr_arith_ops:
         if is_bounded_case and frozenset(alias_arith_ops) == frozenset(expr_arith_ops):
             pass
-        else:
+        elif allow_pow_bridge:
             alias_no_pow = tuple(op for op in alias_arith_ops if op not in ("**", "^"))
             expr_no_pow = tuple(op for op in expr_arith_ops if op not in ("**", "^"))
             pow_bridge = (alias_no_pow == expr_no_pow) and (
-                (any(op in ("**", "^") for op in alias_arith_ops) and bool(_POW_CALL_RE.search(expr_sql)))
-                or (any(op in ("**", "^") for op in expr_arith_ops) and bool(_POW_CALL_RE.search(alias_key)))
+                (
+                    any(op in ("**", "^") for op in alias_arith_ops)
+                    and bool(_POW_CALL_RE.search(expr_sql))
+                )
+                or (
+                    any(op in ("**", "^") for op in expr_arith_ops)
+                    and bool(_POW_CALL_RE.search(alias_key))
+                )
             )
             if not pow_bridge:
                 return False
+        else:
+            return False
 
     # Compare non-keyword function call names (catching e.g. `abs(id) + 1` vs `ceiling(id) + 1`)
     # while tolerating DuckDB operator<->function rewrites (`**`/`^` <-> `power`, `LIKE ... ESCAPE` <-> `like_escape`).
@@ -1756,10 +1769,54 @@ _DUCKDB_NOT_COMPARISON_MAP: dict[type[exp.Binary], type[exp.Binary]] = {
 }
 
 
+def _node_source_span(node: exp.Expression) -> tuple[int | None, int | None]:
+    """Return ``(min_start, max_end)`` source offsets across ``node`` and its descendants."""
+    lo: int | None = None
+    hi: int | None = None
+    for sub in node.walk():
+        m = sub.meta or {}
+        s, e = m.get("start"), m.get("end")
+        if isinstance(s, int):
+            lo = s if lo is None else min(lo, s)
+        if isinstance(e, int):
+            hi = e if hi is None else max(hi, e)
+    return lo, hi
+
+
+def _is_array_keyword_syntax(
+    arr_node: exp.Array,
+    source_sql: str | None,
+    dialect: str | None,
+) -> bool:
+    """Return True when ``arr_node`` was written as ``ARRAY[...]`` rather than ``[...]``."""
+    if not source_sql or not arr_node.expressions:
+        return False
+    first_start, _ = _node_source_span(arr_node.expressions[0])
+    if first_start is None or first_start <= 0 or first_start > len(source_sql):
+        return False
+    prefix = source_sql[:first_start]
+    if "array" not in prefix.lower():
+        return False
+    try:
+        from sqlglot.dialects.dialect import Dialect
+        from sqlglot.tokens import TokenType
+
+        tokens = Dialect.get_or_raise(dialect).tokenize(prefix)
+        return (
+            len(tokens) >= 2
+            and tokens[-1].token_type == TokenType.L_BRACKET
+            and tokens[-2].token_type == TokenType.ARRAY
+        )
+    except Exception:
+        return False
+
+
 def _canonicalize_duckdb_ast(
     node: exp.Expression,
     *,
     interval_string_literal: bool = False,
+    source_sql: str | None = None,
+    dialect: str | None = None,
 ) -> exp.Expression:
     """Return an AST copy rewritten bottom-up for DuckDB canonical unaliased expression naming.
 
@@ -1768,6 +1825,8 @@ def _canonicalize_duckdb_ast(
     - Unwraps redundant parentheses around columns/literals/calls/casts (e.g. ``(id)::int``).
     - Rewrites ``DECIMAL(p)`` to ``DECIMAL(p, 0)``, ``TRIM(...)`` to ``main."trim"(...)``,
       ``EXTRACT(...)`` to ``main.date_part(...)``, ``INTERVAL ...`` to ``to_<units>(...)``,
+      ``[...]`` (excluding ``ARRAY[...]``) to ``main.list_value(...)``, ``SIMILAR TO`` to
+      ``regexp_full_match(...)``, ``LIKE/ILIKE ESCAPE`` to ``main.*_escape(...)``,
       and negated comparisons ``NOT (a = b)`` to ``(a != b)``.
     - Parenthesizes nested binary expressions bottom-up (e.g. ``((id + 1) > 0)``).
     """
@@ -1776,6 +1835,9 @@ def _canonicalize_duckdb_ast(
 
     def _rewrite(cur: exp.Expression, *, in_window_target: bool = False) -> exp.Expression:
         nonlocal case_copied_nodes
+        # Record before child recursion whether `NOT` directly wrapped `Escape` (e.g.
+        # `name NOT ILIKE ... ESCAPE ...`) vs an outer parenthesized `NOT (name ILIKE ... ESCAPE ...)`.
+        direct_not_escape = isinstance(cur, exp.Not) and isinstance(cur.this, exp.Escape)
         for arg_key, arg_val in list(cur.args.items()):
             child_in_window = (isinstance(cur, exp.Window) and arg_key == "this") or (
                 in_window_target and isinstance(cur, exp.Filter) and arg_key == "this"
@@ -1850,6 +1912,9 @@ def _canonicalize_duckdb_ast(
                 expressions=[cur.this, cur.expression],
             )
         if isinstance(cur, exp.Array):
+            if _is_array_keyword_syntax(cur, source_sql, dialect):
+                cur.meta["duckdb_array_kw"] = True
+                return cur
             return exp.Dot(
                 this=exp.Identifier(this="main"),
                 expression=exp.Anonymous(this="list_value", expressions=list(cur.expressions)),
@@ -1859,7 +1924,8 @@ def _canonicalize_duckdb_ast(
             while isinstance(inner, exp.Paren) and inner.this is not None:
                 inner = inner.this
             if (
-                isinstance(inner, exp.Dot)
+                direct_not_escape
+                and isinstance(inner, exp.Dot)
                 and isinstance(inner.expression, exp.Anonymous)
                 and inner.expression.name in ("like_escape", "ilike_escape")
             ):
@@ -1984,12 +2050,16 @@ _SKIP_SOURCE_FUNC_RESTORE_TYPES = (
 )
 
 
-def _restore_source_func_names(node: exp.Expression, source_sql: str | None) -> exp.Expression:
-    """Return an AST copy with SQLGlot-canonicalized function spellings restored from ``source_sql``.
+def _restore_source_func_names(
+    node: exp.Expression,
+    source_sql: str | None,
+    dialect: str | None = None,
+) -> exp.Expression:
+    """Return an AST copy with SQLGlot-canonicalized function spellings and infix ``**``/``^`` restored.
 
-    Rewrites bottom-up so nested calls (e.g. ``ceiling(ceiling(id))`` vs ``ceiling(ceil(id))``)
-    and quoted function identifiers (e.g. ``"ceiling"(id)``, ``"len"(name)``) preserve their
-    exact DuckDB spellings.
+    Rewrites bottom-up so nested calls (e.g. ``ceiling(ceiling(id))`` vs ``ceiling(ceil(id))``),
+    quoted function identifiers (e.g. ``"ceiling"(id)``, ``"len"(name)``), and infix power
+    operators (``id ** 2`` vs ``id ^ 2`` vs ``power(id, 2)``) preserve their exact DuckDB spellings.
     """
     if not source_sql:
         return node
@@ -2018,6 +2088,32 @@ def _restore_source_func_names(node: exp.Expression, source_sql: str | None) -> 
         meta = cur.meta or {}
         start = meta.get("start")
         end = meta.get("end")
+        if (
+            isinstance(cur, exp.Pow)
+            and start is None
+            and cur.this is not None
+            and cur.expression is not None
+        ):
+            _, l_end = _node_source_span(cur.this)
+            r_start, _ = _node_source_span(cur.expression)
+            if (
+                l_end is not None
+                and r_start is not None
+                and 0 <= l_end < r_start <= sql_len
+            ):
+                mid = source_sql[l_end + 1 : r_start]
+                try:
+                    from sqlglot.dialects.dialect import Dialect
+                    from sqlglot.tokens import TokenType
+
+                    mid_toks = Dialect.get_or_raise(dialect).tokenize(mid)
+                    if any(t.token_type == TokenType.DSTAR for t in mid_toks):
+                        cur.meta["duckdb_pow_op"] = "**"
+                    elif any(t.token_type == TokenType.CARET for t in mid_toks):
+                        cur.meta["duckdb_pow_op"] = "^"
+                except Exception:
+                    pass
+            return cur
         if (
             not isinstance(cur, exp.Func)
             or not isinstance(start, int)
@@ -2057,6 +2153,56 @@ def _restore_source_func_names(node: exp.Expression, source_sql: str | None) -> 
         return cur
 
     return _rewrite_bottom_up(node.copy())
+
+
+def _render_expr_sql(rnode: exp.Expression, dialect: str | None) -> str:
+    """Render ``rnode`` preserving restored infix ``**`` / ``^`` and ``ARRAY[...]`` syntax."""
+    has_infix_pow = any(
+        isinstance(p, exp.Pow) and "duckdb_pow_op" in (p.meta or {})
+        for p in rnode.find_all(exp.Pow)
+    )
+    has_array_kw = any(
+        isinstance(a, exp.Array) and (a.meta or {}).get("duckdb_array_kw")
+        for a in rnode.find_all(exp.Array)
+    )
+    if not has_infix_pow and not has_array_kw:
+        return rnode.sql(dialect=dialect) if dialect else rnode.sql()
+    from sqlglot.dialects.dialect import Dialect
+
+    gen = Dialect.get_or_raise(dialect).generator()
+    transforms = dict(gen.TRANSFORMS)
+    if has_infix_pow:
+        orig_pow = gen.TRANSFORMS.get(exp.Pow)
+        orig_pow_handler = getattr(gen, "pow_sql", None)
+
+        def _render_pow(self: Any, e: exp.Pow) -> str:
+            op = (e.meta or {}).get("duckdb_pow_op")
+            if op:
+                return f"({self.sql(e, 'this')} {op} {self.sql(e, 'expression')})"
+            if orig_pow is not None:
+                return orig_pow(self, e)
+            if orig_pow_handler is not None:
+                return orig_pow_handler(e)
+            return self.function_fallback_sql(e)
+
+        transforms[exp.Pow] = _render_pow
+    if has_array_kw:
+        orig_arr = gen.TRANSFORMS.get(exp.Array)
+        orig_arr_handler = getattr(gen, "array_sql", None)
+
+        def _render_array(self: Any, e: exp.Array) -> str:
+            if (e.meta or {}).get("duckdb_array_kw"):
+                elems = ", ".join(self.sql(item) for item in e.expressions)
+                return f"(ARRAY[{elems}])"
+            if orig_arr is not None:
+                return orig_arr(self, e)
+            if orig_arr_handler is not None:
+                return orig_arr_handler(e)
+            return self.function_fallback_sql(e)
+
+        transforms[exp.Array] = _render_array
+    gen.TRANSFORMS = transforms
+    return gen.sql(rnode)
 
 
 def _unaliased_expr_name_groups(
@@ -2102,7 +2248,7 @@ def _unaliased_expr_name_groups(
 
     def _add_sql_forms(node: exp.Expression) -> list[str]:
         raw_forms: list[str] = []
-        base_node = _restore_source_func_names(node, source_sql)
+        base_node = _restore_source_func_names(node, source_sql, dialect)
         render_nodes: list[exp.Expression] = [base_node]
         if any(getattr(ident, "quoted", False) for ident in base_node.find_all(exp.Identifier)):
             render_nodes.append(_strip_identifier_quotes(base_node))
@@ -2124,21 +2270,29 @@ def _unaliased_expr_name_groups(
 
             for rn in list(render_nodes):
                 render_nodes.append(rn.copy().transform(_restore_substr, copy=False))
-        duckdb_ast_nodes = [_canonicalize_duckdb_ast(rn) for rn in render_nodes]
+        duckdb_ast_nodes = [
+            _canonicalize_duckdb_ast(rn, source_sql=source_sql, dialect=dialect)
+            for rn in render_nodes
+        ]
         if base_node.find(exp.Interval) is not None:
             duckdb_ast_nodes.extend(
-                _canonicalize_duckdb_ast(rn, interval_string_literal=True)
+                _canonicalize_duckdb_ast(
+                    rn,
+                    interval_string_literal=True,
+                    source_sql=source_sql,
+                    dialect=dialect,
+                )
                 for rn in render_nodes
             )
 
         for rnode in render_nodes:
             if dialect:
                 try:
-                    raw_forms.append(rnode.sql(dialect=dialect))
+                    raw_forms.append(_render_expr_sql(rnode, dialect))
                 except Exception:
                     pass
             try:
-                raw_forms.append(rnode.sql())
+                raw_forms.append(_render_expr_sql(rnode, None))
             except Exception:
                 pass
 
@@ -2161,11 +2315,11 @@ def _unaliased_expr_name_groups(
             d_raw: list[str] = []
             if dialect:
                 try:
-                    d_raw.append(dnode.sql(dialect=dialect))
+                    d_raw.append(_render_expr_sql(dnode, dialect))
                 except Exception:
                     pass
             try:
-                d_raw.append(dnode.sql())
+                d_raw.append(_render_expr_sql(dnode, None))
             except Exception:
                 pass
             for form in d_raw:
@@ -4022,7 +4176,11 @@ class _PiiAnalyzer:
                                             ):
                                                 continue
                                             if any(
-                                                _expr_alias_could_match(exp_key, ex_expr)
+                                                _expr_alias_could_match(
+                                                    exp_key,
+                                                    ex_expr,
+                                                    allow_pow_bridge=(self._source_sql is None),
+                                                )
                                                 for ex_expr in ex_slot.primary_generated_names
                                             ):
                                                 cand_ords.append(ex_slot.ordinal)
@@ -4082,7 +4240,11 @@ class _PiiAnalyzer:
                                             ):
                                                 continue
                                             if any(
-                                                _expr_alias_could_match(ex_key, uf)
+                                                _expr_alias_could_match(
+                                                    ex_key,
+                                                    uf,
+                                                    allow_pow_bridge=(self._source_sql is None),
+                                                )
                                                 for uf in un_forms
                                             ):
                                                 cand_ords.append(ex_slot.ordinal)
