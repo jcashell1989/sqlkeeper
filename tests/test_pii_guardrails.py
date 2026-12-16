@@ -3909,3 +3909,172 @@ class TestCodexRound8PiiFixes:
             ") z"
         )
         assert len(analyze_sql_pii(sql_res, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+
+class TestCodexRound9PiiFixes:
+    """Regression tests for all 3 Codex round-9 review findings on PR #49."""
+
+    def test_r9_finding1_multiple_matching_aliases_both_receive_by_name_restriction(self):
+        """When two explicit aliases match the same unquoted expression, BOTH must be restricted."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        # 1a. Outer positional alias `z(a, b)` selecting second matching column `b`
+        sql_b = (
+            "SELECT b FROM ("
+            '  SELECT id AS "COALESCE(email, name)", '
+            '         id AS "COALESCE(email, ""name"")" '
+            "  FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT COALESCE(email, name) FROM users"
+            ") z(a, b)"
+        )
+        a_block = analyze_sql_pii(sql_b, pii_config=pii_block, dialect="duckdb")
+        assert len(a_block.violations) == 1
+        assert a_block.violations[0].column == "email"
+
+        a_red = analyze_sql_pii(sql_b, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [["42"], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [["[REDACTED]"], ["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql_b, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [["42"], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # 1b. Direct top-level UNION ALL BY NAME must also redact/hash column 1 (`canary`)
+        sql_direct = (
+            'SELECT id AS "COALESCE(email, name)", '
+            '       id AS "COALESCE(email, ""name"")" '
+            "FROM users "
+            "UNION ALL BY NAME "
+            "SELECT COALESCE(email, name) FROM users"
+        )
+        a_dir_red = analyze_sql_pii(sql_direct, pii_config=pii_redact, dialect="duckdb")
+        dir_red, _, _ = apply_redaction(
+            ["COALESCE(email, name)", 'COALESCE(email, "name")'],
+            [["42", "42"], [None, "canary"]],
+            None,
+            a_dir_red,
+            pii_redact,
+        )
+        assert "canary" not in str(dir_red)
+        assert dir_red[1][1] == "[REDACTED]"
+
+        a_dir_hash = analyze_sql_pii(sql_direct, pii_config=pii_hash, dialect="duckdb")
+        dir_hash, _, _ = apply_redaction(
+            ["COALESCE(email, name)", 'COALESCE(email, "name")'],
+            [["42", "42"], [None, "canary"]],
+            None,
+            a_dir_hash,
+            pii_hash,
+        )
+        assert "canary" not in str(dir_hash)
+        assert str(dir_hash[1][1]).startswith("sha256:")
+
+    def test_r9_finding2_cte_consumer_aliases_and_chained_union_by_name(self):
+        """CTE consumer aliases `q AS z(a, b, c)` and chained BY NAME unions preserve positional taint."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        # 2a. CTE consumer alias `FROM q AS z(a, b, c)`
+        sql_cte = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(""id"")" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT abs(id), email FROM users"
+            ") "
+            "SELECT c FROM q AS z(a, b, c)"
+        )
+        a_cte = analyze_sql_pii(sql_cte, pii_config=pii_block, dialect="duckdb")
+        assert len(a_cte.violations) == 1
+        assert a_cte.violations[0].column == "email"
+
+        a_cte_red = analyze_sql_pii(sql_cte, pii_config=pii_redact, dialect="duckdb")
+        cte_red, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_cte_red, pii_redact)
+        assert cte_red == [[None], ["[REDACTED]"]]
+
+        a_cte_hash = analyze_sql_pii(sql_cte, pii_config=pii_hash, dialect="duckdb")
+        cte_hash, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_cte_hash, pii_hash)
+        assert "canary" not in str(cte_hash)
+        assert str(cte_hash[1][0]).startswith("sha256:")
+
+        # 2b. Chained 3-branch UNION ALL BY NAME with CTE consumer aliases
+        sql_chain = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(""id"")" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT abs(id) FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT email FROM users"
+            ") "
+            "SELECT c FROM q AS z(a, b, c)"
+        )
+        a_chain = analyze_sql_pii(sql_chain, pii_config=pii_block, dialect="duckdb")
+        assert len(a_chain.violations) == 1
+        assert a_chain.violations[0].column == "email"
+
+    def test_r9_finding3_distinct_comma_whitespace_public_alias_not_falsely_blocked(self):
+        """Distinct alias `"replace(email,'a','o')"` must not be blocked by `replace(email, 'a', 'o')`."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql_pub = (
+            """SELECT "replace(email,'a','o')" FROM ("""
+            """  SELECT id AS "replace(email,'a','o')" FROM users """
+            "  UNION ALL BY NAME "
+            "  SELECT replace(email, 'a', 'o') FROM users"
+            ") z"
+        )
+        a_pub = analyze_sql_pii(sql_pub, pii_config=pii_block, dialect="duckdb")
+        assert a_pub.violations == []
+
+        a_pub_red = analyze_sql_pii(sql_pub, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, red_cols = apply_redaction(
+            ["replace(email,'a','o')"], [[42], [None]], None, a_pub_red, pii_redact
+        )
+        assert red_rows == [[42], [None]]
+        assert red_cols == []
+
+        # Control: selecting the actual DuckDB-spaced restricted column IS still blocked
+        sql_res = (
+            """SELECT "replace(email, 'a', 'o')" FROM ("""
+            """  SELECT id AS "replace(email,'a','o')" FROM users """
+            "  UNION ALL BY NAME "
+            "  SELECT replace(email, 'a', 'o') FROM users"
+            ") z"
+        )
+        assert len(analyze_sql_pii(sql_res, pii_config=pii_block, dialect="duckdb").violations) == 1
