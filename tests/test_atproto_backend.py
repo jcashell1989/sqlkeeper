@@ -4565,3 +4565,122 @@ class TestRound8ReviewRegressions:
         assert len(rep_reconcile.deleted) == 2
         assert b2.get_table_rules() == []
         b2.close()
+
+
+class TestRound9ReviewRegressions:
+    """Targeted regression tests for both Codex round-9 review findings on PR #48."""
+
+    def test_r9_finding1_failed_cache_update_retries_on_next_pull_via_write_pending(
+        self, tmp_path
+    ):
+        import os
+
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--upd",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Partition Rule",
+                "tables": ["sales.orders"],
+                "partition_by": ["order_date"],
+                "status": "active",
+                "body": "V1 body.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        kdir = tmp_path / "k_r9_f1"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull()
+        cached_fp = b1.root / rep1.pulled[0].filepath
+        assert [c for r in b1.get_table_rules() for c in r.partition_by] == ["order_date"]
+        b1.close()
+
+        # Update remote record to V2, make cache directory read-only so replacement fails
+        pds.seed_record(
+            bob,
+            "sales--upd",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Partition Rule",
+                "tables": ["sales.orders"],
+                "partition_by": ["ship_date"],
+                "status": "active",
+                "body": "V2 body.",
+                "updatedAt": "2026-03-02T00:00:00Z",
+            },
+        )
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        os.chmod(cached_fp.parent, 0o500)
+        try:
+            with pytest.raises(PermissionError):
+                b2.pull()
+        finally:
+            os.chmod(cached_fp.parent, 0o700)
+        b2.close()
+
+        # Reopen backend after restoring permissions -> pull MUST update to V2 (not skip as unchanged!)
+        b3 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep3 = b3.pull()
+        assert len(rep3.pulled) == 1
+        assert [c for r in b3.get_table_rules() for c in r.partition_by] == ["ship_date"]
+        assert "V2 body." in cached_fp.read_text()
+        # Next pull is cleanly unchanged
+        rep4 = b3.pull()
+        assert rep4.pulled == []
+        assert any(s.action == "unchanged" for s in rep4.skipped)
+        b3.close()
+
+    def test_r9_finding2_partially_corrupted_manifest_does_not_shield_orphaned_rules(
+        self, tmp_path
+    ):
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--corrupt-manifest",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Obsolete Rule",
+                "tables": ["sales.orders"],
+                "partition_by": ["order_date"],
+                "status": "active",
+                "body": "Will be deleted remotely.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        kdir = tmp_path / "k_r9_f2"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull()
+        assert len(rep1.pulled) == 1
+        cached_fp = b1.root / rep1.pulled[0].filepath
+        b1.close()
+
+        # Corrupt one manifest entry by removing its `authority` field and empty remote
+        state_path = kdir / "_sync" / "atproto_state.json"
+        raw_state = json.loads(state_path.read_text())
+        for meta in raw_state["pulled"].values():
+            meta.pop("authority", None)
+        state_path.write_text(json.dumps(raw_state))
+        pds.repos[(bob, LEXICON_ID)].clear()
+
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep2 = b2.pull()
+        assert rep2.errors == []
+        assert len(rep2.deleted) == 1
+        assert not cached_fp.exists()
+        assert b2.get_table_rules() == []
+        b2.close()

@@ -4064,6 +4064,7 @@ class AtprotoKnowledgeBackend:
 
                 if (
                     isinstance(prev_pulled, dict)
+                    and not prev_pulled.get("write_pending")
                     and prev_pulled.get("content_hash") == remote_hash
                     and prev_pulled.get("filepath") == rel_dest
                     and dest.exists()
@@ -4133,12 +4134,14 @@ class AtprotoKnowledgeBackend:
                     "space": record_space,
                     "domain": safe_domain,
                     "title": title,
+                    "write_pending": True,
                 }
                 if remaining_stale_paths:
                     new_pulled_entry["stale_filepaths"] = remaining_stale_paths
-                # Persist manifest intent BEFORE publishing the new cache file so a
-                # read-only/unwritable `_sync` directory fails before creating untracked
-                # active rules on disk.
+                # Persist manifest intent (with write_pending=True) BEFORE publishing the
+                # new cache file so: (1) a read-only `_sync` fails before writing any
+                # active rules, and (2) a failed cache write cannot falsely mark the old
+                # file as "unchanged" on retry.
                 prev_entry_backup = pulled_state.get(skey)
                 pulled_state[skey] = new_pulled_entry
                 try:
@@ -4157,6 +4160,7 @@ class AtprotoKnowledgeBackend:
                     root_dir=self.root,
                 )
                 self._store._invalidate_path(dest)
+                new_pulled_entry.pop("write_pending", None)
                 report.pulled.append(
                     SyncItem(
                         rkey=rkey,
@@ -4248,9 +4252,33 @@ class AtprotoKnowledgeBackend:
                     space=effective_scope.space,
                 )
                 if scope_cache_dir.exists() and not scope_cache_dir.is_symlink():
+                    # Protect ONLY valid manifest entries belonging to this target scope
+                    # (e.g. entries whose unlink failed this run); corrupted manifest
+                    # entries missing required identity fields must NOT shield orphans.
                     tracked_pending_paths: set[Path] = set()
-                    for pmeta in pulled_state.values():
+                    for pkey, pmeta in list(pulled_state.items()):
                         if not isinstance(pmeta, dict):
+                            del pulled_state[pkey]
+                            continue
+                        p_url = pmeta.get("pds_url")
+                        p_auth = pmeta.get("authority")
+                        p_col = pmeta.get("collection")
+                        p_rkey = pmeta.get("rkey")
+                        if not (
+                            isinstance(p_url, str)
+                            and p_url
+                            and isinstance(p_auth, str)
+                            and p_auth
+                            and isinstance(p_col, str)
+                            and p_col
+                            and isinstance(p_rkey, str)
+                            and p_rkey
+                        ):
+                            del pulled_state[pkey]
+                            continue
+                        if p_url != pds_url or p_auth != target_did or p_col != collection:
+                            continue
+                        if effective_scope.space and (pmeta.get("space") or None) != effective_scope.space:
                             continue
                         fp_rel = str(pmeta.get("filepath", ""))
                         if fp_rel:
