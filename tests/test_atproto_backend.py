@@ -6075,3 +6075,92 @@ class TestAtprotoRestrictedColumnsIntegration:
                 await db_backend.close()
         finally:
             consumer.close()
+
+    def test_legacy_unrestricted_content_hash_preserved_and_remote_restrictions_pull_cleanly(
+        self, tmp_path
+    ):
+        """Unrestricted entries keep legacy 25f4286 content hash so remote PII updates pull cleanly."""
+        import hashlib
+
+        from sqlkeeper.config import Config, PiiConfig
+        from sqlkeeper.executor import check_query
+        from sqlkeeper.knowledge.atproto import compute_content_hash
+
+        alice = "did:plc:alice123456"
+        pds = MockPdsServer()
+        kdir = tmp_path / "k_legacy_hash"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            handle="alice.example.org",
+            did=alice,
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        try:
+            backend.save_active(
+                "gotcha",
+                "identity",
+                "Users Table",
+                "Users table notes.",
+                tables=["users"],
+            )
+            rep_push = backend.push(allow_public=True)
+            assert rep_push.errors == []
+            assert len(rep_push.pushed) == 1
+            rkey = rep_push.pushed[0].rkey
+
+            # Verify hash matches legacy 25f4286 canonical payload (no `restrictedColumns` key)
+            stored_rec = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+            legacy_canonical = {
+                "type": stored_rec.get("type") or "",
+                "domain": stored_rec.get("domain") or "",
+                "title": stored_rec.get("title") or "",
+                "tables": stored_rec.get("tables") or [],
+                "aliases": stored_rec.get("aliases") or [],
+                "partition_by": stored_rec.get("partition_by") or [],
+                "required_filters": stored_rec.get("required_filters") or [],
+                "table_rules": stored_rec.get("table_rules") or [],
+                "columns": stored_rec.get("columns"),
+                "status": stored_rec.get("status") or "active",
+                "confidence": stored_rec.get("confidence") or "medium",
+                "created": stored_rec.get("created") or "",
+                "validated": stored_rec.get("validated") or "",
+                "deprecated": stored_rec.get("deprecated") or "",
+                "space": stored_rec.get("space") or "",
+                "body": stored_rec.get("body") or "",
+            }
+            legacy_hash = hashlib.sha256(
+                json.dumps(legacy_canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            ).hexdigest()
+            assert stored_rec["contentHash"] == legacy_hash
+
+            # Add ONLY `restrictedColumns: ["email"]` remotely while leaving local file unchanged
+            updated_rec = dict(stored_rec)
+            updated_rec["restrictedColumns"] = ["email"]
+            updated_rec["contentHash"] = compute_content_hash(updated_rec)
+            updated_rec["updatedAt"] = "2026-03-02T00:00:00Z"
+            assert updated_rec["contentHash"] != legacy_hash
+            pds.seed_record(alice, rkey, updated_rec)
+
+            # Pull must NOT skip as conflict; must update local file and enforce block mode
+            rep_pull = backend.pull()
+            assert rep_pull.errors == []
+            assert rep_pull.warnings == []
+            assert len(rep_pull.pulled) == 1
+            rules = backend.get_table_rules()
+            assert any(r.table == "users" and r.restricted_columns == ["email"] for r in rules)
+
+            chk = check_query(
+                "SELECT email FROM users",
+                Config(
+                    dialect="sqlite",
+                    pii=PiiConfig(enabled=True, enforcement="block", redaction="none"),
+                ),
+                table_rules=rules,
+            )
+            assert chk.error is not None
+            assert "Blocked by PII / restricted-column policy:" in chk.error
+        finally:
+            backend.close()

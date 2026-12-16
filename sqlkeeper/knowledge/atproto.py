@@ -732,8 +732,12 @@ def _deserialize_columns(
 
 
 def compute_content_hash(payload: dict[str, Any]) -> str:
-    """Compute a stable SHA-256 hex digest over canonical semantic entry fields."""
-    canonical = {
+    """Compute a stable SHA-256 hex digest over canonical semantic entry fields.
+
+    Preserves byte-for-byte identical hashes for legacy entries with no restricted
+    columns by omitting ``restrictedColumns`` and per-table restriction fields when empty.
+    """
+    canonical: dict[str, Any] = {
         "type": payload.get("type") or "",
         "domain": payload.get("domain") or "",
         "title": payload.get("title") or "",
@@ -741,7 +745,6 @@ def compute_content_hash(payload: dict[str, Any]) -> str:
         "aliases": payload.get("aliases") or [],
         "partition_by": payload.get("partition_by") or [],
         "required_filters": payload.get("required_filters") or [],
-        "restrictedColumns": payload.get("restrictedColumns") or [],
         "table_rules": payload.get("table_rules") or [],
         "columns": payload.get("columns"),
         "status": payload.get("status") or "active",
@@ -752,6 +755,17 @@ def compute_content_hash(payload: dict[str, Any]) -> str:
         "space": payload.get("space") or "",
         "body": payload.get("body") or "",
     }
+    restricted_cols = payload.get("restrictedColumns") or payload.get("restricted_columns") or []
+    if restricted_cols:
+        canonical["restrictedColumns"] = restricted_cols
+    raw_table_rules_camel = payload.get("tableRules") or []
+    table_rule_restrictions = [
+        {"table": tr.get("table", ""), "restrictedColumns": tr.get("restrictedColumns")}
+        for tr in raw_table_rules_camel
+        if isinstance(tr, dict) and tr.get("restrictedColumns")
+    ]
+    if table_rule_restrictions:
+        canonical["tableRuleRestrictedColumns"] = table_rule_restrictions
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 

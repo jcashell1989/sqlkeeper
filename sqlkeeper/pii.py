@@ -666,8 +666,6 @@ _SINGLE_DEDUP_SUFFIX_RE = re.compile(r"^(?P<base>.+)(?::\d+|_\d+)$")
 _LEADING_FUNC_RE = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*)\s*\(")
 
 _FUNC_NAME_ALIASES: dict[str, tuple[str, ...]] = {
-    "substring": ("substring", "substr"),
-    "substr": ("substr", "substring"),
     "extract": ("extract", "date_part"),
     "date_part": ("date_part", "extract"),
     "position": ("position", "strpos", "instr", "charindex"),
@@ -708,9 +706,53 @@ _FUNC_NAME_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _compact_sql_outside_quotes(name: str) -> str:
+    """Strip whitespace ONLY outside quoted segments (``"..."``, `` `...` ``, ``'...'``).
+
+    Preserves spaces inside quoted identifiers/literals so ``upper("e mail")`` never
+    collapses into ``upper(email)``, while normalizing punctuation spacing such as
+    ``COALESCE(email, "name")`` -> ``coalesce(email,"name")``.
+    """
+    out: list[str] = []
+    quote_char: str | None = None
+    s = name.strip()
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
+        if quote_char is not None:
+            out.append(ch)
+            if ch == quote_char:
+                if i + 1 < n and s[i + 1] == quote_char:
+                    out.append(s[i + 1])
+                    i += 2
+                    continue
+                quote_char = None
+            i += 1
+            continue
+        if ch in ('"', "`", "'"):
+            quote_char = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch.isspace():
+            if (
+                out
+                and (out[-1].isalnum() or out[-1] == "_")
+                and i + 1 < n
+                and (s[i + 1].isalnum() or s[i + 1] == "_")
+            ):
+                out.append(" ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out).lower()
+
+
 def _compact_identifier(name: str) -> str:
-    """Return a lowercased, whitespace-stripped identifier for normalized matching."""
-    return re.sub(r"\s+", "", name.strip()).lower()
+    """Return a lowercased expression name compacted outside quoted segments."""
+    return _compact_sql_outside_quotes(name)
 
 
 def _unquote_expr_name(name: str) -> str:
@@ -720,9 +762,8 @@ def _unquote_expr_name(name: str) -> str:
 
 
 def _unquote_compact_expr_name(name: str) -> str:
-    """Return lowercased, whitespace- and identifier-quote-stripped expression name."""
-    stripped = name.replace('"', "").replace("`", "")
-    return re.sub(r"\s+", "", stripped.strip()).lower()
+    """Return quote-stripped expression name compacted only outside quoted segments."""
+    return _compact_sql_outside_quotes(name).replace('"', "").replace("`", "")
 
 
 def _expr_name_variants(name: str) -> tuple[str, ...]:
@@ -876,11 +917,15 @@ def _unaliased_expr_name_groups(
             except Exception:
                 pass
 
-        expanded_forms = list(raw_forms)
+        expanded_forms: list[str] = []
+        is_substr_call = isinstance(node, exp.Substring) and "start" in (node.meta or {})
         for form in raw_forms:
             lower_form = form.lower()
-            if lower_form.startswith("substring("):
+            if is_substr_call and lower_form.startswith("substring("):
+                # Preserve exact SUBSTR(...) spelling without cross-polluting SUBSTRING(...)
                 expanded_forms.append("substr(" + form[len("substring(") :])
+            else:
+                expanded_forms.append(form)
             if " as text)" in lower_form:
                 expanded_forms.append(
                     re.sub(r"\s+as\s+text\)", " AS VARCHAR)", form, flags=re.IGNORECASE)
@@ -986,23 +1031,31 @@ def _unaliased_expr_name_groups(
                 _add_secondary("rtrim")
             else:
                 _add_secondary("btrim")
-        fn_name = (unwrapped.sql_name() or "").strip().lower()
-        if fn_name and fn_name != "anonymous":
-            _add_secondary(fn_name)
-            for alias_name in _FUNC_NAME_ALIASES.get(fn_name, ()):
-                _add_secondary(alias_name)
-        lead_forms = list(expanded)
-        try:
-            lead_forms.append(unwrapped.sql(dialect="postgres"))
-        except Exception:
-            pass
-        for form in lead_forms:
-            match = _LEADING_FUNC_RE.match(form.strip())
-            if match:
-                lead = match.group(1).lower()
-                _add_secondary(lead)
-                for alias_name in _FUNC_NAME_ALIASES.get(lead, ()):
+        if isinstance(unwrapped, exp.Substring):
+            # Distinguish PostgreSQL's `substr` vs `substring` output names cleanly:
+            # SQLGlot attaches token span metadata to SUBSTR(...) calls, not SUBSTRING(...).
+            if "start" in (unwrapped.meta or {}):
+                _add_secondary("substr")
+            else:
+                _add_secondary("substring")
+        else:
+            fn_name = (unwrapped.sql_name() or "").strip().lower()
+            if fn_name and fn_name != "anonymous":
+                _add_secondary(fn_name)
+                for alias_name in _FUNC_NAME_ALIASES.get(fn_name, ()):
                     _add_secondary(alias_name)
+            lead_forms = list(expanded)
+            try:
+                lead_forms.append(unwrapped.sql(dialect="postgres"))
+            except Exception:
+                pass
+            for form in lead_forms:
+                match = _LEADING_FUNC_RE.match(form.strip())
+                if match:
+                    lead = match.group(1).lower()
+                    _add_secondary(lead)
+                    for alias_name in _FUNC_NAME_ALIASES.get(lead, ()):
+                        _add_secondary(alias_name)
     elif isinstance(unwrapped, (exp.Binary, exp.DPipe, exp.Unary, exp.Predicate)):
         _add_secondary("?column?")
     elif isinstance(unwrapped, exp.Subquery):
@@ -1223,7 +1276,7 @@ class _PiiAnalyzer:
             if col_lower in summary.named_direct:
                 origins.extend(summary.named_direct[col_lower])
                 matched_restricted_direct = True
-            else:
+            elif col_lower not in summary.known_unrestricted_explicit:
                 for variant in col_variants:
                     if variant in summary.generated_direct:
                         origins.extend(summary.generated_direct[variant])
@@ -2106,133 +2159,114 @@ class _PiiAnalyzer:
             left_has_unnamed = any(not s.is_wildcard and not s.output_name for s in left.slots)
             left_names = [s.output_name for s in left.slots if not s.is_wildcard and s.output_name]
             has_dup_names = len(left_names) != len(set(left_names))
-            by_explicit: dict[str, _OutputSlot] = {}
-            by_unaliased_norm: dict[str, _OutputSlot] = {}
-            slots: list[_OutputSlot] = []
+            alias_cols = _explicit_alias_column_specs(expr.parent)
 
-            def _explicit_by_name_keys(s: _OutputSlot) -> list[str]:
-                if s.output_name:
-                    # Explicit aliases match case-insensitively WITHOUT removing or collapsing whitespace.
-                    return [s.output_name]
-                keys: list[str] = []
-                for item in s.primary_generated_names:
-                    if item and item not in keys:
-                        keys.append(item)
-                return keys
+            def _build_by_name_slots(*, allow_explicit_unaliased_merge: bool) -> tuple[list[_OutputSlot], bool]:
+                by_explicit: dict[str, _OutputSlot] = {}
+                by_unaliased: dict[str, _OutputSlot] = {}
+                built: list[_OutputSlot] = []
+                local_taints_all = False
 
-            def _unaliased_norm_keys(s: _OutputSlot) -> list[str]:
-                if s.output_name:
-                    return []
-                keys: list[str] = []
-                for item in s.primary_generated_names:
-                    for variant in _expr_name_variants(item):
-                        if variant not in keys:
-                            keys.append(variant)
-                return keys
+                def _exact_unaliased_forms(s: _OutputSlot) -> list[str]:
+                    # Exact case-insensitive SQL forms WITHOUT removing whitespace inside
+                    # expressions (so `"lower( email)"` never matches `lower(email)`, while
+                    # `"lower(email)"` matches both `LOWER(email)` and `lower("email")`).
+                    forms: list[str] = []
+                    for item in s.primary_generated_names:
+                        # Skip compact/parenthesized variants that stripped spaces or wrapped outer parens
+                        norm = item.lower()
+                        if norm and norm not in forms:
+                            forms.append(norm)
+                    return forms
 
-            for b_idx, branch in enumerate(branches):
-                for slot in branch.slots:
-                    if slot.is_wildcard:
-                        continue
-                    explicit_keys = _explicit_by_name_keys(slot)
-                    norm_keys = _unaliased_norm_keys(slot)
-                    existing: _OutputSlot | None = None
-                    for key in explicit_keys:
-                        cand_existing = by_explicit.get(key)
-                        if cand_existing is not None:
-                            existing = cand_existing
-                            break
-                    if existing is None:
+                for b_idx, branch in enumerate(branches):
+                    for slot in branch.slots:
+                        if slot.is_wildcard:
+                            continue
+                        existing: _OutputSlot | None = None
                         if slot.output_name:
-                            # Allow an explicit expression-quoted alias (e.g. `"COALESCE(email, ""name"")"`)
-                            # to align with an unaliased expression slot from another branch,
-                            # without ever conflating two distinct explicit aliases like `"c d"` and `cd`.
-                            for variant in _expr_name_variants(slot.output_name):
-                                cand_existing = by_unaliased_norm.get(variant)
-                                if cand_existing is not None:
-                                    existing = cand_existing
+                            existing = by_explicit.get(slot.output_name)
+                            if existing is None and allow_explicit_unaliased_merge:
+                                existing = by_unaliased.get(slot.output_name)
+                        elif slot.primary_generated_names:
+                            un_forms = _exact_unaliased_forms(slot)
+                            for form in un_forms:
+                                existing = by_unaliased.get(form)
+                                if existing is not None:
                                     break
-                        else:
-                            for key in norm_keys:
-                                cand_existing = by_unaliased_norm.get(key)
-                                if cand_existing is not None:
-                                    existing = cand_existing
-                                    break
-                            if existing is None and norm_keys:
-                                norm_set = set(norm_keys)
-                                for cand_slot in slots:
-                                    if (
-                                        not cand_slot.is_wildcard
-                                        and cand_slot.output_name
-                                        and (
-                                            "(" in cand_slot.output_name
-                                            or '"' in cand_slot.output_name
-                                            or "`" in cand_slot.output_name
-                                        )
-                                        and any(
-                                            v in norm_set
-                                            for v in _expr_name_variants(cand_slot.output_name)
-                                        )
-                                    ):
-                                        existing = cand_slot
+                            if existing is None and allow_explicit_unaliased_merge:
+                                for form in un_forms:
+                                    existing = by_explicit.get(form)
+                                    if existing is not None:
                                         break
 
-                    if existing is not None:
-                        existing.direct_origins = _dedup_origins(
-                            [*existing.direct_origins, *slot.direct_origins]
-                        )
-                        existing.wildcard_origins = _merge_wildcards(
-                            [*existing.wildcard_origins, *slot.wildcard_origins]
-                        )
-                        if existing.output_name is None and slot.output_name:
-                            existing.output_name = slot.output_name
-                            existing.display_name = slot.display_name
-                            existing.quoted = slot.quoted
-                        merged_prim = list(existing.primary_generated_names)
-                        for pgn in slot.primary_generated_names:
-                            if pgn not in merged_prim:
-                                merged_prim.append(pgn)
-                        existing.primary_generated_names = tuple(merged_prim)
-                        merged_gen = list(existing.generated_names)
-                        for gn in slot.generated_names:
-                            if gn not in merged_gen:
-                                merged_gen.append(gn)
-                        existing.generated_names = tuple(merged_gen)
-                        for key in explicit_keys:
-                            by_explicit.setdefault(key, existing)
-                        for key in norm_keys:
-                            by_unaliased_norm.setdefault(key, existing)
-                    else:
-                        exact = (
-                            (not any_wc)
-                            and (b_idx == 0 or not left_has_unnamed)
-                            and (not has_dup_names)
-                        )
-                        new_slot = _OutputSlot(
-                            ordinal=len(slots),
-                            has_exact_ordinal=exact,
-                            output_name=slot.output_name,
-                            display_name=slot.display_name,
-                            direct_origins=list(slot.direct_origins),
-                            wildcard_origins=list(slot.wildcard_origins),
-                            fixed_width=not slot.is_dynamic_columns,
-                            is_dynamic_columns=slot.is_dynamic_columns,
-                            generated_names=slot.generated_names,
-                            quoted=slot.quoted,
-                            primary_generated_names=slot.primary_generated_names,
-                        )
-                        slots.append(new_slot)
-                        for key in explicit_keys:
-                            by_explicit[key] = new_slot
-                        for key in norm_keys:
-                            by_unaliased_norm[key] = new_slot
-                        if (
-                            (slot.direct_origins or slot.wildcard_origins)
-                            and not exact
-                            and not explicit_keys
-                            and not norm_keys
-                        ):
-                            taints_all = True
+                        if existing is not None:
+                            existing.direct_origins = _dedup_origins(
+                                [*existing.direct_origins, *slot.direct_origins]
+                            )
+                            existing.wildcard_origins = _merge_wildcards(
+                                [*existing.wildcard_origins, *slot.wildcard_origins]
+                            )
+                            if existing.output_name is None and slot.output_name:
+                                existing.output_name = slot.output_name
+                                existing.display_name = slot.display_name
+                                existing.quoted = slot.quoted
+                            merged_prim = list(existing.primary_generated_names)
+                            for pgn in slot.primary_generated_names:
+                                if pgn not in merged_prim:
+                                    merged_prim.append(pgn)
+                            existing.primary_generated_names = tuple(merged_prim)
+                            merged_gen = list(existing.generated_names)
+                            for gn in slot.generated_names:
+                                if gn not in merged_gen:
+                                    merged_gen.append(gn)
+                            existing.generated_names = tuple(merged_gen)
+                            if slot.output_name:
+                                by_explicit.setdefault(slot.output_name, existing)
+                            for form in _exact_unaliased_forms(slot):
+                                by_unaliased.setdefault(form, existing)
+                        else:
+                            exact = (
+                                (not any_wc)
+                                and (b_idx == 0 or not left_has_unnamed)
+                                and (not has_dup_names)
+                            )
+                            new_slot = _OutputSlot(
+                                ordinal=len(built),
+                                has_exact_ordinal=exact,
+                                output_name=slot.output_name,
+                                display_name=slot.display_name,
+                                direct_origins=list(slot.direct_origins),
+                                wildcard_origins=list(slot.wildcard_origins),
+                                fixed_width=not slot.is_dynamic_columns,
+                                is_dynamic_columns=slot.is_dynamic_columns,
+                                generated_names=slot.generated_names,
+                                quoted=slot.quoted,
+                                primary_generated_names=slot.primary_generated_names,
+                            )
+                            built.append(new_slot)
+                            if slot.output_name:
+                                by_explicit[slot.output_name] = new_slot
+                            for form in _exact_unaliased_forms(slot):
+                                by_unaliased.setdefault(form, new_slot)
+                            if (
+                                (slot.direct_origins or slot.wildcard_origins)
+                                and not exact
+                                and not slot.output_name
+                                and not slot.primary_generated_names
+                            ):
+                                local_taints_all = True
+                return built, local_taints_all
+
+            slots, local_taints = _build_by_name_slots(allow_explicit_unaliased_merge=True)
+            # If the outer query specifies more positional column aliases than our merged
+            # BY NAME slot count (e.g. `z(a, b)` when DuckDB auto-quoted an identifier in
+            # `COALESCE(email, "name")` so it did NOT merge with `AS "COALESCE(email, name)"`),
+            # keep explicit and unaliased slots separate so positional aliases map accurately.
+            if alias_cols and len(alias_cols) > len(slots):
+                slots, local_taints = _build_by_name_slots(allow_explicit_unaliased_merge=False)
+            if local_taints:
+                taints_all = True
 
             # Prevent secondary dialect names (e.g. PG `"lower"`) on an unaliased BY NAME
             # expression slot (`lower(email)`) from colliding with a distinct explicit slot
@@ -2404,6 +2438,36 @@ class _PiiAnalyzer:
             known_unrestricted_generated,
             unaliased_restricted_expr_origins,
         ) = _build_scope_slot_indices(slots)
+
+        if by_name:
+            # When an explicit alias in one BY NAME branch matches the EXACT primary SQL
+            # expression name of a restricted unaliased slot in another branch (e.g.
+            # `id AS "lower(email)"` + `lower(email)`), DuckDB merges them into one column
+            # at runtime. Mark that exact name restricted in `named_direct` for by-name
+            # outer lookups while keeping separate positional slots for `z(a, b)` aliasing.
+            for s_un in slots:
+                if s_un.is_wildcard or s_un.output_name is not None or not s_un.primary_generated_names:
+                    continue
+                un_origins = _dedup_origins(
+                    [
+                        *s_un.direct_origins,
+                        *(
+                            _wildcards_to_direct_origins(s_un.wildcard_origins)
+                            if s_un.wildcard_origins
+                            else []
+                        ),
+                    ]
+                )
+                if not un_origins:
+                    continue
+                exact_prim = set(s_un.primary_generated_names)
+                for s_exp in slots:
+                    if s_exp.is_wildcard or not s_exp.output_name:
+                        continue
+                    if s_exp.output_name in exact_prim:
+                        named_direct[s_exp.output_name] = _dedup_origins(
+                            [*named_direct.get(s_exp.output_name, []), *un_origins]
+                        )
 
         summary = _ScopeSummary(
             slots=slots,
@@ -3176,6 +3240,49 @@ def apply_redaction(
                     ):
                         ordinals_aligned = False
                         break
+                if ordinals_aligned:
+                    # Cross-slot ambiguity guard: if a restricted slot and an unrestricted
+                    # slot have distinct runtime column names that cross-match each other's
+                    # slots, positional order cannot be trusted (e.g. reordered MCP dict
+                    # keys for overlapping generated names).
+                    positioned_specs = [
+                        s
+                        for s in analysis.output_slots
+                        if s.ordinal is not None and 0 <= s.ordinal < num_cols
+                    ]
+                    for spec_r in positioned_specs:
+                        if not spec_r.is_restricted:
+                            continue
+                        r_idx = spec_r.ordinal
+                        assert r_idx is not None
+                        for spec_u in positioned_specs:
+                            if spec_u.is_restricted or spec_u.ordinal == r_idx:
+                                continue
+                            u_idx = spec_u.ordinal
+                            assert u_idx is not None
+                            if (
+                                exact_cols[r_idx] != exact_cols[u_idx]
+                                and _slot_matches_runtime_col(
+                                    spec_r,
+                                    exact_cols[u_idx],
+                                    norm_cols[u_idx],
+                                    case_distinct_lowers=case_distinct_lowers,
+                                    exact_cols=exact_cols,
+                                    norm_cols=norm_cols,
+                                )
+                                and _slot_matches_runtime_col(
+                                    spec_u,
+                                    exact_cols[r_idx],
+                                    norm_cols[r_idx],
+                                    case_distinct_lowers=case_distinct_lowers,
+                                    exact_cols=exact_cols,
+                                    norm_cols=norm_cols,
+                                )
+                            ):
+                                ordinals_aligned = False
+                                break
+                        if not ordinals_aligned:
+                            break
             else:
                 for exp_idx, exp_name in analysis.expected_output_names.items():
                     if exp_idx < 0 or exp_idx >= num_cols or not _matches_expected_col_name(
