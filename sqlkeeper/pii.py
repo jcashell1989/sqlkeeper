@@ -1094,6 +1094,9 @@ def _expr_column_and_literal_tokens(
     bool,
     tuple[str, ...],
     int,
+    bool,
+    bool,
+    int,
 ]:
     """Return ordered ``(cols, nums, strs, bools, funcs, comp_ops, arith_ops, not_count, null_count, has_case, has_simple_case)``.
 
@@ -1190,8 +1193,28 @@ def _expr_column_and_literal_tokens(
     not_count = 0
     null_count = 0
     array_ctor_count = 0
+    has_is_pred = False
+    has_distinct = False
     has_case = bool(_ANY_CASE_ANYWHERE_RE.search(masked_no_nums))
     has_simple_case = bool(_SIMPLE_CASE_ANYWHERE_RE.search(masked_no_nums))
+    subscripts = 0
+    for idx_ch, ch in enumerate(masked):
+        if ch != "[":
+            continue
+        j = idx_ch - 1
+        while j >= 0 and masked[j].isspace():
+            j -= 1
+        if j < 0:
+            continue
+        if masked[j] in (")", "]", '"', "`"):
+            subscripts += 1
+        elif masked[j].isalnum() or masked[j] == "_":
+            w_start = j
+            while w_start > 0 and (masked[w_start - 1].isalnum() or masked[w_start - 1] == "_"):
+                w_start -= 1
+            word = _ascii_lower(masked[w_start : j + 1])
+            if word != "array" and word not in _SQL_EXPR_NON_VALUE_KEYWORDS:
+                subscripts += 1
     seg_n = len(masked_no_nums)
     for match in _EXPR_TOKEN_RE.finditer(masked_no_nums):
         raw_tok = match.group(0)
@@ -1200,6 +1223,12 @@ def _expr_column_and_literal_tokens(
         prev_char = masked_no_nums[start - 1] if start > 0 else ""
         if tok == "not" and prev_char not in ('"', "`", "."):
             not_count += 1
+            continue
+        if tok == "is" and prev_char not in ('"', "`", "."):
+            has_is_pred = True
+            continue
+        if tok == "distinct" and prev_char not in ('"', "`", "."):
+            has_distinct = True
             continue
         if tok in ("and", "or") and prev_char not in ('"', "`", "."):
             logic_ops.append(tok)
@@ -1251,6 +1280,9 @@ def _expr_column_and_literal_tokens(
         has_simple_case,
         tuple(logic_ops),
         array_ctor_count,
+        has_is_pred,
+        has_distinct,
+        subscripts,
     )
 
 
@@ -1294,6 +1326,9 @@ def _leading_func_name(text: str) -> str | None:
     stripped = _unwrap_outer_parens(text)
     m = _FUNC_CALL_TOKEN_RE.match(stripped)
     if not m:
+        return None
+    fn_name = _ascii_lower(m.group(1))
+    if fn_name in _SQL_EXPR_NON_VALUE_KEYWORDS:
         return None
     depth = 0
     quote: str | None = None
@@ -1401,6 +1436,8 @@ def _bool_grouping_shape(
             if isinstance(inner, (exp.And, exp.Or, exp.Not)):
                 return ("Not", _shape(inner))
             return "leaf" if ignore_leaf_not else ("Not", "leaf")
+        if node.find(exp.And, exp.Or, exp.Not) is not None:
+            return tuple(_shape(child) for child in node.iter_expressions())
         return "leaf"
 
     return _shape(parsed)
@@ -1430,6 +1467,9 @@ def _expr_alias_could_match(
         _alias_has_simple_case,
         alias_logic_ops,
         alias_array_ctors,
+        alias_has_is_pred,
+        alias_has_distinct,
+        alias_subscripts,
     ) = _expr_column_and_literal_tokens(alias_key)
     (
         expr_cols,
@@ -1445,6 +1485,9 @@ def _expr_alias_could_match(
         expr_has_simple_case,
         expr_logic_ops,
         expr_array_ctors,
+        expr_has_is_pred,
+        expr_has_distinct,
+        expr_subscripts,
     ) = _expr_column_and_literal_tokens(expr_sql)
 
     f_alias = _leading_func_name(alias_key)
@@ -1476,6 +1519,12 @@ def _expr_alias_could_match(
     if not is_bounded_case and alias_array_ctors != expr_array_ctors:
         return False
 
+    if not is_bounded_case and alias_subscripts != expr_subscripts:
+        return False
+
+    if not is_bounded_case and alias_has_is_pred != expr_has_is_pred:
+        return False
+
     if not is_bounded_case and alias_logic_ops != expr_logic_ops:
         return False
 
@@ -1483,11 +1532,17 @@ def _expr_alias_could_match(
         f in ("like_escape", "ilike_escape", "not_like_escape", "not_ilike_escape")
         for f in (*alias_funcs, *expr_funcs)
     )
+    has_is_distinct_bridge = bool(
+        alias_has_is_pred
+        and expr_has_is_pred
+        and (alias_bools or expr_bools)
+        and (alias_has_distinct != expr_has_distinct)
+    )
     if not is_bounded_case:
         if alias_not_count == expr_not_count:
             if alias_comp_ops and expr_comp_ops and alias_comp_ops != expr_comp_ops:
                 return False
-        elif has_escape_not_diff:
+        elif has_escape_not_diff or has_is_distinct_bridge:
             if (
                 alias_comp_ops
                 and expr_comp_ops
@@ -1500,13 +1555,14 @@ def _expr_alias_could_match(
             and expr_comp_ops
             and _comp_ops_valid_negation(alias_comp_ops, expr_comp_ops)
         ):
-            # When NOT counts differ without ambiguous escape rewrites, every differing
-            # comparison operator must be an exact DuckDB negation pair (e.g. `~~*` <-> `!~~*`).
+            # When NOT counts differ without ambiguous escape or IS [NOT] TRUE/FALSE rewrites,
+            # every differing comparison operator must be an exact DuckDB negation pair.
             return False
 
     if not is_bounded_case and (alias_logic_ops or expr_logic_ops):
         ignore_leaf_not = bool(
             has_escape_not_diff
+            or has_is_distinct_bridge
             or (alias_comp_ops and expr_comp_ops and alias_not_count != expr_not_count)
         )
         alias_shape = _bool_grouping_shape(alias_key, ignore_leaf_not=ignore_leaf_not)
@@ -1605,6 +1661,8 @@ def _expr_alias_could_match(
             or alias_logic_ops
             or cmp_alias_funcs
             or alias_has_case
+            or alias_not_count > 0
+            or alias_has_is_pred
         )
     return True
 
@@ -1969,8 +2027,12 @@ def _is_array_keyword_syntax(
     source_sql: str | None,
     dialect: str | None,
 ) -> bool | None:
-    """Return True for ``ARRAY[...]``, False for ``[...]``, or None when ambiguous (e.g. ``ARRAY[NULL]``, ``ARRAY[]``)."""
+    """Return True for ``ARRAY[...]``, False for ``[...]``/``list_value(...)``, or None when ambiguous."""
     if not source_sql:
+        return False
+    # Explicit `list_value(...)` calls parse to `exp.Array` with a function token span in `meta`.
+    arr_meta = arr_node.meta or {}
+    if isinstance(arr_meta.get("start"), int) and isinstance(arr_meta.get("end"), int):
         return False
     if not _ARRAY_WORD_RE.search(source_sql):
         return False
@@ -2005,7 +2067,7 @@ def _is_array_keyword_syntax(
 
         tokens = Dialect.get_or_raise(dialect).tokenize(source_sql[:elem_start])
         # Walk back to `arr_node`'s own opening `[`, skipping matched `[]` / `()` and
-        # `skip_enclosing_brackets` inner array opening brackets.
+        # `skip_enclosing_brackets` inner array opening brackets or `list_value(` calls.
         bracket_depth = 0
         paren_depth = 0
         idx = len(tokens) - 1
@@ -2023,8 +2085,14 @@ def _is_array_keyword_syntax(
                         return idx > 0 and tokens[idx - 1].token_type == TokenType.ARRAY
             elif tt == TokenType.R_PAREN:
                 paren_depth += 1
-            elif tt == TokenType.L_PAREN and paren_depth > 0:
-                paren_depth -= 1
+            elif tt == TokenType.L_PAREN:
+                if paren_depth > 0:
+                    paren_depth -= 1
+                elif idx > 0 and _ascii_lower(tokens[idx - 1].text) == "list_value":
+                    if skip_enclosing_brackets > 0:
+                        skip_enclosing_brackets -= 1
+                    else:
+                        return False
             idx -= 1
         return False
     except Exception:
@@ -2373,6 +2441,11 @@ def _canonicalize_duckdb_ast(
         if isinstance(cur, exp.Array):
             if (cur.meta or {}).get("duckdb_array_kw") is True:
                 return cur
+            if (cur.meta or {}).get("duckdb_array_kw") is False:
+                return exp.Dot(
+                    this=exp.Identifier(this="main"),
+                    expression=exp.Anonymous(this="list_value", expressions=list(cur.expressions)),
+                )
             if (cur.meta or {}).get("duckdb_array_kw") is None and _is_array_keyword_syntax(
                 cur, source_sql, dialect
             ) is True:
@@ -2382,6 +2455,13 @@ def _canonicalize_duckdb_ast(
                 this=exp.Identifier(this="main"),
                 expression=exp.Anonymous(this="list_value", expressions=list(cur.expressions)),
             )
+        if isinstance(cur, exp.Bracket):
+            raw_br = (cur.meta or {}).get("duckdb_raw_bracket_exprs")
+            if raw_br:
+                cur.meta["duckdb_raw_bracket_exprs"] = [
+                    _rewrite(item.copy(), in_window_target=False) for item in raw_br
+                ]
+            return cur
         if isinstance(cur, exp.Not) and cur.this is not None:
             inner = cur.this
             while isinstance(inner, exp.Paren) and inner.this is not None:
@@ -2551,9 +2631,31 @@ def _restore_source_func_names(
                     cur.set(arg_key, new_list)
 
         if isinstance(cur, exp.Array):
+            arr_meta = cur.meta or {}
+            a_start = arr_meta.get("start")
+            a_end = arr_meta.get("end")
+            if (
+                isinstance(a_start, int)
+                and isinstance(a_end, int)
+                and 0 <= a_start <= a_end < sql_len
+                and _next_token_is_lparen(source_sql[a_end + 1 :], dialect)
+            ):
+                raw_fn = source_sql[a_start : a_end + 1]
+                orig_fn = (
+                    raw_fn[1:-1]
+                    if len(raw_fn) >= 2 and raw_fn[0] == raw_fn[-1] and raw_fn[0] in ('"', "`")
+                    else raw_fn
+                )
+                if _PLAIN_SQL_IDENT_RE.match(orig_fn):
+                    anon = exp.Anonymous(this=orig_fn, expressions=list(cur.expressions))
+                    anon.meta["start"] = a_start
+                    anon.meta["end"] = a_end
+                    return anon
             arr_kind = _is_array_keyword_syntax(cur, source_sql, dialect)
             if arr_kind is True:
                 cur.meta["duckdb_array_kw"] = True
+            elif arr_kind is False:
+                cur.meta["duckdb_array_kw"] = False
             elif arr_kind is None:
                 if proj_tokens is not None:
                     from sqlglot.tokens import TokenType
@@ -2575,8 +2677,97 @@ def _restore_source_func_names(
                         cur.meta["duckdb_array_kw"] = True
                     elif has_arr_kw or not has_plain_arr:
                         cur.meta["duckdb_array_ambiguous"] = True
+                    else:
+                        cur.meta["duckdb_array_kw"] = False
                 else:
                     cur.meta["duckdb_array_ambiguous"] = True
+            return cur
+        if isinstance(cur, exp.Bracket) and cur.this is not None and cur.expressions:
+            has_folded_idx = any(_node_source_span(ix)[0] is None for ix in cur.expressions)
+            if has_folded_idx:
+                restored_br = False
+                try:
+                    from sqlglot.dialects.dialect import Dialect
+                    from sqlglot.tokens import TokenType
+
+                    start_after: int | None = None
+                    close_brackets = 0
+                    prev_br_end = (cur.this.meta or {}).get("duckdb_bracket_close_end")
+                    if isinstance(prev_br_end, int):
+                        start_after = prev_br_end + 1
+                    elif not isinstance(cur.this, exp.Bracket):
+                        r_end: int | None = None
+                        r_node: exp.Expression | None = None
+                        for sub in cur.this.walk():
+                            e_off = (sub.meta or {}).get("end")
+                            if isinstance(e_off, int) and (r_end is None or e_off > r_end):
+                                r_end = e_off
+                                r_node = sub
+                        if r_end is not None and r_node is not None and 0 <= r_end < sql_len:
+                            start_after = r_end + 1
+                            prev_n: exp.Expression = r_node
+                            p_cur: exp.Expression | None = r_node
+                            while p_cur is not None:
+                                if isinstance(p_cur, exp.Array) or (
+                                    isinstance(p_cur, exp.Bracket) and prev_n is not p_cur.this
+                                ):
+                                    close_brackets += 1
+                                if p_cur is cur.this:
+                                    break
+                                prev_n = p_cur
+                                p_cur = p_cur.parent
+                    if start_after is not None and 0 <= start_after < sql_len:
+                        d_inst = Dialect.get_or_raise(dialect)
+                        after_toks = d_inst.tokenize(source_sql[start_after:])
+                        ti = 0
+                        n_toks = len(after_toks)
+                        while ti < n_toks:
+                            tt = after_toks[ti].token_type
+                            if tt == TokenType.R_BRACKET and close_brackets > 0:
+                                close_brackets -= 1
+                                ti += 1
+                            elif tt == TokenType.R_PAREN:
+                                ti += 1
+                            else:
+                                break
+                        if (
+                            close_brackets == 0
+                            and ti < n_toks
+                            and after_toks[ti].token_type == TokenType.L_BRACKET
+                        ):
+                            open_end = start_after + after_toks[ti].end + 1
+                            b_depth = 1
+                            ti += 1
+                            close_tok_start: int | None = None
+                            close_tok_end: int | None = None
+                            while ti < n_toks and b_depth > 0:
+                                tt = after_toks[ti].token_type
+                                if tt == TokenType.L_BRACKET:
+                                    b_depth += 1
+                                elif tt == TokenType.R_BRACKET:
+                                    b_depth -= 1
+                                    if b_depth == 0:
+                                        close_tok_start = start_after + after_toks[ti].start
+                                        close_tok_end = start_after + after_toks[ti].end
+                                        break
+                                ti += 1
+                            if (
+                                close_tok_start is not None
+                                and close_tok_end is not None
+                                and open_end <= close_tok_start <= sql_len
+                            ):
+                                raw_inner = source_sql[open_end:close_tok_start].strip()
+                                if raw_inner:
+                                    parsed_ix = sqlglot.parse_one(raw_inner, read=dialect)
+                                    cur.meta["duckdb_raw_bracket_exprs"] = [
+                                        _restore_source_func_names(parsed_ix, raw_inner, dialect)
+                                    ]
+                                    cur.meta["duckdb_bracket_close_end"] = close_tok_end
+                                    restored_br = True
+                except Exception:
+                    restored_br = False
+                if not restored_br:
+                    cur.meta["duckdb_bracket_ambiguous"] = True
             return cur
         meta = cur.meta or {}
         start = meta.get("start")
@@ -2688,7 +2879,7 @@ def _restore_source_func_names(
 
 
 def _render_expr_sql(rnode: exp.Expression, dialect: str | None) -> str:
-    """Render ``rnode`` preserving restored infix ``**`` / ``^`` and ``ARRAY[...]`` syntax."""
+    """Render ``rnode`` preserving restored infix ``**`` / ``^``, ``ARRAY[...]``, and raw bracket indices."""
     has_infix_pow = any(
         isinstance(p, exp.Pow) and "duckdb_pow_op" in (p.meta or {})
         for p in rnode.find_all(exp.Pow)
@@ -2697,7 +2888,11 @@ def _render_expr_sql(rnode: exp.Expression, dialect: str | None) -> str:
         isinstance(a, exp.Array) and (a.meta or {}).get("duckdb_array_kw")
         for a in rnode.find_all(exp.Array)
     )
-    if not has_infix_pow and not has_array_kw:
+    has_raw_bracket = any(
+        isinstance(b, exp.Bracket) and bool((b.meta or {}).get("duckdb_raw_bracket_exprs"))
+        for b in rnode.find_all(exp.Bracket)
+    )
+    if not has_infix_pow and not has_array_kw and not has_raw_bracket:
         return rnode.sql(dialect=dialect) if dialect else rnode.sql()
     from sqlglot.dialects.dialect import Dialect
 
@@ -2733,6 +2928,22 @@ def _render_expr_sql(rnode: exp.Expression, dialect: str | None) -> str:
             return self.function_fallback_sql(e)
 
         transforms[exp.Array] = _render_array
+    if has_raw_bracket:
+        orig_br = gen.TRANSFORMS.get(exp.Bracket)
+        orig_br_handler = getattr(gen, "bracket_sql", None)
+
+        def _render_bracket(self: Any, e: exp.Bracket) -> str:
+            raw_exprs = (e.meta or {}).get("duckdb_raw_bracket_exprs")
+            if raw_exprs:
+                idxs = ", ".join(self.sql(item) for item in raw_exprs)
+                return f"{self.sql(e, 'this')}[{idxs}]"
+            if orig_br is not None:
+                return orig_br(self, e)
+            if orig_br_handler is not None:
+                return orig_br_handler(e)
+            return self.function_fallback_sql(e)
+
+        transforms[exp.Bracket] = _render_bracket
     gen.TRANSFORMS = transforms
     return gen.sql(rnode)
 
@@ -2830,6 +3041,11 @@ def _unaliased_expr_name_groups(
                             p.meta["duckdb_pow_op"] = "**" if ((mask >> p_idx) & 1) else "^"
                             p_idx += 1
                     render_nodes.append(clone_pow)
+        if ambiguous_out is not None and any(
+            isinstance(b, exp.Bracket) and (b.meta or {}).get("duckdb_bracket_ambiguous")
+            for b in base_node.find_all(exp.Bracket)
+        ):
+            ambiguous_out.append(True)
         ambig_arr_count = sum(
             1
             for a in base_node.find_all(exp.Array)
@@ -2902,7 +3118,9 @@ def _unaliased_expr_name_groups(
         # (such as prefix vs infix `NOT ... LIKE/ILIKE ESCAPE`, or `[x]` vs `ARRAY[x]`),
         # emit the canonical DuckDB AST forms FIRST so `by_unaliased_exact` uses DuckDB's real name.
         prefer_duckdb_canonical = dialect == "duckdb" and (
-            base_node.find(exp.Escape) is not None or base_node.find(exp.Array) is not None
+            base_node.find(exp.Escape) is not None
+            or base_node.find(exp.Array) is not None
+            or base_node.find(exp.Bracket) is not None
         )
 
         expanded_forms: list[str] = []

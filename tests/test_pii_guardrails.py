@@ -7886,3 +7886,182 @@ class TestCodexRound35PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound36PiiFixes:
+    """Regression tests for Codex round-36 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r36_findings_1_to_5_is_true_list_value_nested_arrays_brackets_null_not(self):
+        """IS [NOT] TRUE/FALSE, explicit list_value(), mixed nested arrays, folded subscripts, NULL NOT/IS."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        cases = (
+            # Finding 1: DuckDB IS [NOT] TRUE/FALSE -> IS [NOT] DISTINCT FROM true/false
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT 1 IS TRUE "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "(CAST(1 AS BOOLEAN) IS NOT DISTINCT FROM true)", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT 1 IS NOT TRUE "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "(CAST(1 AS BOOLEAN) IS DISTINCT FROM true)", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT 1 IS NOT FALSE "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "(CAST(1 AS BOOLEAN) IS DISTINCT FROM false)", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT 1 IS TRUE AND NULL "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "((CAST(1 AS BOOLEAN) IS NOT DISTINCT FROM true) AND NULL)", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+            # Finding 2: explicit list_value() vs ARRAY[...]
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT ARRAY[list_value([1])] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT ARRAY[ARRAY[[1]]], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            # Finding 3: mixed nested arrays preserve negative outer classification
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT ARRAY[ARRAY[[1]]] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [ARRAY[[1]]], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            # Finding 4: constant-folded subscripts preserve raw arithmetic expression
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT ARRAY[[1][1+0]] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT ARRAY[[1][1]], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT ARRAY[[1][1+0]] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "(ARRAY[main.list_value(1)[(1 + 0)]])", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+            # Finding 5: NULL-only IS NOT NULL and NOT NOT NULL alias matches
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT NULL IS NOT NULL "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "(NULL IS NOT NULL)", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT NOT NOT NULL "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "(NOT (NOT NULL))", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+        )
+        for col_name, sql in cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col_name], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(
+                [col_name], [[None], ["canary"]], None, a_hash, pii_hash
+            )
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r36_false_positives_coalesce_boolean_grouping_and_array_subscript(self):
+        """Nested boolean grouping inside COALESCE and array-elements vs subscript stay safe."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        safe_cases = (
+            (
+                "SELECT b FROM ("
+                "  SELECT COALESCE((NOT NULL) AND NULL, NULL) "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "COALESCE((NULL AND (NOT NULL)), NULL)", email FROM users'
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT ARRAY[1,2] "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "(ARRAY[1])[2]", email FROM users'
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in safe_cases:
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]
