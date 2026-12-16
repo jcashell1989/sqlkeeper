@@ -784,6 +784,11 @@ class TestAliasesAndFts5Search:
         assert store.search('"customers churn"') == []
         assert store.search('"orders billing"') == []
         assert store.search('"name signup"') == []
+        # Unquoted multi-word identifier phrases must also respect value boundaries,
+        # while preserving OR semantics when another term matches.
+        assert store.search("name_signup") == []
+        assert len(store.search("name_signup orders")) == 1
+        assert len(store.search("customer_name")) == 1
 
     def test_transient_read_failure_recovers_on_next_sync(self, store, monkeypatch):
         from sqlkeeper.knowledge import store as store_mod
@@ -903,4 +908,19 @@ class TestAliasesAndFts5Search:
         dep_file.write_text(dep_file.read_text() + " ")
         assert store.search("beta_multiline_secret") == []
         # After recovery, still deprecated (never cached as active)
+        assert store.search("beta_multiline_secret") == []
+
+        # Truncated/unterminated frontmatter read on a deprecated entry must not cache as active
+        orig_read_text = Path.read_text
+        trunc_once = {"done": False}
+
+        def flaky_read_text(self, *args, **kwargs):
+            if self.resolve() == dep_file.resolve() and not trunc_once["done"]:
+                trunc_once["done"] = True
+                return "---\ntype: gotcha\naliases:\n  - beta_multiline_secret\n"
+            return orig_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", flaky_read_text)
+        dep_file.write_text(dep_file.read_text() + "\n")
+        assert store.search("beta_multiline_secret") == []
         assert store.search("beta_multiline_secret") == []

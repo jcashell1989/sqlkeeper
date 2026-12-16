@@ -542,10 +542,10 @@ class KnowledgeStore:
         if not query_stripped:
             return []
 
-        fts_query = _build_fts_query(query_stripped)
+        fts_query, required_phrases, or_terms = _parse_fts_query(query_stripped)
         if not fts_query:
             return []
-        quoted_phrases = _extract_quoted_phrase_clauses(query_stripped)
+        needs_boundary_check = bool(required_phrases) or any(" " in term for term in or_terms)
 
         with self._fts_lock:
             self._sync_fts_index()
@@ -566,8 +566,8 @@ class KnowledgeStore:
                 entry = self._entries_by_path.get(filepath)
                 if entry is None:
                     continue
-                if quoted_phrases and not _entry_matches_all_phrases(
-                    conn, entry, quoted_phrases
+                if needs_boundary_check and not _entry_matches_query_clauses(
+                    conn, entry, required_phrases, or_terms
                 ):
                     continue
                 bm25_score = -float(raw_bm25)
@@ -947,12 +947,18 @@ def _extract_quoted_phrase_clauses(query: str) -> list[str]:
     return phrases
 
 
-def _entry_matches_all_phrases(
+def _entry_matches_query_clauses(
     conn: sqlite3.Connection,
     entry: KnowledgeEntry,
-    phrase_clauses: list[str],
+    required_phrases: list[str],
+    or_terms: list[str],
 ) -> bool:
-    """Verify every quoted phrase matches within a single field value (never across list items)."""
+    """Verify phrase and multi-word identifier clauses match within individual field values.
+
+    - Every clause in ``required_phrases`` must match at least one single field value (AND).
+    - When ``or_terms`` is non-empty, at least one clause in ``or_terms`` must match
+      at least one single field value (OR).
+    """
     field_values = [
         v
         for v in (
@@ -969,30 +975,29 @@ def _entry_matches_all_phrases(
         return False
     conn.execute("DELETE FROM phrase_probe")
     conn.executemany("INSERT INTO phrase_probe(val) VALUES (?)", [(v,) for v in field_values])
-    for clause in phrase_clauses:
-        hit = conn.execute(
-            "SELECT 1 FROM phrase_probe WHERE phrase_probe MATCH ? LIMIT 1",
-            (clause,),
-        ).fetchone()
-        if hit is None:
-            conn.execute("DELETE FROM phrase_probe")
-            return False
-    conn.execute("DELETE FROM phrase_probe")
-    return True
+    try:
+        for clause in required_phrases:
+            hit = conn.execute(
+                "SELECT 1 FROM phrase_probe WHERE phrase_probe MATCH ? LIMIT 1",
+                (clause,),
+            ).fetchone()
+            if hit is None:
+                return False
+        if or_terms:
+            or_clause = " OR ".join(or_terms)
+            hit = conn.execute(
+                "SELECT 1 FROM phrase_probe WHERE phrase_probe MATCH ? LIMIT 1",
+                (or_clause,),
+            ).fetchone()
+            if hit is None:
+                return False
+        return True
+    finally:
+        conn.execute("DELETE FROM phrase_probe")
 
 
-def _build_fts_query(query: str) -> str | None:
-    """Build a safe SQLite FTS5 MATCH query from arbitrary user text.
-
-    - Balanced double-quoted spans become exact FTS5 phrase clauses.
-    - Unquoted identifier runs (including hyphenated/underscored terms like
-      ``foo-bar`` or ``order_date``) become quoted FTS5 term/phrase clauses.
-    - Dot-separated qualified names (e.g. ``analytics.orders``) split into safe
-      quoted terms joined with ``OR``.
-    - All FTS5 operators and punctuation (``AND``, ``OR``, ``NOT``, ``NEAR``,
-      ``*``, ``:``, ``^``, stray quotes, parentheses) are safely neutralized so
-      queries never raise ``sqlite3.OperationalError``.
-    """
+def _parse_fts_query(query: str) -> tuple[str | None, list[str], list[str]]:
+    """Parse arbitrary user text into ``(fts_match_expr, required_phrases, or_terms)``."""
     phrases = _extract_quoted_phrase_clauses(query)
     remainder = _QUOTED_PHRASE_RE.sub(" ", query).replace('"', " ")
 
@@ -1009,12 +1014,18 @@ def _build_fts_query(query: str) -> str | None:
             terms.append(clause)
 
     if not phrases and not terms:
-        return None
+        return None, [], []
     if phrases and not terms:
-        return " AND ".join(phrases)
+        return " AND ".join(phrases), phrases, []
     if terms and not phrases:
-        return " OR ".join(terms)
-    return f"({' AND '.join(phrases)}) AND ({' OR '.join(terms)})"
+        return " OR ".join(terms), [], terms
+    return f"({' AND '.join(phrases)}) AND ({' OR '.join(terms)})", phrases, terms
+
+
+def _build_fts_query(query: str) -> str | None:
+    """Build a safe SQLite FTS5 MATCH query from arbitrary user text."""
+    fts_query, _, _ = _parse_fts_query(query)
+    return fts_query
 
 
 def _contains_phrase(haystack: str, needle: str) -> bool:
@@ -1165,17 +1176,20 @@ def _is_frontmatter_delimiter(line: str) -> bool:
     return line.rstrip("\r\n").rstrip(" \t") == "---"
 
 
-def _split_frontmatter_lines(text: str) -> tuple[str | None, str]:
-    """Split YAML frontmatter bounded by column-zero ``---`` lines from Markdown body."""
+def _split_frontmatter_lines(text: str) -> tuple[str | None, str, bool]:
+    """Split YAML frontmatter bounded by column-zero ``---`` lines from Markdown body.
+
+    Returns ``(frontmatter_text, body_text, unterminated)``.
+    """
     lines = text.splitlines(keepends=True)
     if not lines or not _is_frontmatter_delimiter(lines[0]):
-        return None, text
+        return None, text, False
     for idx in range(1, len(lines)):
         if _is_frontmatter_delimiter(lines[idx]):
             fm_text = "".join(lines[1:idx])
             body_text = "".join(lines[idx + 1 :])
-            return fm_text, body_text
-    return None, text
+            return fm_text, body_text, False
+    return None, text, True
 
 
 def _parse_md(filepath: str, *, strict_frontmatter: bool = False) -> KnowledgeEntry:
@@ -1184,7 +1198,9 @@ def _parse_md(filepath: str, *, strict_frontmatter: bool = False) -> KnowledgeEn
     metadata: dict[str, Any] = {}
     body = text
 
-    fm_text, body_text = _split_frontmatter_lines(text)
+    fm_text, body_text, unterminated = _split_frontmatter_lines(text)
+    if unterminated and strict_frontmatter:
+        raise ValueError(f"Unterminated YAML frontmatter in {filepath}")
     if fm_text is not None:
         try:
             loaded = yaml.safe_load(fm_text)
