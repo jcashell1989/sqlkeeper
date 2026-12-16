@@ -540,6 +540,15 @@ def create_server(
 
         if result.error:
             lines = [f"**Error:** {result.error}"]
+            if result.preflight is not None:
+                if result.preflight.summary:
+                    lines.append(f"\n**Pre-flight estimate:** {result.preflight.summary}")
+                elif result.preflight.diagnostic:
+                    lines.append(f"\n**Pre-flight note:** {result.preflight.diagnostic}")
+            if result.preflight_warnings:
+                lines.append("\n**Pre-flight warnings:**")
+                for warning in result.preflight_warnings:
+                    lines.append(f"- ⚠️ {warning}")
             if result.assumptions_text:
                 lines.append(f"\n{result.assumptions_text}")
             return "\n".join(lines)
@@ -547,6 +556,15 @@ def create_server(
         lines: list[str] = []
         if result.assumptions_text:
             lines.append(result.assumptions_text)
+            lines.append("")
+
+        if result.preflight is not None:
+            if result.preflight.summary:
+                lines.append(f"**Pre-flight estimate:** {result.preflight.summary}")
+            elif result.preflight.diagnostic:
+                lines.append(f"> ℹ️ **Pre-flight note:** {result.preflight.diagnostic}")
+            for warning in result.preflight_warnings:
+                lines.append(f"> ⚠️ **Pre-flight warning:** {warning}")
             lines.append("")
 
         if result.raw_text is not None and not result.columns:

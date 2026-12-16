@@ -1,0 +1,935 @@
+"""Tests for pre-flight query scan and cost guardrails (Issue #14)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import yaml
+from click.testing import CliRunner
+
+from sqlkeeper.backends import (
+    BackendAuthError,
+    BackendExecutionResult,
+    DirectBackend,
+    ExecutionBackend,
+    PreflightEstimate,
+)
+from sqlkeeper.backends.direct import (
+    parse_postgres_explain_json,
+    parse_trino_explain_json,
+    parse_trino_explain_text,
+)
+from sqlkeeper.backends.mcp_proxy import McpProxyBackend
+from sqlkeeper.cli import cli
+from sqlkeeper.config import (
+    BackendConfig,
+    Config,
+    PreflightConfig,
+    format_byte_size,
+    load_config,
+    parse_byte_size,
+)
+from sqlkeeper.executor import evaluate_preflight_estimate, execute_query
+from sqlkeeper.mcp_server import create_server
+
+
+def _extract_mcp_text(call_tool_result) -> str:
+    if hasattr(call_tool_result, "content"):
+        content = call_tool_result.content
+    elif isinstance(call_tool_result, tuple):
+        content = call_tool_result[0]
+    else:
+        content = call_tool_result
+    return "\n".join(getattr(c, "text", str(c)) for c in content)
+
+
+def _make_sqlite_db(tmp_path) -> str:
+    db_path = tmp_path / "preflight_demo.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, amount REAL, order_date TEXT);
+        INSERT INTO orders VALUES (1, 25.0, '2026-03-01'), (2, 75.0, '2026-03-02');
+        """
+    )
+    conn.commit()
+    conn.close()
+    return f"sqlite:///{db_path}"
+
+
+def _make_mock_sa_engine(dialect_name: str, execute_fn):
+    """Build a lightweight mock SQLAlchemy engine whose connect() returns a context manager."""
+    mock_conn = MagicMock()
+    mock_conn.execute.side_effect = execute_fn
+
+    ctx = MagicMock()
+    ctx.__enter__.return_value = mock_conn
+    ctx.__exit__.return_value = False
+
+    mock_engine = MagicMock()
+    mock_engine.dialect = SimpleNamespace(name=dialect_name)
+    mock_engine.connect.return_value = ctx
+    return mock_engine, mock_conn
+
+
+class TestPreflightConfig:
+    def test_defaults_opt_in_disabled(self):
+        cfg = Config()
+        assert cfg.preflight.enabled is False
+        assert cfg.preflight.has_thresholds is False
+        assert cfg.preflight.warn_bytes is None
+        assert cfg.preflight.block_bytes is None
+        assert cfg.preflight.warn_rows is None
+        assert cfg.preflight.block_rows is None
+        assert cfg.preflight.warn_cost is None
+        assert cfg.preflight.block_cost is None
+
+    def test_auto_enabled_when_any_threshold_set_unless_explicitly_false(self):
+        pf_auto = PreflightConfig(warn_bytes="500MB")
+        assert pf_auto.enabled is True
+        assert pf_auto.warn_bytes == 500_000_000
+
+        pf_disabled = PreflightConfig(enabled=False, warn_bytes="500MB", block_bytes="2GB")
+        assert pf_disabled.enabled is False
+        assert pf_disabled.block_bytes == 2_000_000_000
+
+        pf_observe = PreflightConfig(enabled=True)
+        assert pf_observe.enabled is True
+        assert pf_observe.has_thresholds is False
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (1024, 1024),
+            ("512B", 512),
+            ("1_000_000", 1_000_000),
+            ("500MB", 500_000_000),
+            ("1.5 GB", 1_500_000_000),
+            ("2TB", 2_000_000_000_000),
+            ("1KiB", 1024),
+            ("2MiB", 2 * 1024**2),
+            ("1GiB", 1024**3),
+        ],
+    )
+    def test_parse_byte_size_valid(self, raw, expected):
+        assert parse_byte_size(raw) == expected
+
+    def test_format_byte_size(self):
+        assert format_byte_size(512) == "512 B"
+        assert format_byte_size(1_500_000_000) == "1.5 GB"
+        assert format_byte_size(500_000_000) == "500 MB"
+
+    def test_yaml_preflight_and_cost_guardrails_blocks(self, tmp_path):
+        p1 = tmp_path / "preflight.yaml"
+        p1.write_text(
+            yaml.safe_dump(
+                {
+                    "preflight": {
+                        "warn_bytes": "500MB",
+                        "block_bytes": "5GB",
+                        "warn_rows": 100_000,
+                        "block_rows": 1_000_000,
+                        "warn_cost": 5000.5,
+                        "block_cost": 50_000,
+                    }
+                }
+            )
+        )
+        cfg1 = load_config(str(p1))
+        assert cfg1.preflight.enabled is True
+        assert cfg1.preflight.warn_bytes == 500_000_000
+        assert cfg1.preflight.block_bytes == 5_000_000_000
+        assert cfg1.preflight.warn_rows == 100_000
+        assert cfg1.preflight.block_rows == 1_000_000
+        assert cfg1.preflight.warn_cost == 5000.5
+        assert cfg1.preflight.block_cost == 50_000.0
+
+        p2 = tmp_path / "cost_guardrails.yaml"
+        p2.write_text(
+            yaml.safe_dump(
+                {
+                    "cost_guardrails": {
+                        "max_estimated_bytes_warn": "1GiB",
+                        "max_estimated_bytes_block": "10GiB",
+                    }
+                }
+            )
+        )
+        cfg2 = load_config(str(p2))
+        assert cfg2.preflight.enabled is True
+        assert cfg2.preflight.warn_bytes == 1024**3
+        assert cfg2.preflight.block_bytes == 10 * 1024**3
+
+        p3 = tmp_path / "toggle.yaml"
+        p3.write_text(yaml.safe_dump({"preflight_cost_check": True}))
+        cfg3 = load_config(str(p3))
+        assert cfg3.preflight.enabled is True
+
+    def test_env_var_overrides(self, tmp_path, monkeypatch):
+        cfg_file = tmp_path / "cfg.yaml"
+        cfg_file.write_text(yaml.safe_dump({"preflight": {"warn_bytes": "100MB"}}))
+
+        monkeypatch.setenv("SQLKEEPER_MAX_ESTIMATED_BYTES_WARN", "250MB")
+        monkeypatch.setenv("SQLKEEPER_MAX_ESTIMATED_BYTES_BLOCK", "2GB")
+        monkeypatch.setenv("SQLKEEPER_MAX_ESTIMATED_ROWS_WARN", "50000")
+        monkeypatch.setenv("SQLKEEPER_MAX_ESTIMATED_ROWS_BLOCK", "500000")
+        monkeypatch.setenv("SQLKEEPER_MAX_ESTIMATED_COST_WARN", "1000.5")
+        monkeypatch.setenv("SQLKEEPER_MAX_ESTIMATED_COST_BLOCK", "10000")
+
+        cfg = load_config(str(cfg_file))
+        assert cfg.preflight.enabled is True
+        assert cfg.preflight.warn_bytes == 250_000_000
+        assert cfg.preflight.block_bytes == 2_000_000_000
+        assert cfg.preflight.warn_rows == 50_000
+        assert cfg.preflight.block_rows == 500_000
+        assert cfg.preflight.warn_cost == 1000.5
+        assert cfg.preflight.block_cost == 10_000.0
+
+        monkeypatch.setenv("SQLKEEPER_PREFLIGHT_ENABLED", "false")
+        cfg_off = load_config(str(cfg_file))
+        assert cfg_off.preflight.enabled is False
+
+    def test_validation_errors(self, tmp_path):
+        # warn > block rejected
+        with pytest.raises(ValueError, match="warn_bytes"):
+            PreflightConfig(warn_bytes="2GB", block_bytes="1GB")
+        with pytest.raises(ValueError, match="warn_rows"):
+            PreflightConfig(warn_rows=1000, block_rows=500)
+        with pytest.raises(ValueError, match="warn_cost"):
+            PreflightConfig(warn_cost=500.0, block_cost=100.0)
+
+        # zero, negative, non-finite, overflow, bool, unknown unit, fractional rows
+        for bad_bytes in (
+            0,
+            -100,
+            "0MB",
+            "-1GB",
+            "10XB",
+            "1e308GB",
+            True,
+            float("inf"),
+            float("nan"),
+        ):
+            with pytest.raises(ValueError):
+                PreflightConfig(warn_bytes=bad_bytes)  # type: ignore[arg-type]
+
+        for bad_rows in (0, -5, 12.5, True, "abc"):
+            with pytest.raises(ValueError):
+                PreflightConfig(warn_rows=bad_rows)  # type: ignore[arg-type]
+
+        for bad_cost in (0, -1.0, float("nan"), float("inf"), True, "nope"):
+            with pytest.raises(ValueError):
+                PreflightConfig(warn_cost=bad_cost)  # type: ignore[arg-type]
+
+        # Unknown key in YAML rejected
+        bad_yaml = tmp_path / "bad.yaml"
+        bad_yaml.write_text(yaml.safe_dump({"preflight": {"warn_byte": "1GB"}}))
+        with pytest.raises(ValueError, match="Unknown preflight config key"):
+            load_config(str(bad_yaml))
+
+        # Non-mapping block rejected
+        bad_block = tmp_path / "bad_block.yaml"
+        bad_block.write_text(yaml.safe_dump({"preflight": "yes"}))
+        with pytest.raises(ValueError, match="must be a YAML mapping"):
+            load_config(str(bad_block))
+
+
+class TestPostgresPreflight:
+    @pytest.mark.asyncio
+    async def test_postgres_explain_json_parses_scan_rows_and_total_cost_beyond_limit(self):
+        pg_plan = [
+            {
+                "Plan": {
+                    "Node Type": "Limit",
+                    "Startup Cost": 120000.0,
+                    "Total Cost": 125432.75,
+                    "Plan Rows": 100,
+                    "Plan Width": 48,
+                    "Plans": [
+                        {
+                            "Node Type": "Sort",
+                            "Startup Cost": 120000.0,
+                            "Total Cost": 125432.75,
+                            "Plan Rows": 2500000,
+                            "Plan Width": 48,
+                            "Plans": [
+                                {
+                                    "Node Type": "Seq Scan",
+                                    "Relation Name": "orders",
+                                    "Startup Cost": 0.0,
+                                    "Total Cost": 78000.0,
+                                    "Plan Rows": 2500000,
+                                    "Plan Width": 48,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            }
+        ]
+        seen_sql: list[str] = []
+
+        def fake_execute(stmt):
+            sql_text = str(stmt)
+            seen_sql.append(sql_text)
+            res = MagicMock()
+            if sql_text.upper().startswith("EXPLAIN"):
+                res.fetchall.return_value = [(pg_plan,)]
+            else:
+                res.fetchall.return_value = []
+            return res
+
+        mock_engine, _ = _make_mock_sa_engine("postgresql", fake_execute)
+        backend = DirectBackend(
+            dsn="postgresql://user@localhost:5432/analytics",
+            engine=mock_engine,
+            query_timeout_seconds=15.0,
+        )
+
+        estimate = await backend.estimate_query_cost(
+            "SELECT * FROM orders ORDER BY amount DESC LIMIT 100;"
+        )
+        assert estimate.supported is True
+        assert estimate.engine == "postgres"
+        assert estimate.estimated_rows == 2_500_000
+        assert estimate.estimated_cost == pytest.approx(125432.75)
+        assert "2,500,000 rows" in estimate.summary
+        assert "125,432.75" in estimate.summary
+
+        # Verify statement_timeout set and EXPLAIN (FORMAT JSON) used without ANALYZE
+        assert any("SET LOCAL statement_timeout = 15000" in s for s in seen_sql)
+        explain_calls = [s for s in seen_sql if s.upper().startswith("EXPLAIN")]
+        assert len(explain_calls) == 1
+        assert explain_calls[0].startswith("EXPLAIN (FORMAT JSON) SELECT ")
+        assert "ANALYZE" not in explain_calls[0].upper()
+
+        # Warn threshold
+        warn_cfg = Config(preflight=PreflightConfig(warn_rows=1_000_000, warn_cost=50_000))
+        warnings, block_reason = evaluate_preflight_estimate(estimate, warn_cfg)
+        assert block_reason is None
+        assert len(warnings) == 2
+        assert any("2,500,000" in w for w in warnings)
+        assert any("125,432.75" in w for w in warnings)
+
+        # Block threshold
+        block_cfg = Config(preflight=PreflightConfig(block_rows=1_000_000, block_cost=100_000))
+        warnings, block_reason = evaluate_preflight_estimate(estimate, block_cfg)
+        assert warnings == []
+        assert block_reason is not None
+        assert "Blocked by pre-flight cost guardrail" in block_reason
+        assert "2,500,000" in block_reason
+        assert "125,432.75" in block_reason
+
+    def test_postgres_json_string_join_and_malformed_plan(self):
+        join_json = json.dumps(
+            [
+                {
+                    "Plan": {
+                        "Node Type": "Hash Join",
+                        "Total Cost": 4500.0,
+                        "Plan Rows": 12000,
+                        "Plans": [
+                            {"Node Type": "Seq Scan", "Total Cost": 2000.0, "Plan Rows": 80000},
+                            {
+                                "Node Type": "Hash",
+                                "Total Cost": 500.0,
+                                "Plan Rows": 20000,
+                                "Plans": [
+                                    {
+                                        "Node Type": "Seq Scan",
+                                        "Total Cost": 500.0,
+                                        "Plan Rows": 20000,
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                }
+            ]
+        )
+        est = parse_postgres_explain_json(join_json)
+        assert est.supported is True
+        assert est.estimated_rows == 100_000  # sum of both Seq Scan leaves
+        assert est.estimated_cost == 4500.0
+
+        bad = parse_postgres_explain_json("{not valid json")
+        assert bad.supported is False
+        assert "Failed to parse" in bad.diagnostic
+
+
+class TestTrinoPreflight:
+    @pytest.mark.asyncio
+    async def test_trino_explain_json_fragments_and_nan_handling(self):
+        trino_json = json.dumps(
+            {
+                "0": {
+                    "id": "10",
+                    "name": "Output",
+                    "estimates": [
+                        {"outputRowCount": "NaN", "outputSizeInBytes": "NaN", "cpuCost": 0.0}
+                    ],
+                    "children": [
+                        {
+                            "id": "8",
+                            "name": "Limit",
+                            "estimates": [
+                                {
+                                    "outputRowCount": 100.0,
+                                    "outputSizeInBytes": 6400.0,
+                                    "cpuCost": 6400.0,
+                                }
+                            ],
+                            "children": [],
+                        }
+                    ],
+                },
+                "1": {
+                    "id": "3",
+                    "name": "TableScan",
+                    "estimates": [
+                        {
+                            "outputRowCount": 5_000_000.0,
+                            "outputSizeInBytes": 1_500_000_000.0,
+                            "cpuCost": 1_500_000_000.0,
+                        }
+                    ],
+                    "children": [],
+                },
+            }
+        )
+
+        def fake_execute(stmt):
+            res = MagicMock()
+            res.fetchall.return_value = [(trino_json,)]
+            return res
+
+        mock_engine, _ = _make_mock_sa_engine("trino", fake_execute)
+        backend = DirectBackend(dsn="trino://user@trino.local:8080/iceberg", engine=mock_engine)
+
+        est = await backend.estimate_query_cost("SELECT * FROM iceberg.sales.orders LIMIT 100")
+        assert est.supported is True
+        assert est.engine == "trino"
+        assert est.estimated_rows == 5_000_100
+        assert est.estimated_bytes == 1_500_006_400
+        assert "1.5 GB" in est.summary
+
+        cfg = Config(preflight=PreflightConfig(warn_bytes="500MB", block_bytes="1GB"))
+        _, block_reason = evaluate_preflight_estimate(est, cfg)
+        assert block_reason is not None
+        assert "1.5 GB" in block_reason
+
+    @pytest.mark.asyncio
+    async def test_trino_explain_text_fallback_and_unknown_stats(self):
+        text_plan = """
+Fragment 0 [SINGLE]
+    - Output[columnNames = [order_id, amount]] => [order_id:bigint, amount:double]
+            Estimates: {rows: 100 (4.80kB), cpu: 0, memory: 0B, network: 0B}
+        - Limit[count = 100] => [order_id:bigint, amount:double]
+                Estimates: {rows: 100 (4.80kB), cpu: 4.80k, memory: 0B, network: 0B}
+            - TableScan[table = iceberg:sales.orders] => [order_id:bigint, amount:double]
+                    Estimates: {rows: 2500000 (750MB), cpu: 750M, memory: 0B, network: 0B}
+"""
+        seen: list[str] = []
+
+        def fake_execute(stmt):
+            s = str(stmt)
+            seen.append(s)
+            if "FORMAT JSON" in s.upper():
+                raise RuntimeError("FORMAT JSON not supported on this cluster")
+            res = MagicMock()
+            res.fetchall.return_value = [(text_plan,)]
+            return res
+
+        mock_engine, _ = _make_mock_sa_engine("trino", fake_execute)
+        backend = DirectBackend(dsn="trino://user@trino.local:8080/iceberg", engine=mock_engine)
+
+        est = await backend.estimate_query_cost("SELECT order_id, amount FROM sales.orders LIMIT 100")
+        assert len(seen) == 2
+        assert est.supported is True
+        assert est.estimated_rows == 2_500_000
+        assert est.estimated_bytes == 750_000_000
+        assert est.estimated_cost == pytest.approx(750_004_800.0)
+
+        # Unknown statistics (`?`) degrade gracefully with diagnostic
+        unknown_plan = """
+Fragment 0 [SINGLE]
+    - TableScan[table = hive:sales.raw] => [id:bigint]
+            Estimates: {rows: ? (?), cpu: ?, memory: ?, network: ?}
+"""
+        est_unknown = parse_trino_explain_text(unknown_plan)
+        assert est_unknown.supported is False
+        assert "table statistics may be unavailable" in est_unknown.diagnostic
+
+        est_json_nan = parse_trino_explain_json(
+            {"0": {"name": "TableScan", "estimates": [{"outputRowCount": "NaN"}], "children": []}}
+        )
+        assert est_json_nan.supported is False
+
+
+class TestBigQueryPreflight:
+    @pytest.mark.asyncio
+    async def test_bigquery_dry_run_via_client(self):
+        fake_client = MagicMock()
+        fake_client.query.return_value = SimpleNamespace(total_bytes_processed=3_200_000_000)
+
+        mock_conn = MagicMock()
+        mock_conn.connection = SimpleNamespace(
+            dbapi_connection=SimpleNamespace(_client=fake_client)
+        )
+        ctx = MagicMock()
+        ctx.__enter__.return_value = mock_conn
+        ctx.__exit__.return_value = False
+
+        mock_engine = MagicMock()
+        mock_engine.dialect = SimpleNamespace(name="bigquery")
+        mock_engine.connect.return_value = ctx
+
+        backend = DirectBackend(dsn="bigquery://my-project/analytics", engine=mock_engine)
+        est = await backend.estimate_query_cost("SELECT * FROM events LIMIT 100")
+
+        assert est.supported is True
+        assert est.engine == "bigquery"
+        assert est.estimated_bytes == 3_200_000_000
+        assert "3.2 GB" in est.summary
+        fake_client.query.assert_called_once()
+        _, kwargs = fake_client.query.call_args
+        assert kwargs["job_config"].dry_run is True
+        assert kwargs["job_config"].use_query_cache is False
+
+        cfg = Config(preflight=PreflightConfig(warn_bytes="1GB", block_bytes="2GB"))
+        _, block_reason = evaluate_preflight_estimate(est, cfg)
+        assert block_reason is not None
+        assert "3.2 GB" in block_reason
+
+    @pytest.mark.asyncio
+    async def test_bigquery_dry_run_via_cursor_and_graceful_unavailable(self):
+        fake_cursor = MagicMock()
+        fake_cursor._query_job = SimpleNamespace(total_bytes_processed=600_000_000)
+        raw_conn = MagicMock(spec=["cursor"])
+        raw_conn.cursor.return_value = fake_cursor
+
+        mock_conn = MagicMock()
+        mock_conn.connection = SimpleNamespace(dbapi_connection=raw_conn)
+        ctx = MagicMock()
+        ctx.__enter__.return_value = mock_conn
+        ctx.__exit__.return_value = False
+
+        mock_engine = MagicMock()
+        mock_engine.dialect = SimpleNamespace(name="bigquery")
+        mock_engine.connect.return_value = ctx
+
+        backend = DirectBackend(dsn="bigquery://my-project/analytics", engine=mock_engine)
+        est = await backend.estimate_query_cost("SELECT * FROM events LIMIT 100")
+        assert est.supported is True
+        assert est.estimated_bytes == 600_000_000
+        fake_cursor.execute.assert_called_once()
+        assert fake_cursor.execute.call_args.kwargs["job_config"].dry_run is True
+
+        # Unavailable client/cursor degrades gracefully
+        empty_conn = MagicMock()
+        empty_conn.connection = SimpleNamespace(dbapi_connection=SimpleNamespace())
+        ctx2 = MagicMock()
+        ctx2.__enter__.return_value = empty_conn
+        ctx2.__exit__.return_value = False
+        mock_engine2 = MagicMock()
+        mock_engine2.dialect = SimpleNamespace(name="bigquery")
+        mock_engine2.connect.return_value = ctx2
+
+        backend2 = DirectBackend(dsn="bigquery://my-project/analytics", engine=mock_engine2)
+        est2 = await backend2.estimate_query_cost("SELECT 1")
+        assert est2.supported is False
+        assert "BigQuery dry-run estimation unavailable" in est2.diagnostic
+
+
+class TestPreflightDegradationAndSafety:
+    @pytest.mark.asyncio
+    async def test_sqlite_duckdb_unsupported_and_mcp_proxy_degrade_gracefully(self, tmp_path):
+        dsn = _make_sqlite_db(tmp_path)
+        cfg = Config(dsn=dsn, preflight=PreflightConfig(warn_bytes="100MB", block_bytes="1GB"))
+
+        async with DirectBackend(dsn) as sqlite_backend:
+            est = await sqlite_backend.estimate_query_cost("SELECT * FROM orders LIMIT 10")
+            assert est.supported is False
+            assert est.engine == "sqlite"
+            assert "SQLite EXPLAIN" in est.diagnostic
+
+            # execute_query still succeeds and attaches non-blocking diagnostic
+            res = await execute_query(sqlite_backend, "SELECT order_id FROM orders", cfg)
+            assert res.error is None
+            assert res.row_count == 2
+            assert res.preflight is not None
+            assert res.preflight.supported is False
+            assert res.preflight_warnings == []
+
+        duckdb_backend = DirectBackend(dsn="duckdb:///:memory:")
+        duck_est = await duckdb_backend.estimate_query_cost("SELECT 1")
+        assert duck_est.supported is False
+        assert duck_est.engine == "duckdb"
+        assert "DuckDB" in duck_est.diagnostic
+
+        mysql_engine, _ = _make_mock_sa_engine("mysql", lambda _s: MagicMock())
+        mysql_backend = DirectBackend(dsn="mysql://root@localhost/app", engine=mysql_engine)
+        mysql_est = await mysql_backend.estimate_query_cost("SELECT 1")
+        assert mysql_est.supported is False
+        assert mysql_est.engine == "mysql"
+
+        proxy = McpProxyBackend(BackendConfig(command="echo", args=["unused"]))
+        proxy_est = await proxy.estimate_query_cost("SELECT 1")
+        assert proxy_est.supported is False
+        assert "not supported" in proxy_est.diagnostic
+
+    @pytest.mark.asyncio
+    async def test_default_disabled_skips_preflight_and_non_select_never_preflights(self):
+        mock_backend = AsyncMock(spec=ExecutionBackend)
+        mock_backend.execute.return_value = BackendExecutionResult(
+            columns=["id"], rows=[[1]], row_count=1, execution_time_ms=2
+        )
+
+        # 1. Default config (preflight disabled) -> zero estimate calls
+        default_cfg = Config(dialect="postgres")
+        res = await execute_query(mock_backend, "SELECT id FROM orders", default_cfg)
+        assert res.error is None
+        assert res.preflight is None
+        mock_backend.estimate_query_cost.assert_not_called()
+
+        # 2. Enabled config + unvalidated SQL -> never reaches estimate_query_cost or execute
+        enabled_cfg = Config(dialect="postgres", preflight=PreflightConfig(block_rows=100))
+        bad_res = await execute_query(mock_backend, "DROP TABLE orders", enabled_cfg)
+        assert bad_res.error is not None
+        mock_backend.estimate_query_cost.assert_not_called()
+
+        # 3. Enabled config + SHOW / DESCRIBE / EXPLAIN -> never reaches estimate_query_cost
+        for non_select in ("SHOW TABLES", "DESCRIBE orders", "EXPLAIN SELECT * FROM orders"):
+            res_ns = await execute_query(mock_backend, non_select, enabled_cfg)
+            assert res_ns.error is None
+            assert res_ns.preflight is None
+        mock_backend.estimate_query_cost.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_blocked_stops_before_execute_and_estimator_error_degrades(self):
+        cfg = Config(
+            dialect="postgres",
+            preflight=PreflightConfig(warn_rows=10_000, block_rows=100_000),
+        )
+        mock_backend = AsyncMock(spec=ExecutionBackend)
+        mock_backend.execute.return_value = BackendExecutionResult(
+            columns=["id"], rows=[[1]], row_count=1, execution_time_ms=3
+        )
+
+        # Blocked -> execute never called
+        mock_backend.estimate_query_cost.return_value = PreflightEstimate(
+            supported=True,
+            engine="postgres",
+            estimated_rows=500_000,
+            estimated_cost=9999.0,
+            summary="PostgreSQL EXPLAIN: ~500,000 rows, cost 9,999.00",
+        )
+        blocked = await execute_query(mock_backend, "SELECT * FROM orders", cfg)
+        assert blocked.error is not None
+        assert "Blocked by pre-flight cost guardrail" in blocked.error
+        assert blocked.preflight is not None
+        mock_backend.execute.assert_not_called()
+
+        # Warned -> executes and returns warnings
+        mock_backend.estimate_query_cost.return_value = PreflightEstimate(
+            supported=True,
+            engine="postgres",
+            estimated_rows=50_000,
+            estimated_cost=200.0,
+            summary="PostgreSQL EXPLAIN: ~50,000 rows, cost 200.00",
+        )
+        warned = await execute_query(mock_backend, "SELECT * FROM orders", cfg)
+        assert warned.error is None
+        assert warned.row_count == 1
+        assert len(warned.preflight_warnings) == 1
+        assert "50,000" in warned.preflight_warnings[0]
+        mock_backend.execute.assert_awaited_once()
+
+        # Estimator exception degrades gracefully; BackendAuthError propagates
+        mock_backend.execute.reset_mock()
+        mock_backend.estimate_query_cost.side_effect = RuntimeError("planner exploded")
+        degraded = await execute_query(mock_backend, "SELECT * FROM orders", cfg)
+        assert degraded.error is None
+        assert degraded.preflight is not None
+        assert degraded.preflight.supported is False
+        assert "planner exploded" in degraded.preflight.diagnostic
+        mock_backend.execute.assert_awaited_once()
+
+        mock_backend.estimate_query_cost.side_effect = BackendAuthError("401 unauthorized")
+        with pytest.raises(BackendAuthError):
+            await execute_query(mock_backend, "SELECT * FROM orders", cfg)
+
+
+class TestPreflightSurfacing:
+    @pytest.mark.asyncio
+    async def test_mcp_run_query_surfaces_blocked_warned_and_unsupported(self, tmp_path):
+        cfg = Config(
+            dialect="postgres",
+            knowledge_dir=str(tmp_path / "k"),
+            preflight=PreflightConfig(warn_bytes="500MB", block_bytes="2GB"),
+        )
+        mock_backend = AsyncMock(spec=ExecutionBackend)
+        mock_backend.execute.return_value = BackendExecutionResult(
+            columns=["order_id"], rows=[[101]], row_count=1, execution_time_ms=4
+        )
+        server = create_server(cfg, backend=mock_backend)
+
+        # 1. Blocked
+        mock_backend.estimate_query_cost.return_value = PreflightEstimate(
+            supported=True,
+            engine="bigquery",
+            estimated_bytes=5_000_000_000,
+            summary="BigQuery dry-run: 5 GB (5,000,000,000 bytes)",
+        )
+        blocked_out = _extract_mcp_text(
+            await server.call_tool("run_query", {"sql": "SELECT order_id FROM orders"})
+        )
+        assert "Blocked by pre-flight cost guardrail" in blocked_out
+        assert "Pre-flight estimate:" in blocked_out
+        assert "5 GB" in blocked_out
+        mock_backend.execute.assert_not_called()
+
+        # 2. Warned
+        mock_backend.estimate_query_cost.return_value = PreflightEstimate(
+            supported=True,
+            engine="bigquery",
+            estimated_bytes=1_000_000_000,
+            summary="BigQuery dry-run: 1 GB (1,000,000,000 bytes)",
+        )
+        warned_out = _extract_mcp_text(
+            await server.call_tool("run_query", {"sql": "SELECT order_id FROM orders"})
+        )
+        assert "Pre-flight estimate:" in warned_out
+        assert "Pre-flight warning:" in warned_out
+        assert "101" in warned_out
+        mock_backend.execute.assert_awaited_once()
+
+        # 3. Unsupported diagnostic
+        mock_backend.estimate_query_cost.return_value = PreflightEstimate(
+            supported=False,
+            engine="sqlite",
+            diagnostic="SQLite EXPLAIN does not expose scanned bytes or row-count cost estimates.",
+        )
+        unsup_out = _extract_mcp_text(
+            await server.call_tool("run_query", {"sql": "SELECT order_id FROM orders"})
+        )
+        assert "Pre-flight note:" in unsup_out
+        assert "SQLite EXPLAIN" in unsup_out
+        assert "101" in unsup_out
+
+    def test_cli_query_surfaces_preflight_blocked_warned_and_sqlite_note(self, tmp_path):
+        dsn = _make_sqlite_db(tmp_path)
+        cfg_path = tmp_path / "sqlkeeper.yaml"
+        cfg_path.write_text(
+            yaml.safe_dump(
+                {
+                    "knowledge_dir": str(tmp_path / "k"),
+                    "dsn": dsn,
+                    "preflight": {"warn_rows": 1000, "block_rows": 10_000},
+                }
+            )
+        )
+        runner = CliRunner()
+
+        # SQLite degrades gracefully with diagnostic note
+        sqlite_res = runner.invoke(
+            cli, ["--config", str(cfg_path), "query", "SELECT order_id FROM orders"]
+        )
+        assert sqlite_res.exit_code == 0, sqlite_res.output
+        assert "Pre-flight note:" in sqlite_res.output
+        assert "SQLite EXPLAIN" in sqlite_res.output
+
+        # Mocked backend returning blocked & warned estimates
+        mock_backend = AsyncMock(spec=ExecutionBackend)
+        mock_backend.__aenter__.return_value = mock_backend
+        mock_backend.__aexit__.return_value = False
+        mock_backend.execute.return_value = BackendExecutionResult(
+            columns=["order_id"], rows=[[1]], row_count=1, execution_time_ms=5
+        )
+
+        mock_backend.estimate_query_cost.return_value = PreflightEstimate(
+            supported=True,
+            engine="postgres",
+            estimated_rows=50_000,
+            summary="PostgreSQL EXPLAIN: ~50,000 rows",
+        )
+        with patch("sqlkeeper.backends.create_backend", return_value=mock_backend):
+            blocked_res = runner.invoke(
+                cli, ["--config", str(cfg_path), "query", "SELECT order_id FROM orders"]
+            )
+        assert blocked_res.exit_code == 1
+        assert "Blocked by pre-flight cost guardrail" in blocked_res.output
+        assert "50,000 rows" in blocked_res.output
+        mock_backend.execute.assert_not_called()
+
+        mock_backend.estimate_query_cost.return_value = PreflightEstimate(
+            supported=True,
+            engine="postgres",
+            estimated_rows=5_000,
+            summary="PostgreSQL EXPLAIN: ~5,000 rows",
+        )
+        with patch("sqlkeeper.backends.create_backend", return_value=mock_backend):
+            warned_res = runner.invoke(
+                cli, ["--config", str(cfg_path), "query", "SELECT order_id FROM orders"]
+            )
+        assert warned_res.exit_code == 0, warned_res.output
+        assert "Pre-flight estimate:" in warned_res.output
+        assert "Pre-flight warning:" in warned_res.output
+
+    def test_cli_check_offline_unchanged_and_live_preflight_json_strict(self, tmp_path):
+        runner = CliRunner()
+
+        # 1. No backend configured -> 100% offline with zero behavior change
+        offline_cfg = tmp_path / "offline.yaml"
+        offline_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "postgres",
+                    "knowledge_dir": str(tmp_path / "k_off"),
+                    "preflight": {"warn_bytes": "500MB", "block_bytes": "2GB"},
+                }
+            )
+        )
+        off_res = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(offline_cfg),
+                "check",
+                "SELECT * FROM sales.orders",
+                "--strict",
+                "--json",
+            ],
+        )
+        assert off_res.exit_code == 0, off_res.output
+        off_payload = json.loads(off_res.output)
+        assert off_payload["ok"] is True
+        assert off_payload["preflight"] is None
+
+        # Explicit --preflight without backend stays offline with diagnostic note
+        off_pf = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(offline_cfg),
+                "check",
+                "SELECT * FROM sales.orders",
+                "--preflight",
+                "--json",
+            ],
+        )
+        assert off_pf.exit_code == 0, off_pf.output
+        off_pf_payload = json.loads(off_pf.output)
+        assert off_pf_payload["preflight"]["supported"] is False
+        assert "no execution backend configured" in off_pf_payload["preflight"]["diagnostic"]
+
+        # 2. Backend configured + preflight thresholds -> warn, --strict fail, and block
+        live_cfg = tmp_path / "live.yaml"
+        live_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "dialect": "postgres",
+                    "dsn": "postgresql://user@localhost/db",
+                    "knowledge_dir": str(tmp_path / "k_live"),
+                    "preflight": {"warn_rows": 10_000, "block_rows": 100_000},
+                }
+            )
+        )
+        mock_backend = AsyncMock(spec=ExecutionBackend)
+        mock_backend.__aenter__.return_value = mock_backend
+        mock_backend.__aexit__.return_value = False
+
+        # Warned: ok=True without --strict, ok=False with --strict
+        mock_backend.estimate_query_cost.return_value = PreflightEstimate(
+            supported=True,
+            engine="postgres",
+            estimated_rows=25_000,
+            estimated_cost=300.0,
+            summary="PostgreSQL EXPLAIN: ~25,000 rows, cost 300.00",
+        )
+        with patch("sqlkeeper.backends.create_backend", return_value=mock_backend):
+            warn_res = runner.invoke(
+                cli,
+                ["--config", str(live_cfg), "check", "SELECT * FROM sales.orders", "--json"],
+            )
+            strict_res = runner.invoke(
+                cli,
+                [
+                    "--config",
+                    str(live_cfg),
+                    "check",
+                    "SELECT * FROM sales.orders",
+                    "--strict",
+                    "--json",
+                ],
+            )
+        assert warn_res.exit_code == 0, warn_res.output
+        warn_payload = json.loads(warn_res.output)
+        assert warn_payload["ok"] is True
+        assert warn_payload["preflight"]["estimated_rows"] == 25_000
+        assert len(warn_payload["warnings"]) == 1
+        assert len(warn_payload["preflight"]["warnings"]) == 1
+
+        assert strict_res.exit_code == 1
+        strict_payload = json.loads(strict_res.output)
+        assert strict_payload["ok"] is False
+        assert any("25,000" in w for w in strict_payload["warnings"])
+
+        # Blocked: exit 1 even without --strict (human & JSON)
+        mock_backend.estimate_query_cost.return_value = PreflightEstimate(
+            supported=True,
+            engine="postgres",
+            estimated_rows=250_000,
+            estimated_cost=8000.0,
+            summary="PostgreSQL EXPLAIN: ~250,000 rows, cost 8,000.00",
+        )
+        with patch("sqlkeeper.backends.create_backend", return_value=mock_backend):
+            blk_json = runner.invoke(
+                cli,
+                ["--config", str(live_cfg), "check", "SELECT * FROM sales.orders", "--json"],
+            )
+            blk_human = runner.invoke(
+                cli,
+                ["--config", str(live_cfg), "check", "SELECT * FROM sales.orders"],
+            )
+        assert blk_json.exit_code == 1
+        blk_payload = json.loads(blk_json.output)
+        assert blk_payload["ok"] is False
+        assert "Blocked by pre-flight cost guardrail" in blk_payload["error"]
+        assert blk_payload["preflight"]["estimated_rows"] == 250_000
+
+        assert blk_human.exit_code == 1
+        assert "BLOCKED:" in blk_human.output
+        assert "250,000" in blk_human.output
+
+        # 3. --preflight flag works even when preflight thresholds are not configured in YAML
+        no_thresh_cfg = tmp_path / "no_thresh.yaml"
+        no_thresh_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "dsn": _make_sqlite_db(tmp_path),
+                    "knowledge_dir": str(tmp_path / "k_sqlite"),
+                }
+            )
+        )
+        sqlite_pf = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(no_thresh_cfg),
+                "check",
+                "SELECT * FROM orders",
+                "--preflight",
+                "--strict",
+                "--json",
+            ],
+        )
+        assert sqlite_pf.exit_code == 0, sqlite_pf.output
+        sqlite_payload = json.loads(sqlite_pf.output)
+        assert sqlite_payload["ok"] is True
+        assert sqlite_payload["preflight"]["supported"] is False
+        assert "SQLite EXPLAIN" in sqlite_payload["preflight"]["diagnostic"]

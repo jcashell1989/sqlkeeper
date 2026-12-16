@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import threading
 import time
 import weakref
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -25,9 +27,10 @@ from sqlkeeper.backends.base import (
     BackendTimeoutError,
     ColumnInfo,
     ExecutionBackend,
+    PreflightEstimate,
     TableInfo,
 )
-from sqlkeeper.config import _parse_bool
+from sqlkeeper.config import _BYTE_UNIT_MULTIPLIERS, _parse_bool, format_byte_size
 from sqlkeeper.validator import normalize_table_name
 
 _SYSTEM_SCHEMAS: frozenset[str] = frozenset(
@@ -273,6 +276,373 @@ def _is_timeout_failure(exc: Exception) -> bool:
     )
 
 
+_METRIC_SUFFIX_MULTIPLIERS: dict[str, float] = {
+    "": 1.0,
+    "k": 1e3,
+    "m": 1e6,
+    "g": 1e9,
+    "t": 1e12,
+    "p": 1e15,
+}
+_METRIC_NUM_RE = re.compile(
+    r"^\s*([0-9][0-9,]*(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s*([kKmMgGtTpP]?)\s*$"
+)
+_TRINO_DATA_SIZE_RE = re.compile(
+    r"^\s*([0-9][0-9,]*(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s*([A-Za-z]*)\s*$"
+)
+_TRINO_ESTIMATES_RE = re.compile(r"Estimates\s*:\s*\{([^}]+)\}", re.IGNORECASE)
+_TRINO_ROWS_RE = re.compile(
+    r"rows\s*:\s*([^\s,(}]+)(?:\s*\(([^)]+)\))?", re.IGNORECASE
+)
+_TRINO_CPU_RE = re.compile(r"cpu\s*:\s*([^\s,}]+)", re.IGNORECASE)
+
+
+def _strip_trailing_semicolons(sql: str) -> str:
+    return sql.strip().rstrip(";").strip()
+
+
+def _parse_finite_nonneg_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
+def _parse_metric_number(raw: str) -> float | None:
+    cleaned = raw.strip()
+    if not cleaned or cleaned in ("?", "NaN", "nan", "Infinity", "-Infinity"):
+        return None
+    match = _METRIC_NUM_RE.match(cleaned)
+    if not match:
+        return None
+    num_str = match.group(1).replace(",", "")
+    suffix = match.group(2).lower()
+    mult = _METRIC_SUFFIX_MULTIPLIERS.get(suffix)
+    if mult is None:
+        return None
+    try:
+        val = float(num_str) * mult
+    except ValueError:
+        return None
+    return val if math.isfinite(val) and val >= 0 else None
+
+
+def _parse_trino_data_size(raw: str) -> int | None:
+    cleaned = raw.strip()
+    if not cleaned or cleaned in ("?", "NaN", "nan", "Infinity", "-Infinity"):
+        return None
+    match = _TRINO_DATA_SIZE_RE.match(cleaned)
+    if not match:
+        return None
+    num_str = match.group(1).replace(",", "")
+    unit = match.group(2).lower()
+    mult = _BYTE_UNIT_MULTIPLIERS.get(unit)
+    if mult is None:
+        return None
+    try:
+        val = float(num_str) * mult
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return round(val)
+
+
+def _format_estimate_summary(
+    label: str,
+    *,
+    estimated_bytes: int | None = None,
+    estimated_rows: int | None = None,
+    estimated_cost: float | None = None,
+    cost_label: str = "cost",
+) -> str:
+    parts: list[str] = []
+    if estimated_bytes is not None:
+        parts.append(f"{format_byte_size(estimated_bytes)} ({estimated_bytes:,} bytes)")
+    if estimated_rows is not None:
+        parts.append(f"~{estimated_rows:,} rows")
+    if estimated_cost is not None:
+        parts.append(f"{cost_label} {estimated_cost:,.2f}")
+    return f"{label}: {', '.join(parts)}" if parts else label
+
+
+def parse_postgres_explain_json(raw_plan: Any) -> PreflightEstimate:
+    """Parse PostgreSQL ``EXPLAIN (FORMAT JSON)`` output into a ``PreflightEstimate``."""
+    data: Any = raw_plan
+    if isinstance(raw_plan, str):
+        try:
+            data = json.loads(raw_plan)
+        except json.JSONDecodeError as exc:
+            return PreflightEstimate(
+                supported=False,
+                engine="postgres",
+                diagnostic=f"Failed to parse PostgreSQL EXPLAIN JSON: {exc}",
+            )
+
+    plan: dict[str, Any] | None = None
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        candidate = data[0].get("Plan")
+        if isinstance(candidate, dict):
+            plan = candidate
+    elif isinstance(data, dict):
+        if isinstance(data.get("Plan"), dict):
+            plan = data["Plan"]
+        elif "Node Type" in data or "Plan Rows" in data or "Total Cost" in data:
+            plan = data
+
+    if plan is None:
+        return PreflightEstimate(
+            supported=False,
+            engine="postgres",
+            diagnostic="PostgreSQL EXPLAIN (FORMAT JSON) output did not contain a Plan object.",
+        )
+
+    root_cost = _parse_finite_nonneg_float(plan.get("Total Cost"))
+    max_cost: float | None = None
+    max_rows = 0.0
+    leaf_rows_sum = 0.0
+    any_rows = False
+    any_leaf_rows = False
+
+    def _walk(node: dict[str, Any]) -> None:
+        nonlocal max_cost, max_rows, leaf_rows_sum, any_rows, any_leaf_rows
+        cost = _parse_finite_nonneg_float(node.get("Total Cost"))
+        if cost is not None:
+            max_cost = cost if max_cost is None else max(max_cost, cost)
+
+        rows = _parse_finite_nonneg_float(node.get("Plan Rows"))
+        children = [c for c in (node.get("Plans") or []) if isinstance(c, dict)]
+        if rows is not None:
+            any_rows = True
+            max_rows = max(max_rows, rows)
+            if not children:
+                any_leaf_rows = True
+                leaf_rows_sum += rows
+
+        for child in children:
+            _walk(child)
+
+    _walk(plan)
+
+    estimated_cost = root_cost if root_cost is not None else max_cost
+    estimated_rows = (
+        round(max(leaf_rows_sum if any_leaf_rows else 0.0, max_rows))
+        if any_rows
+        else None
+    )
+
+    if estimated_rows is None and estimated_cost is None:
+        return PreflightEstimate(
+            supported=False,
+            engine="postgres",
+            diagnostic="PostgreSQL EXPLAIN returned no Plan Rows or Total Cost estimates.",
+        )
+
+    return PreflightEstimate(
+        supported=True,
+        engine="postgres",
+        estimated_rows=estimated_rows,
+        estimated_cost=estimated_cost,
+        summary=_format_estimate_summary(
+            "PostgreSQL EXPLAIN",
+            estimated_rows=estimated_rows,
+            estimated_cost=estimated_cost,
+        ),
+    )
+
+
+def parse_trino_explain_json(raw_plan: Any, *, engine: str = "trino") -> PreflightEstimate:
+    """Parse Trino/Presto ``EXPLAIN (FORMAT JSON)`` output into a ``PreflightEstimate``."""
+    data: Any = raw_plan
+    if isinstance(raw_plan, str):
+        try:
+            data = json.loads(raw_plan)
+        except json.JSONDecodeError as exc:
+            return PreflightEstimate(
+                supported=False,
+                engine=engine,
+                diagnostic=f"Failed to parse {engine.title()} EXPLAIN JSON: {exc}",
+            )
+
+    roots: list[dict[str, Any]] = []
+    if isinstance(data, dict):
+        if any(k in data for k in ("estimates", "children", "name")):
+            roots = [data]
+        else:
+            roots = [v for v in data.values() if isinstance(v, dict)]
+    elif isinstance(data, list):
+        roots = [v for v in data if isinstance(v, dict)]
+
+    if not roots:
+        return PreflightEstimate(
+            supported=False,
+            engine=engine,
+            diagnostic=f"{engine.title()} EXPLAIN JSON did not contain any plan fragments.",
+        )
+
+    leaf_rows_sum = 0.0
+    leaf_bytes_sum = 0.0
+    max_rows = 0.0
+    max_bytes = 0.0
+    total_cpu_cost = 0.0
+    any_rows = False
+    any_bytes = False
+    any_cpu = False
+
+    def _walk(node: dict[str, Any]) -> None:
+        nonlocal leaf_rows_sum, leaf_bytes_sum, max_rows, max_bytes, total_cpu_cost
+        nonlocal any_rows, any_bytes, any_cpu
+
+        children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+        is_scan = not children or str(node.get("name") or "").lower() == "tablescan"
+        raw_estimates = node.get("estimates")
+        if isinstance(raw_estimates, dict):
+            estimates_list = [raw_estimates]
+        elif isinstance(raw_estimates, list):
+            estimates_list = [e for e in raw_estimates if isinstance(e, dict)]
+        else:
+            estimates_list = []
+
+        for est in estimates_list:
+            rows = _parse_finite_nonneg_float(est.get("outputRowCount"))
+            if rows is not None:
+                any_rows = True
+                max_rows = max(max_rows, rows)
+                if is_scan:
+                    leaf_rows_sum += rows
+
+            size_bytes = _parse_finite_nonneg_float(est.get("outputSizeInBytes"))
+            if size_bytes is not None:
+                any_bytes = True
+                max_bytes = max(max_bytes, size_bytes)
+                if is_scan:
+                    leaf_bytes_sum += size_bytes
+
+            cpu = _parse_finite_nonneg_float(est.get("cpuCost"))
+            if cpu is not None:
+                any_cpu = True
+                total_cpu_cost += cpu
+
+        for child in children:
+            _walk(child)
+
+    for root in roots:
+        _walk(root)
+
+    estimated_rows = round(max(leaf_rows_sum, max_rows)) if any_rows else None
+    estimated_bytes = round(max(leaf_bytes_sum, max_bytes)) if any_bytes else None
+    estimated_cost = total_cpu_cost if any_cpu else None
+
+    if estimated_rows is None and estimated_bytes is None and estimated_cost is None:
+        return PreflightEstimate(
+            supported=False,
+            engine=engine,
+            diagnostic=(
+                f"{engine.title()} EXPLAIN returned no numeric cost, byte, or row estimates "
+                "(table statistics may be unavailable)."
+            ),
+        )
+
+    return PreflightEstimate(
+        supported=True,
+        engine=engine,
+        estimated_bytes=estimated_bytes,
+        estimated_rows=estimated_rows,
+        estimated_cost=estimated_cost,
+        summary=_format_estimate_summary(
+            f"{engine.title()} EXPLAIN",
+            estimated_bytes=estimated_bytes,
+            estimated_rows=estimated_rows,
+            estimated_cost=estimated_cost,
+            cost_label="cpu cost",
+        ),
+    )
+
+
+def parse_trino_explain_text(plan_text: str, *, engine: str = "trino") -> PreflightEstimate:
+    """Parse Trino/Presto text ``EXPLAIN`` ``Estimates: {...}`` lines into a ``PreflightEstimate``."""
+    scan_rows_sum = 0.0
+    scan_bytes_sum = 0
+    max_rows = 0.0
+    max_bytes = 0
+    total_cpu_cost = 0.0
+    any_rows = False
+    any_bytes = False
+    any_cpu = False
+
+    lines = plan_text.splitlines()
+    last_operator_line = ""
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = _TRINO_ESTIMATES_RE.search(stripped)
+        if not match:
+            if stripped.startswith("-") or "TableScan" in stripped:
+                last_operator_line = stripped
+            continue
+
+        block = match.group(1)
+        is_scan = "tablescan" in last_operator_line.lower()
+
+        rows_match = _TRINO_ROWS_RE.search(block)
+        if rows_match:
+            rows_val = _parse_metric_number(rows_match.group(1))
+            if rows_val is not None:
+                any_rows = True
+                max_rows = max(max_rows, rows_val)
+                if is_scan:
+                    scan_rows_sum += rows_val
+            if rows_match.group(2):
+                bytes_val = _parse_trino_data_size(rows_match.group(2))
+                if bytes_val is not None:
+                    any_bytes = True
+                    max_bytes = max(max_bytes, bytes_val)
+                    if is_scan:
+                        scan_bytes_sum += bytes_val
+
+        cpu_match = _TRINO_CPU_RE.search(block)
+        if cpu_match:
+            cpu_val = _parse_metric_number(cpu_match.group(1))
+            if cpu_val is not None:
+                any_cpu = True
+                total_cpu_cost += cpu_val
+
+    estimated_rows = round(max(scan_rows_sum, max_rows)) if any_rows else None
+    estimated_bytes = max(scan_bytes_sum, max_bytes) if any_bytes else None
+    estimated_cost = total_cpu_cost if any_cpu else None
+
+    if estimated_rows is None and estimated_bytes is None and estimated_cost is None:
+        return PreflightEstimate(
+            supported=False,
+            engine=engine,
+            diagnostic=(
+                f"{engine.title()} EXPLAIN returned no numeric cost, byte, or row estimates "
+                "(table statistics may be unavailable)."
+            ),
+        )
+
+    return PreflightEstimate(
+        supported=True,
+        engine=engine,
+        estimated_bytes=estimated_bytes,
+        estimated_rows=estimated_rows,
+        estimated_cost=estimated_cost,
+        summary=_format_estimate_summary(
+            f"{engine.title()} EXPLAIN",
+            estimated_bytes=estimated_bytes,
+            estimated_rows=estimated_rows,
+            estimated_cost=estimated_cost,
+            cost_label="cpu cost",
+        ),
+    )
+
+
 class DirectBackend(ExecutionBackend):
     """Direct SQL execution backend supporting SQLite, native DuckDB, and SQLAlchemy 2.0.
 
@@ -477,6 +847,8 @@ class DirectBackend(ExecutionBackend):
         return self._execute_sqlalchemy(sql, max_rows, start)
 
     def _effective_scheme(self) -> str:
+        if self._is_duckdb:
+            return "duckdb"
         if self._engine is not None and isinstance(self._engine, Engine):
             return self._engine.url.get_backend_name().lower()
         if self.dsn and "://" in self.dsn:
@@ -484,6 +856,277 @@ class DirectBackend(ExecutionBackend):
         if self._engine is not None and getattr(self._engine, "dialect", None) is not None:
             return str(getattr(self._engine.dialect, "name", "")).lower()
         return ""
+
+    async def estimate_query_cost(self, sql: str) -> PreflightEstimate:
+        return await anyio.to_thread.run_sync(self._estimate_query_cost_sync, sql)
+
+    def _estimate_query_cost_sync(self, sql: str) -> PreflightEstimate:
+        scheme = self._effective_scheme()
+        if scheme == "sqlite":
+            return PreflightEstimate(
+                supported=False,
+                engine="sqlite",
+                diagnostic=(
+                    "SQLite EXPLAIN does not expose scanned bytes or row-count cost estimates."
+                ),
+            )
+        if scheme == "duckdb":
+            return PreflightEstimate(
+                supported=False,
+                engine="duckdb",
+                diagnostic=(
+                    "DuckDB EXPLAIN does not expose pre-flight scanned bytes or planner cost "
+                    "estimates without executing the query."
+                ),
+            )
+        if scheme in ("postgres", "postgresql"):
+            return self._estimate_postgres(sql)
+        if scheme in ("trino", "presto"):
+            return self._estimate_trino(sql, engine=scheme)
+        if scheme == "bigquery":
+            return self._estimate_bigquery(sql)
+        return PreflightEstimate(
+            supported=False,
+            engine=scheme or "unknown",
+            diagnostic=(
+                f"Pre-flight cost estimation is not supported for '{scheme or 'unknown'}' backends."
+            ),
+        )
+
+    def _estimate_postgres(self, sql: str) -> PreflightEstimate:
+        clean_sql = _strip_trailing_semicolons(sql)
+        if not clean_sql:
+            return PreflightEstimate(
+                supported=False,
+                engine="postgres",
+                diagnostic="Cannot estimate empty SQL query.",
+            )
+        try:
+            engine = self._get_engine()
+            with engine.connect() as conn:
+                if self.query_timeout_seconds is not None:
+                    timeout_ms = max(1, round(self.query_timeout_seconds * 1000))
+                    conn.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
+                result = conn.execute(text(f"EXPLAIN (FORMAT JSON) {clean_sql}"))
+                rows = result.fetchall()
+        except BackendAuthError:
+            raise
+        except Exception as exc:
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            return PreflightEstimate(
+                supported=False,
+                engine="postgres",
+                diagnostic=f"PostgreSQL pre-flight EXPLAIN failed and was skipped: {exc}",
+            )
+
+        if not rows:
+            return PreflightEstimate(
+                supported=False,
+                engine="postgres",
+                diagnostic="PostgreSQL EXPLAIN (FORMAT JSON) returned no rows.",
+            )
+
+        first_cell = rows[0][0]
+        if len(rows) == 1 and isinstance(first_cell, (list, dict)):
+            return parse_postgres_explain_json(first_cell)
+        raw_text = "\n".join(str(r[0]) for r in rows if r and r[0] is not None)
+        return parse_postgres_explain_json(raw_text)
+
+    def _estimate_trino(self, sql: str, *, engine: str = "trino") -> PreflightEstimate:
+        clean_sql = _strip_trailing_semicolons(sql)
+        if not clean_sql:
+            return PreflightEstimate(
+                supported=False,
+                engine=engine,
+                diagnostic="Cannot estimate empty SQL query.",
+            )
+        try:
+            sa_engine = self._get_engine()
+        except BackendAuthError:
+            raise
+        except Exception as exc:
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            return PreflightEstimate(
+                supported=False,
+                engine=engine,
+                diagnostic=f"{engine.title()} pre-flight EXPLAIN failed and was skipped: {exc}",
+            )
+
+        # 1. Prefer EXPLAIN (FORMAT JSON) for structured operator estimates.
+        json_text: str | None = None
+        json_error: Exception | None = None
+        try:
+            with sa_engine.connect() as conn:
+                res = conn.execute(text(f"EXPLAIN (FORMAT JSON) {clean_sql}"))
+                rows = res.fetchall()
+            if rows:
+                first_cell = rows[0][0]
+                if len(rows) == 1 and isinstance(first_cell, (dict, list)):
+                    return parse_trino_explain_json(first_cell, engine=engine)
+                json_text = "\n".join(str(r[0]) for r in rows if r and r[0] is not None)
+        except BackendAuthError:
+            raise
+        except Exception as exc:
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            json_error = exc
+
+        if json_text is not None:
+            stripped = json_text.strip()
+            if stripped.startswith(("{", "[")):
+                parsed = parse_trino_explain_json(stripped, engine=engine)
+                if parsed.supported:
+                    return parsed
+                # Fall through to text parser if JSON lacked stats only if it wasn't valid JSON;
+                # valid JSON with missing stats legitimately means stats are unavailable.
+                try:
+                    json.loads(stripped)
+                    return parsed
+                except json.JSONDecodeError:
+                    pass
+            elif "Estimates:" in stripped or "estimates:" in stripped.lower():
+                return parse_trino_explain_text(stripped, engine=engine)
+
+        # 2. Fall back to plain EXPLAIN text parsing (for Presto / clusters without FORMAT JSON).
+        try:
+            with sa_engine.connect() as conn:
+                res = conn.execute(text(f"EXPLAIN {clean_sql}"))
+                rows = res.fetchall()
+            if rows:
+                plan_text = "\n".join(str(r[0]) for r in rows if r and r[0] is not None)
+                return parse_trino_explain_text(plan_text, engine=engine)
+        except BackendAuthError:
+            raise
+        except Exception as exc:
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            err = exc if json_error is None else json_error
+            return PreflightEstimate(
+                supported=False,
+                engine=engine,
+                diagnostic=f"{engine.title()} pre-flight EXPLAIN failed and was skipped: {err}",
+            )
+
+        return PreflightEstimate(
+            supported=False,
+            engine=engine,
+            diagnostic=f"{engine.title()} EXPLAIN returned no output.",
+        )
+
+    def _estimate_bigquery(self, sql: str) -> PreflightEstimate:
+        clean_sql = _strip_trailing_semicolons(sql)
+        if not clean_sql:
+            return PreflightEstimate(
+                supported=False,
+                engine="bigquery",
+                diagnostic="Cannot estimate empty SQL query.",
+            )
+
+        bq_module: Any = None
+        try:
+            from google.cloud import bigquery as bq_module  # type: ignore[import-not-found]
+        except ImportError:
+            bq_module = None
+
+        job_config = (
+            bq_module.QueryJobConfig(dry_run=True, use_query_cache=False)
+            if bq_module is not None
+            else SimpleNamespace(dry_run=True, use_query_cache=False)
+        )
+
+        job: Any = None
+        engine_err: Exception | None = None
+        try:
+            engine = self._get_engine()
+            with engine.connect() as conn:
+                raw_conn = getattr(
+                    getattr(conn, "connection", None), "dbapi_connection", None
+                )
+                if raw_conn is None:
+                    raw_conn = getattr(conn, "connection", None)
+                client = (
+                    getattr(raw_conn, "_client", None)
+                    or getattr(raw_conn, "client", None)
+                )
+                if client is not None and callable(getattr(client, "query", None)):
+                    job = client.query(clean_sql, job_config=job_config)
+                elif raw_conn is not None and callable(getattr(raw_conn, "cursor", None)):
+                    cur = raw_conn.cursor()
+                    try:
+                        cur.execute(clean_sql, job_config=job_config)
+                        job = getattr(cur, "_query_job", None) or getattr(
+                            cur, "query_job", None
+                        )
+                    finally:
+                        try:
+                            cur.close()
+                        except Exception:
+                            pass
+        except BackendAuthError:
+            raise
+        except Exception as exc:
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            engine_err = exc
+
+        if job is None and bq_module is not None:
+            fallback_client: Any = None
+            try:
+                parsed = urlparse(self.dsn)
+                project = unquote(parsed.hostname) if parsed.hostname else None
+                path_parts = [unquote(seg) for seg in parsed.path.split("/") if seg]
+                if project and path_parts and getattr(job_config, "default_dataset", None) is None:
+                    job_config.default_dataset = f"{project}.{path_parts[0]}"
+                fallback_client = (
+                    bq_module.Client(project=project) if project else bq_module.Client()
+                )
+                job = fallback_client.query(clean_sql, job_config=job_config)
+            except Exception as exc:
+                if _is_auth_failure(exc):
+                    raise BackendAuthError(str(exc)) from exc
+                engine_err = exc
+            finally:
+                if fallback_client is not None and callable(getattr(fallback_client, "close", None)):
+                    try:
+                        fallback_client.close()
+                    except Exception:
+                        pass
+
+        if job is None:
+            reason = (
+                f": {engine_err}"
+                if engine_err is not None
+                else " (BigQuery client/dry-run API unavailable)."
+            )
+            return PreflightEstimate(
+                supported=False,
+                engine="bigquery",
+                diagnostic=f"BigQuery dry-run estimation unavailable{reason}",
+            )
+
+        raw_bytes = getattr(job, "total_bytes_processed", None)
+        if raw_bytes is None:
+            raw_bytes = getattr(job, "estimated_bytes_processed", None)
+        parsed_bytes = _parse_finite_nonneg_float(raw_bytes)
+        if parsed_bytes is None:
+            return PreflightEstimate(
+                supported=False,
+                engine="bigquery",
+                diagnostic="BigQuery dry-run job did not report total_bytes_processed.",
+            )
+
+        est_bytes = round(parsed_bytes)
+        return PreflightEstimate(
+            supported=True,
+            engine="bigquery",
+            estimated_bytes=est_bytes,
+            summary=_format_estimate_summary(
+                "BigQuery dry-run",
+                estimated_bytes=est_bytes,
+            ),
+        )
 
     def _execute_duckdb(
         self, sql: str, max_rows: int, start: float

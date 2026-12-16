@@ -59,6 +59,19 @@ class TableInfo:
 
 
 @dataclass
+class PreflightEstimate:
+    """Pre-flight query scan and cost estimate returned by an ExecutionBackend."""
+
+    supported: bool
+    engine: str = ""
+    estimated_bytes: int | None = None
+    estimated_rows: int | None = None
+    estimated_cost: float | None = None
+    summary: str = ""
+    diagnostic: str = ""
+
+
+@dataclass
 class BackendExecutionResult:
     """Result from executing a validated SQL query on any ExecutionBackend.
 
@@ -87,6 +100,17 @@ class ExecutionBackend(ABC):
     @abstractmethod
     async def execute(self, sql: str, max_rows: int = 100) -> BackendExecutionResult:
         """Execute a validated SQL query and return bounded results."""
+
+    async def estimate_query_cost(self, sql: str) -> PreflightEstimate:
+        """Estimate query scan volume, row count, or planner cost without executing it.
+
+        Backends that do not support dry-run or EXPLAIN cost estimation inherit
+        this default implementation so execution degrades gracefully.
+        """
+        return PreflightEstimate(
+            supported=False,
+            diagnostic="Pre-flight cost estimation is not supported by this backend.",
+        )
 
     @abstractmethod
     async def discover_tables(

@@ -15,7 +15,13 @@ from sqlkeeper.assumptions import (
     extract_assumptions,
     format_assumptions_block,
 )
-from sqlkeeper.backends.base import BackendAuthError, BackendError, ExecutionBackend
+from sqlkeeper.backends.base import (
+    BackendAuthError,
+    BackendError,
+    ExecutionBackend,
+    PreflightEstimate,
+)
+from sqlkeeper.config import format_byte_size
 from sqlkeeper.validator import (
     ValidationResult,
     inject_limit,
@@ -40,8 +46,112 @@ class QueryResult:
     validation: ValidationResult | None = None
     assumptions: Assumptions | None = None
     assumptions_text: str = ""
+    preflight: PreflightEstimate | None = None
+    preflight_warnings: list[str] = field(default_factory=list)
     suggested_learnings: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+
+
+_PREFLIGHT_ELIGIBLE_STATEMENT_TYPES: frozenset[str] = frozenset(
+    {"SELECT", "UNION", "INTERSECT", "EXCEPT"}
+)
+
+
+def is_preflight_eligible(validation: ValidationResult | None) -> bool:
+    """Return True only for validated SELECT / set-operation queries (never SHOW/DESCRIBE/EXPLAIN)."""
+    return (
+        validation is not None
+        and validation.is_valid
+        and validation.statement_type in _PREFLIGHT_ELIGIBLE_STATEMENT_TYPES
+    )
+
+
+def evaluate_preflight_estimate(
+    estimate: PreflightEstimate,
+    config: Config,
+) -> tuple[list[str], str | None]:
+    """Evaluate a pre-flight estimate against configured warn/block thresholds.
+
+    Returns ``(warnings, block_reason)``. Unsupported estimates degrade gracefully
+    with ``([], None)`` while keeping their diagnostic on ``estimate.diagnostic``.
+    """
+    if not estimate.supported:
+        return [], None
+
+    pf = config.preflight
+    warnings: list[str] = []
+    block_reasons: list[str] = []
+
+    if estimate.estimated_bytes is not None:
+        est_b = estimate.estimated_bytes
+        if pf.block_bytes is not None and est_b > pf.block_bytes:
+            block_reasons.append(
+                f"Estimated scan size {format_byte_size(est_b)} ({est_b:,} bytes) "
+                f"exceeds block threshold {format_byte_size(pf.block_bytes)} ({pf.block_bytes:,} bytes)"
+            )
+        elif pf.warn_bytes is not None and est_b > pf.warn_bytes:
+            warnings.append(
+                f"Estimated scan size {format_byte_size(est_b)} ({est_b:,} bytes) "
+                f"exceeds warn threshold {format_byte_size(pf.warn_bytes)} ({pf.warn_bytes:,} bytes)"
+            )
+
+    if estimate.estimated_rows is not None:
+        est_r = estimate.estimated_rows
+        if pf.block_rows is not None and est_r > pf.block_rows:
+            block_reasons.append(
+                f"Estimated rows {est_r:,} exceeds block threshold {pf.block_rows:,}"
+            )
+        elif pf.warn_rows is not None and est_r > pf.warn_rows:
+            warnings.append(
+                f"Estimated rows {est_r:,} exceeds warn threshold {pf.warn_rows:,}"
+            )
+
+    if estimate.estimated_cost is not None:
+        est_c = estimate.estimated_cost
+        if pf.block_cost is not None and est_c > pf.block_cost:
+            block_reasons.append(
+                f"Estimated planner cost {est_c:,.2f} exceeds block threshold {pf.block_cost:,.2f}"
+            )
+        elif pf.warn_cost is not None and est_c > pf.warn_cost:
+            warnings.append(
+                f"Estimated planner cost {est_c:,.2f} exceeds warn threshold {pf.warn_cost:,.2f}"
+            )
+
+    block_reason = (
+        "Blocked by pre-flight cost guardrail: " + "; ".join(block_reasons)
+        if block_reasons
+        else None
+    )
+    return warnings, block_reason
+
+
+async def run_preflight_check(
+    backend: ExecutionBackend,
+    checked: QueryResult,
+    config: Config,
+) -> QueryResult:
+    """Run backend pre-flight estimation on an already-validated QueryResult."""
+    if checked.error or not is_preflight_eligible(checked.validation):
+        return checked
+
+    try:
+        estimate = await backend.estimate_query_cost(checked.sql_executed)
+    except BackendAuthError:
+        raise
+    except Exception as exc:
+        logger.warning("Pre-flight estimation failed and was skipped: {}", exc)
+        estimate = PreflightEstimate(
+            supported=False,
+            engine=type(backend).__name__,
+            diagnostic=f"Pre-flight estimation failed and was skipped: {exc}",
+        )
+
+    warnings, block_reason = evaluate_preflight_estimate(estimate, config)
+    checked.preflight = estimate
+    checked.preflight_warnings = warnings
+    if block_reason:
+        checked.error = block_reason
+    return checked
 
 
 def is_blocking_violation(violation: FilterViolation, config: Config) -> bool:
@@ -133,6 +243,11 @@ async def execute_query(
     if checked.error:
         return checked
 
+    if config.preflight.enabled and is_preflight_eligible(checked.validation):
+        checked = await run_preflight_check(backend, checked, config)
+        if checked.error:
+            return checked
+
     effective_limit = min(
         max(limit, 1) if limit is not None and limit > 0 else config.default_limit,
         config.max_limit,
@@ -161,6 +276,8 @@ async def execute_query(
             validation=checked.validation,
             assumptions=checked.assumptions,
             assumptions_text=checked.assumptions_text,
+            preflight=checked.preflight,
+            preflight_warnings=checked.preflight_warnings,
             error=_format_db_error(str(exc)),
         )
     except Exception as exc:
@@ -172,6 +289,8 @@ async def execute_query(
             validation=checked.validation,
             assumptions=checked.assumptions,
             assumptions_text=checked.assumptions_text,
+            preflight=checked.preflight,
+            preflight_warnings=checked.preflight_warnings,
             error=_format_db_error(str(exc)),
         )
 
@@ -193,6 +312,8 @@ async def execute_query(
         validation=checked.validation,
         assumptions=checked.assumptions,
         assumptions_text=checked.assumptions_text,
+        preflight=checked.preflight,
+        preflight_warnings=checked.preflight_warnings,
         suggested_learnings=checked.suggested_learnings,
     )
 

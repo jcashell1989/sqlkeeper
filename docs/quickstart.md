@@ -40,6 +40,14 @@ dsn: postgresql+psycopg://analyst:${PG_PASSWORD}@db.internal:5432/analytics
 default_limit: 100
 max_limit: 5000
 require_approval: false
+# Optional pre-flight scan/cost guardrails (opt-in; auto-enabled when any threshold is set):
+# preflight:
+#   warn_bytes: 500MB
+#   block_bytes: 5GB
+#   warn_rows: 1000000
+#   block_rows: 10000000
+#   warn_cost: 50000
+#   block_cost: 500000
 ```
 
 `${VAR}` placeholders inside `dsn`, `url`, `env`, and `headers` expand automatically from your environment.
@@ -56,6 +64,13 @@ require_approval: false
 | `SQLKEEPER_QUERY_TIMEOUT` | `30` | Direct query execution timeout in seconds (`0` disables timeout). |
 | `SQLKEEPER_READ_ONLY` | `true` | Enable database-level read-only sessions in `DirectBackend` where supported. |
 | `SQLKEEPER_FILTER_ENFORCEMENT` | `warn` | Knowledge filter rule policy: `warn` (default) or `block`. |
+| `SQLKEEPER_PREFLIGHT_ENABLED` | `false` (auto `true` if threshold set) | Enable or disable pre-flight scan/cost estimation before query execution. |
+| `SQLKEEPER_MAX_ESTIMATED_BYTES_WARN` | none | Warn when estimated scanned bytes exceed this size (e.g. `500MB`, `1GiB`, or bytes). |
+| `SQLKEEPER_MAX_ESTIMATED_BYTES_BLOCK` | none | Block before execution when estimated scanned bytes exceed this size. |
+| `SQLKEEPER_MAX_ESTIMATED_ROWS_WARN` | none | Warn when estimated plan/scan rows exceed this integer count. |
+| `SQLKEEPER_MAX_ESTIMATED_ROWS_BLOCK` | none | Block before execution when estimated plan/scan rows exceed this integer count. |
+| `SQLKEEPER_MAX_ESTIMATED_COST_WARN` | none | Warn when estimated planner cost (e.g. Postgres `Total Cost`) exceeds this number. |
+| `SQLKEEPER_MAX_ESTIMATED_COST_BLOCK` | none | Block before execution when estimated planner cost exceeds this number. |
 | `SQLKEEPER_REQUIRE_APPROVAL` | `false` | Stage agent learnings in `_staging/` for human CLI/git review. |
 | `SQLKEEPER_CATALOG` | none | Default catalog name for multi-catalog engines (e.g., Trino). |
 | `SQLKEEPER_BACKEND` | auto-detected | `direct` or `mcp_proxy`. |
@@ -91,7 +106,7 @@ Add `sqlkeeper` to your MCP client config (e.g., Claude Code `~/.claude.json` or
 
 ```bash
 sqlkeeper serve                                       # start MCP server over stdio
-sqlkeeper check "SELECT * FROM sales.orders"          # validate SQL offline (CI / hooks)
+sqlkeeper check "SELECT * FROM sales.orders"          # validate SQL offline (add --preflight with a backend)
 sqlkeeper query "SELECT count(*) FROM sales.orders"   # run validated query via backend
 sqlkeeper discover "orders by region"                 # search knowledge + backend tables
 sqlkeeper schema sales.orders                         # inspect columns via backend

@@ -87,6 +87,12 @@ def cli(ctx, config_path, dialect, dsn, prompt_password):
     help="Fail with non-zero exit code if guardrail warnings are present",
 )
 @click.option(
+    "--preflight",
+    is_flag=True,
+    default=False,
+    help="Run backend pre-flight scan/cost estimation when a backend is configured",
+)
+@click.option(
     "--json",
     "as_json",
     is_flag=True,
@@ -94,9 +100,15 @@ def cli(ctx, config_path, dialect, dsn, prompt_password):
     help="Emit machine-readable JSON output (ideal for CI and PreToolUse hooks)",
 )
 @click.pass_context
-def check(ctx, sql, limit, strict, as_json):
+def check(ctx, sql, limit, strict, preflight, as_json):
     """Check SQL offline against sqlglot safety gates and knowledge guardrails."""
-    from sqlkeeper.executor import check_query, is_blocking_violation
+    from sqlkeeper.backends import BackendAuthError, PreflightEstimate, create_backend
+    from sqlkeeper.executor import (
+        check_query,
+        is_blocking_violation,
+        is_preflight_eligible,
+        run_preflight_check,
+    )
 
     config: Config = ctx.obj["config"]
     store = KnowledgeStore(config.knowledge_dir)
@@ -108,12 +120,58 @@ def check(ctx, sql, limit, strict, as_json):
         table_rules=store.get_table_rules(),
     )
 
-    warnings = result.assumptions.warnings if result.assumptions else []
+    should_preflight = (
+        result.error is None
+        and (config.preflight.enabled or preflight)
+        and is_preflight_eligible(result.validation)
+    )
+    if should_preflight:
+        if config.is_backend_configured:
+            backend = create_backend(config)
+            if backend is not None:
+
+                async def _run_preflight():
+                    async with backend:
+                        return await run_preflight_check(backend, result, config)
+
+                try:
+                    result = asyncio.run(_run_preflight())
+                except BackendAuthError as exc:
+                    result.error = f"Authentication error during pre-flight: {exc}"
+                except Exception as exc:
+                    result.preflight = PreflightEstimate(
+                        supported=False,
+                        engine=config.effective_backend_type,
+                        diagnostic=f"Pre-flight estimation failed and was skipped: {exc}",
+                    )
+        elif preflight:
+            result.preflight = PreflightEstimate(
+                supported=False,
+                diagnostic="Pre-flight cost estimation skipped: no execution backend configured.",
+            )
+
+    assumption_warnings = result.assumptions.warnings if result.assumptions else []
+    preflight_warnings = list(result.preflight_warnings)
+    warnings = [*assumption_warnings, *preflight_warnings]
     unknowns = result.assumptions.unknowns if result.assumptions else []
     violations = result.assumptions.filter_violations if result.assumptions else []
     ok = result.error is None and (not strict or not warnings)
 
     if as_json:
+        preflight_payload = (
+            {
+                "supported": result.preflight.supported,
+                "engine": result.preflight.engine,
+                "estimated_bytes": result.preflight.estimated_bytes,
+                "estimated_rows": result.preflight.estimated_rows,
+                "estimated_cost": result.preflight.estimated_cost,
+                "summary": result.preflight.summary,
+                "diagnostic": result.preflight.diagnostic,
+                "warnings": preflight_warnings,
+            }
+            if result.preflight is not None
+            else None
+        )
         payload = {
             "ok": ok,
             "error": result.error,
@@ -134,14 +192,33 @@ def check(ctx, sql, limit, strict, as_json):
                 for v in violations
             ],
             "unknowns": unknowns,
+            "preflight": preflight_payload,
         }
         click.echo(json.dumps(payload, indent=2))
     elif result.error:
         console.print(f"[red]BLOCKED:[/red] {result.error}")
+        if result.preflight is not None:
+            if result.preflight.summary:
+                console.print(f"[dim]Pre-flight estimate: {result.preflight.summary}[/dim]")
+            elif result.preflight.diagnostic:
+                console.print(f"[dim]Pre-flight note: {result.preflight.diagnostic}[/dim]")
+        for warning in preflight_warnings:
+            console.print(f"[yellow]Pre-flight warning:[/yellow] {warning}")
     else:
         console.print("[green]VALID[/green]")
         if result.assumptions_text:
             console.print(f"\n{result.assumptions_text}")
+        if result.preflight is not None:
+            if result.preflight.summary:
+                console.print(
+                    f"\n[bold]Pre-flight estimate:[/bold] {result.preflight.summary}"
+                )
+            elif result.preflight.diagnostic:
+                console.print(
+                    f"\n[dim]Pre-flight note: {result.preflight.diagnostic}[/dim]"
+                )
+        for warning in preflight_warnings:
+            console.print(f"[yellow]Pre-flight warning:[/yellow] {warning}")
         console.print(f"\n[bold]Rewritten SQL:[/bold]\n{result.sql_executed}")
         if strict and warnings:
             console.print("\n[red]Failed --strict check due to guardrail warnings.[/red]")
@@ -580,6 +657,13 @@ def query(ctx, sql, limit):
     result = asyncio.run(_run())
     if result.error:
         console.print(f"[red]Error:[/red] {result.error}")
+        if result.preflight is not None:
+            if result.preflight.summary:
+                console.print(f"[dim]Pre-flight estimate: {result.preflight.summary}[/dim]")
+            elif result.preflight.diagnostic:
+                console.print(f"[dim]Pre-flight note: {result.preflight.diagnostic}[/dim]")
+        for warning in result.preflight_warnings:
+            console.print(f"[yellow]Pre-flight warning:[/yellow] {warning}")
         if result.validation and result.validation.errors:
             console.print(
                 f"[dim]Validation errors: {'; '.join(result.validation.errors)}[/dim]"
@@ -591,6 +675,13 @@ def query(ctx, sql, limit):
         console.print(
             f"[dim]Validated: {len(result.validation.tables_referenced)} table(s) referenced[/dim]"
         )
+    if result.preflight is not None:
+        if result.preflight.summary:
+            console.print(f"[dim]Pre-flight estimate: {result.preflight.summary}[/dim]")
+        elif result.preflight.diagnostic:
+            console.print(f"[dim]Pre-flight note: {result.preflight.diagnostic}[/dim]")
+    for warning in result.preflight_warnings:
+        console.print(f"[yellow]Pre-flight warning:[/yellow] {warning}")
     if result.assumptions_text:
         console.print(f"\n[dim]{result.assumptions_text}[/dim]")
 

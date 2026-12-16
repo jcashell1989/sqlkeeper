@@ -27,6 +27,43 @@ Every query passed to `run_query`, `sqlkeeper query`, or `sqlkeeper check` is pa
 - Clamps explicit outer limits greater than `max_limit` (default `10000`) and non-numeric limits such as Postgres `LIMIT ALL` down to `max_limit`.
 - Fails closed with an error if SQL cannot be parsed (no regex/string-append fallback).
 
+## Pre-Flight Scan & Cost Guardrails
+
+An outer `LIMIT` bounds returned rows, not the volume scanned by a full table scan, sort, or aggregation underneath it. When configured, `sqlkeeper` runs a non-executing pre-flight cost estimate **after** AST validation and outer `LIMIT` clamping, and **before** sending the query to execute.
+
+- **Opt-in by default:** queries with no pre-flight thresholds incur zero extra round-trips. Setting any threshold auto-enables pre-flight unless `enabled: false` is set explicitly.
+- **Safe by construction:** only validated `SELECT` / set-operation queries (`UNION`, `INTERSECT`, `EXCEPT`) trigger pre-flight—never `SHOW`, `DESCRIBE`, `EXPLAIN`, or unvalidated SQL, and never `EXPLAIN ANALYZE`.
+- **Graceful degradation:** backends or engines that do not expose pre-flight estimates attach a non-blocking diagnostic note and allow execution to continue.
+
+### Engine Support
+
+| Engine / Backend | Pre-Flight Mechanism | Metrics Exposed |
+| :--- | :--- | :--- |
+| **PostgreSQL** (`DirectBackend`) | `EXPLAIN (FORMAT JSON)` (never `ANALYZE`) | Estimated scan/plan rows, planner `Total Cost` |
+| **Trino / Presto** (`DirectBackend`) | `EXPLAIN (FORMAT JSON)` with text `EXPLAIN` fallback | Estimated scanned bytes, rows, CPU cost (when table stats exist) |
+| **BigQuery** (`DirectBackend`) | Dry-run job (`dry_run=True`, `use_query_cache=False`) | `total_bytes_processed` |
+| **SQLite / DuckDB / other / `McpProxyBackend`** | Degrades gracefully | Non-blocking diagnostic note |
+
+### Configuration (`sqlkeeper.yaml` & Environment Variables)
+
+Configure under `preflight:` (or its alias `cost_guardrails:`). Byte sizes accept integer bytes or human-readable units (`KB`/`MB`/`GB`/`TB`/`PB` in base 1000, or `KiB`/`MiB`/`GiB`/`TiB`/`PiB` in base 1024):
+
+```yaml
+# sqlkeeper.yaml
+preflight:
+  # enabled: true          # auto-enabled whenever any threshold is set
+  warn_bytes: 500MB
+  block_bytes: 5GB
+  warn_rows: 1000000
+  block_rows: 10000000
+  warn_cost: 50000
+  block_cost: 500000
+```
+
+You can also configure or override thresholds with flat environment variables: `SQLKEEPER_PREFLIGHT_ENABLED`, `SQLKEEPER_MAX_ESTIMATED_BYTES_WARN`, `SQLKEEPER_MAX_ESTIMATED_BYTES_BLOCK`, `SQLKEEPER_MAX_ESTIMATED_ROWS_WARN`, `SQLKEEPER_MAX_ESTIMATED_ROWS_BLOCK`, `SQLKEEPER_MAX_ESTIMATED_COST_WARN`, and `SQLKEEPER_MAX_ESTIMATED_COST_BLOCK`.
+
+Pre-flight estimates, warnings, and block errors surface consistently across `run_query` (MCP), `sqlkeeper query`, and `sqlkeeper check` (when a backend is configured and pre-flight is enabled or `--preflight` is passed). In `sqlkeeper check --strict`, pre-flight warnings cause a non-zero exit code; when no backend is configured, `sqlkeeper check` stays 100% offline.
+
 ## Knowledge-Driven Assumptions & Filter Rules
 
 For every query, `sqlkeeper` extracts:
@@ -45,8 +82,11 @@ Run SQL validation, outer `LIMIT` rewriting, and knowledge guardrail checks comp
 sqlkeeper --dialect postgres check "SELECT * FROM commerce.orders WHERE order_date = '2026-03-01'"
 
 # Strict JSON mode for CI or Claude Code / Cursor PreToolUse hooks
-# Also exits 1 if partition_by / required_filters warnings fire
+# Also exits 1 if partition_by / required_filters (or live pre-flight) warnings fire
 sqlkeeper --dialect postgres check "SELECT * FROM commerce.orders" --strict --json
+
+# Run live pre-flight scan/cost estimation when a backend is configured
+sqlkeeper --dsn postgresql+psycopg://user:pass@localhost/db check "SELECT * FROM commerce.orders" --preflight --json
 ```
 
 See the [Claude Code and Cursor hook setup guide](hooks.md) for tested adapter scripts, `.claude/settings.json` and `.cursor/hooks.json` configs, fail-closed error handling, and scope limitations.
