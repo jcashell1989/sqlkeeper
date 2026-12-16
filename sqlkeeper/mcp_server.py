@@ -171,6 +171,7 @@ def create_server(
         try:
             yield {"config": cfg, "store": store, "backend": state["backend"]}
         finally:
+            store.close()
             if state["backend"] is not None and state["owns_backend"]:
                 try:
                     await state["backend"].close()
@@ -223,7 +224,9 @@ def create_server(
                     if not matching and (
                         not keywords
                         or any(
-                            tok in entry.domain.lower() or tok in entry.title.lower()
+                            tok in entry.domain.lower()
+                            or tok in entry.title.lower()
+                            or any(tok in a.lower() for a in entry.aliases)
                             for tok in match_tokens
                         )
                     ):
@@ -647,6 +650,8 @@ def create_server(
             lines.append(
                 f"*Type: {entry.entry_type} | Domain: {entry.domain} | Status: {entry.status}*"
             )
+            if entry.aliases:
+                lines.append(f"Aliases: {', '.join(f'`{a}`' for a in entry.aliases)}")
             if entry.tables:
                 lines.append(f"Tables: {', '.join(f'`{t}`' for t in entry.tables)}")
             if entry.partition_by:
@@ -738,6 +743,7 @@ def create_server(
             title: str,
             content: str,
             tables: list[str] | None = None,
+            aliases: list[str] | None = None,
             partition_by: list[str] | None = None,
             required_filters: list[str] | None = None,
             table_rules: dict[str, dict[str, list[str]]] | None = None,
@@ -746,6 +752,8 @@ def create_server(
             """Stage a new tribal knowledge entry in `_staging/` for human review.
 
             Approval is performed by a human via CLI (`knowledge approve`) or git PR.
+            Pass optional ``aliases`` (e.g. ``["ARR", "annual recurring revenue"]``) for
+            synonyms, acronyms, or alternate business terms used to retrieve this entry.
             For multi-table entries, scope partition/filter guardrails per table using
             ``table_rules={"schema.table": {"partition_by": [...], "required_filters": [...]}}``.
 
@@ -764,12 +772,13 @@ def create_server(
                     title,
                     content,
                     tables,
+                    aliases=aliases,
                     partition_by=partition_by,
                     required_filters=required_filters,
                     table_rules=table_rules,
                     columns=columns,
                 )
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 return f"**Error:** {exc}"
             return (
                 f"Learning staged at `{filepath}` for human review. "
@@ -785,6 +794,7 @@ def create_server(
             title: str,
             content: str,
             tables: list[str] | None = None,
+            aliases: list[str] | None = None,
             partition_by: list[str] | None = None,
             required_filters: list[str] | None = None,
             table_rules: dict[str, dict[str, list[str]]] | None = None,
@@ -792,6 +802,8 @@ def create_server(
         ) -> str:
             """Save a new active tribal knowledge entry directly into the knowledge store.
 
+            Pass optional ``aliases`` (e.g. ``["ARR", "annual recurring revenue"]``) for
+            synonyms, acronyms, or alternate business terms used to retrieve this entry.
             For multi-table entries, scope partition/filter guardrails per table using
             ``table_rules={"schema.table": {"partition_by": [...], "required_filters": [...]}}``.
 
@@ -810,12 +822,13 @@ def create_server(
                     title,
                     content,
                     tables,
+                    aliases=aliases,
                     partition_by=partition_by,
                     required_filters=required_filters,
                     table_rules=table_rules,
                     columns=columns,
                 )
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 return f"**Error:** {exc}"
             return f"Saved active learning at `{filepath}`."
 

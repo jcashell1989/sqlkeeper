@@ -977,15 +977,19 @@ def _upsert_domain_catalog(
 
 
 def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
-    if text.startswith("---"):
-        parts = text.split("---", 2)
-        if len(parts) >= 3:
-            try:
-                fm = yaml.safe_load(parts[1]) or {}
-                if isinstance(fm, dict):
-                    return fm, parts[2].lstrip("\n")
-            except yaml.YAMLError:
-                pass
+    lines = text.splitlines(keepends=True)
+    if lines and lines[0].rstrip("\r\n").rstrip(" \t") == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].rstrip("\r\n").rstrip(" \t") == "---":
+                fm_text = "".join(lines[1:idx])
+                body_text = "".join(lines[idx + 1 :])
+                try:
+                    fm = yaml.safe_load(fm_text) or {}
+                    if isinstance(fm, dict):
+                        return fm, body_text.lstrip("\n")
+                except yaml.YAMLError:
+                    pass
+                break
     return {}, text
 
 

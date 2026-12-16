@@ -1292,3 +1292,85 @@ class TestColdStartAndBroadExploration:
         assert "orders" in out
         assert "order_date" in out
         mock_backend.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_mcp_learning_tools_support_aliases_and_get_knowledge_renders_them(
+        self, tmp_path
+    ):
+        # 1. Direct save_learning with aliases
+        kdir_save = str(tmp_path / "k_save_aliases")
+        server = create_server(Config(knowledge_dir=kdir_save, require_approval=False))
+        save_tools = {t.name: t for t in await server.list_tools()}
+        assert "aliases" in save_tools["save_learning"].input_schema["properties"]
+
+        save_out = _extract_text(
+            await server.call_tool(
+                "save_learning",
+                {
+                    "entry_type": "term_mapping",
+                    "domain": "billing",
+                    "title": "Subscription Run Rate",
+                    "content": "Annualized value of active recurring plans.",
+                    "tables": ["billing.subscriptions"],
+                    "aliases": ["ARR", "annual recurring revenue"],
+                },
+            )
+        )
+        assert "Saved active learning" in save_out
+
+        # Retrieve via alias and confirm Aliases line is rendered
+        arr_out = _extract_text(await server.call_tool("get_knowledge", {"topic": "ARR"}))
+        assert "Subscription Run Rate" in arr_out
+        assert "Aliases: `ARR`, `annual recurring revenue`" in arr_out
+
+        # Entry without aliases omits the Aliases line
+        await server.call_tool(
+            "save_learning",
+            {
+                "entry_type": "gotcha",
+                "domain": "ops",
+                "title": "Logs Retention",
+                "content": "Logs expire after 30 days.",
+                "tables": ["ops.logs"],
+            },
+        )
+        no_alias_out = _extract_text(
+            await server.call_tool("get_knowledge", {"topic": "Logs Retention"})
+        )
+        assert "Logs Retention" in no_alias_out
+        assert "Aliases:" not in no_alias_out
+
+        # 2. Approval mode propose_learning with aliases
+        kdir_prop = str(tmp_path / "k_prop_aliases")
+        prop_server = create_server(Config(knowledge_dir=kdir_prop, require_approval=True))
+        prop_tools = {t.name: t for t in await prop_server.list_tools()}
+        assert "aliases" in prop_tools["propose_learning"].input_schema["properties"]
+
+        prop_out = _extract_text(
+            await prop_server.call_tool(
+                "propose_learning",
+                {
+                    "entry_type": "term_mapping",
+                    "domain": "commerce",
+                    "title": "Gross Order Volume",
+                    "content": "Total pre-discount order total.",
+                    "tables": ["commerce.orders"],
+                    "aliases": ["GMV", "gross merchandise value"],
+                },
+            )
+        )
+        assert "Learning staged" in prop_out
+
+        # Hidden while staged
+        before_out = _extract_text(
+            await prop_server.call_tool("get_knowledge", {"topic": "GMV"})
+        )
+        assert "No knowledge found" in before_out
+
+        # Visible via alias with Aliases rendered after approval
+        KnowledgeStore(kdir_prop).approve_all()
+        after_out = _extract_text(
+            await prop_server.call_tool("get_knowledge", {"topic": "GMV"})
+        )
+        assert "Gross Order Volume" in after_out
+        assert "Aliases: `GMV`, `gross merchandise value`" in after_out

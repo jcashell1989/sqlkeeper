@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import re
+import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -33,8 +36,14 @@ VALID_ENTRY_TYPES: frozenset[str] = frozenset(
     }
 )
 
-_TOKEN_RE = re.compile(r"[a-z0-9_]+")
 _UNSAFE_DOMAIN_RE = re.compile(r"(\.\.|[/\\\x00])")
+_QUOTED_PHRASE_RE = re.compile(r'"([^"]*)"')
+_FTS_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_UNQUOTED_PART_RE = re.compile(r"[^\W_]+(?:[_-][^\W_]+)*", re.UNICODE)
+
+# Column weights for SQLite FTS5 bm25():
+# filepath (UNINDEXED), tables, aliases, title, domain, columns, body
+_FTS_BM25_WEIGHTS: tuple[float, ...] = (0.0, 10.0, 8.0, 6.0, 4.0, 3.0, 1.0)
 
 
 def _validate_entry_type(entry_type: str) -> str:
@@ -102,6 +111,44 @@ def _as_str_list(value: Any) -> list[str]:
     if isinstance(value, (list, tuple, set)):
         return [str(v) for v in value if str(v).strip()]
     return []
+
+
+def _normalize_aliases(value: Any, *, strict: bool = False) -> list[str]:
+    """Normalize optional alias strings, trimming whitespace and deduplicating.
+
+    When ``strict=True``, rejects non-string values with ``ValueError`` (matching
+    MCP tool schemas) while skipping blank/whitespace-only string entries.
+    """
+    if value is None:
+        return []
+    raw_items: list[str]
+    if strict:
+        if isinstance(value, str):
+            raw_items = [value]
+        elif isinstance(value, (list, tuple, set)):
+            raw_items = []
+            for item in value:
+                if not isinstance(item, str):
+                    raise TypeError(
+                        f"aliases must be a list of strings (got {type(item).__name__})."
+                    )
+                raw_items.append(item)
+        else:
+            raise TypeError(
+                f"aliases must be a list of strings (got {type(value).__name__})."
+            )
+    else:
+        raw_items = _as_str_list(value)
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        text = item.strip()
+        key = text.lower()
+        if text and key not in seen:
+            seen.add(key)
+            cleaned.append(text)
+    return cleaned
 
 
 _ALLOWED_TABLE_RULE_KEYS: frozenset[str] = frozenset({"partition_by", "required_filters"})
@@ -259,6 +306,10 @@ class KnowledgeEntry:
         return _as_str_list(self.metadata.get("tables"))
 
     @property
+    def aliases(self) -> list[str]:
+        return _normalize_aliases(self.metadata.get("aliases"))
+
+    @property
     def partition_by(self) -> list[str]:
         return _as_str_list(self.metadata.get("partition_by"))
 
@@ -289,6 +340,183 @@ class KnowledgeStore:
     def __init__(self, knowledge_dir: str):
         self.root = Path(knowledge_dir).resolve()
         self._ensure_dirs()
+        self._fts_lock = threading.RLock()
+        self._fts_conn: sqlite3.Connection | None = sqlite3.connect(
+            ":memory:", check_same_thread=False
+        )
+        self._indexed_files: dict[str, tuple[int, int, int, int]] = {}
+        self._entries_by_path: dict[str, KnowledgeEntry] = {}
+        self._rowids_by_path: dict[str, int] = {}
+        self._init_fts_schema()
+
+    def _init_fts_schema(self) -> None:
+        with self._fts_lock:
+            conn = self._ensure_fts_conn()
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+                    filepath UNINDEXED,
+                    tables,
+                    aliases,
+                    title,
+                    domain,
+                    columns,
+                    body,
+                    tokenize = 'porter unicode61'
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS phrase_probe USING fts5(
+                    val,
+                    tokenize = 'porter unicode61'
+                )
+                """
+            )
+            conn.commit()
+
+    def _ensure_fts_conn(self) -> sqlite3.Connection:
+        if self._fts_conn is None:
+            self._fts_conn = sqlite3.connect(":memory:", check_same_thread=False)
+            self._indexed_files.clear()
+            self._entries_by_path.clear()
+            self._rowids_by_path.clear()
+            self._fts_conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+                    filepath UNINDEXED,
+                    tables,
+                    aliases,
+                    title,
+                    domain,
+                    columns,
+                    body,
+                    tokenize = 'porter unicode61'
+                )
+                """
+            )
+            self._fts_conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS phrase_probe USING fts5(
+                    val,
+                    tokenize = 'porter unicode61'
+                )
+                """
+            )
+            self._fts_conn.commit()
+        return self._fts_conn
+
+    def close(self) -> None:
+        """Close the in-memory SQLite FTS5 index connection."""
+        with self._fts_lock:
+            if self._fts_conn is not None:
+                self._fts_conn.close()
+                self._fts_conn = None
+            self._indexed_files.clear()
+            self._entries_by_path.clear()
+            self._rowids_by_path.clear()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _delete_fts_row(self, conn: sqlite3.Connection, path: str) -> bool:
+        rowid = self._rowids_by_path.pop(path, None)
+        if rowid is None:
+            return False
+        conn.execute("DELETE FROM knowledge_fts WHERE rowid = ?", (rowid,))
+        return True
+
+    def _invalidate_path(self, filepath: str | Path) -> None:
+        resolved = str(Path(filepath).resolve())
+        with self._fts_lock:
+            self._indexed_files.pop(resolved, None)
+            self._entries_by_path.pop(resolved, None)
+            if self._fts_conn is not None and self._delete_fts_row(self._fts_conn, resolved):
+                self._fts_conn.commit()
+
+    def _sync_fts_index(self) -> None:
+        """Synchronize the in-memory FTS5 index with active markdown files on disk."""
+        with self._fts_lock:
+            conn = self._ensure_fts_conn()
+            disk_fingerprints: dict[str, tuple[int, int, int, int]] = {}
+
+            for md_file in sorted(self.root.rglob("*.md")):
+                try:
+                    resolved = _ensure_within(md_file, self.root)
+                    rel_parts = resolved.relative_to(self.root).parts
+                except ValueError:
+                    continue
+                dir_names = rel_parts[:-1]
+                # Skip _staging/, _validation/, and any other reserved _-prefixed directories
+                if any(part.startswith("_") for part in dir_names):
+                    continue
+                try:
+                    st = resolved.stat()
+                except OSError:
+                    continue
+                disk_fingerprints[str(resolved)] = (
+                    st.st_mtime_ns,
+                    st.st_ctime_ns,
+                    st.st_size,
+                    st.st_ino,
+                )
+
+            dirty = False
+            tracked_paths = (
+                set(self._indexed_files.keys())
+                | set(self._entries_by_path.keys())
+                | set(self._rowids_by_path.keys())
+            )
+            removed = tracked_paths - set(disk_fingerprints.keys())
+            for path in removed:
+                if self._delete_fts_row(conn, path):
+                    dirty = True
+                self._indexed_files.pop(path, None)
+                self._entries_by_path.pop(path, None)
+
+            for path, fingerprint in disk_fingerprints.items():
+                if self._indexed_files.get(path) == fingerprint:
+                    continue
+                if self._delete_fts_row(conn, path):
+                    dirty = True
+                try:
+                    entry = _parse_md(path, strict_frontmatter=True)
+                except Exception:
+                    # Do not cache failed reads/parses so transient or malformed reads recover on next sync.
+                    self._entries_by_path.pop(path, None)
+                    self._indexed_files.pop(path, None)
+                    continue
+
+                if entry.status == "active" and not entry.is_staged:
+                    cursor = conn.execute(
+                        "INSERT INTO knowledge_fts "
+                        "(filepath, tables, aliases, title, domain, columns, body) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            path,
+                            _flatten_tables_text(entry),
+                            " ".join(entry.aliases),
+                            entry.title,
+                            entry.domain,
+                            _flatten_columns_text(entry.columns),
+                            entry.body,
+                        ),
+                    )
+                    assert cursor.lastrowid is not None
+                    self._rowids_by_path[path] = int(cursor.lastrowid)
+                    self._entries_by_path[path] = entry
+                    dirty = True
+                else:
+                    self._entries_by_path.pop(path, None)
+
+                self._indexed_files[path] = fingerprint
+
+            if dirty:
+                conn.commit()
 
     def _ensure_dirs(self) -> None:
         for subdir in ("_staging", "_validation", "domains"):
@@ -303,29 +531,61 @@ class KnowledgeStore:
         return self.root / "domains"
 
     def search(self, query: str) -> list[KnowledgeEntry]:
-        """Tokenized relevance search across active entries only.
+        """SQLite FTS5 BM25 relevance search across active entries only.
 
-        Scores matches across table identifiers, titles, domains, columns, and body.
-        Excludes staged and deprecated entries.
+        Scores matches across table identifiers, aliases, titles, domains, columns,
+        and body, combining weighted BM25 scores with trailing table-segment and
+        exact/phrase boosts. Automatically syncs with active markdown files on disk
+        and excludes staged and deprecated entries.
         """
         query_stripped = query.strip()
         if not query_stripped:
             return []
 
-        query_lower = query_stripped.lower()
-        query_tokens = _TOKEN_RE.findall(query_lower)
-        if not query_tokens:
+        fts_query, required_phrases, or_terms = _parse_fts_query(query_stripped)
+        if not fts_query:
             return []
+        needs_boundary_check = bool(required_phrases) or any(" " in term for term in or_terms)
 
-        results: list[tuple[int, str, str, KnowledgeEntry]] = []
+        with self._fts_lock:
+            self._sync_fts_index()
+            conn = self._ensure_fts_conn()
+            weight_args = ", ".join(str(w) for w in _FTS_BM25_WEIGHTS)
+            try:
+                rows = conn.execute(
+                    f"SELECT filepath, bm25(knowledge_fts, {weight_args}) "
+                    "FROM knowledge_fts "
+                    "WHERE knowledge_fts MATCH ?",
+                    (fts_query,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
 
-        for entry in self._active_entries():
-            score = _score_entry(entry, query_lower, query_tokens)
-            if score > 0:
-                results.append((score, entry.title.lower(), entry.filepath, entry))
+            results: list[tuple[float, str, str, KnowledgeEntry]] = []
+            for filepath, raw_bm25 in rows:
+                entry = self._entries_by_path.get(filepath)
+                if entry is None:
+                    continue
+                if needs_boundary_check and not _entry_matches_query_clauses(
+                    conn, entry, required_phrases, or_terms
+                ):
+                    continue
+                bm25_score = -float(raw_bm25)
+                boost = _compute_search_boost(entry, query_stripped)
+                results.append(
+                    (bm25_score + boost, entry.title.lower(), entry.filepath, entry)
+                )
 
         results.sort(key=lambda item: (-item[0], item[1], item[2]))
-        return [item[3] for item in results]
+        return [
+            KnowledgeEntry(
+                filepath=item[3].filepath,
+                title=item[3].title,
+                body=item[3].body,
+                metadata=copy.deepcopy(item[3].metadata),
+            )
+            for item in results
+        ]
 
     def get(
         self,
@@ -355,7 +615,11 @@ class KnowledgeStore:
 
             if topic:
                 topic_lower = topic.lower()
-                if topic_lower not in entry.title.lower() and topic_lower not in entry.body.lower():
+                if (
+                    topic_lower not in entry.title.lower()
+                    and topic_lower not in entry.body.lower()
+                    and not any(topic_lower in alias.lower() for alias in entry.aliases)
+                ):
                     continue
             if entry_type and entry.entry_type != entry_type:
                 continue
@@ -388,6 +652,7 @@ class KnowledgeStore:
         content: str,
         tables: list[str] | None = None,
         *,
+        aliases: list[str] | None = None,
         partition_by: list[str] | None = None,
         required_filters: list[str] | None = None,
         table_rules: dict[str, dict[str, Any]] | None = None,
@@ -398,6 +663,7 @@ class KnowledgeStore:
         valid_type = _validate_entry_type(entry_type)
         safe_domain = _sanitize_domain(domain)
         slug = _slugify_title(title)
+        norm_aliases = _normalize_aliases(aliases, strict=True)
         norm_table_rules = _normalize_table_rules(table_rules, strict=True)
         effective_tables = _merge_tables(tables, norm_table_rules)
         _validate_guardrail_scoping(
@@ -417,6 +683,7 @@ class KnowledgeStore:
             status="active",
             confidence=confidence,
             tables=effective_tables,
+            aliases=norm_aliases,
             partition_by=partition_by,
             required_filters=required_filters,
             table_rules=norm_table_rules,
@@ -424,6 +691,7 @@ class KnowledgeStore:
         )
 
         filepath.write_text(_render_md(frontmatter, title, content))
+        self._invalidate_path(filepath)
         return str(filepath)
 
     def propose(
@@ -434,6 +702,7 @@ class KnowledgeStore:
         content: str,
         tables: list[str] | None = None,
         *,
+        aliases: list[str] | None = None,
         partition_by: list[str] | None = None,
         required_filters: list[str] | None = None,
         table_rules: dict[str, dict[str, Any]] | None = None,
@@ -444,6 +713,7 @@ class KnowledgeStore:
         valid_type = _validate_entry_type(entry_type)
         safe_domain = _sanitize_domain(domain)
         slug = _slugify_title(title)
+        norm_aliases = _normalize_aliases(aliases, strict=True)
         norm_table_rules = _normalize_table_rules(table_rules, strict=True)
         effective_tables = _merge_tables(tables, norm_table_rules)
         _validate_guardrail_scoping(
@@ -465,6 +735,7 @@ class KnowledgeStore:
             status="staged",
             confidence=confidence,
             tables=effective_tables,
+            aliases=norm_aliases,
             partition_by=partition_by,
             required_filters=required_filters,
             table_rules=norm_table_rules,
@@ -508,9 +779,12 @@ class KnowledgeStore:
         frontmatter["validated"] = date.today().isoformat()
         frontmatter["confidence"] = entry.metadata.get("confidence", "medium")
         frontmatter["tables"] = entry.tables
+        if entry.aliases:
+            frontmatter["aliases"] = entry.aliases
 
         dest.write_text(_render_md(frontmatter, entry.title, entry.body))
         path.unlink()
+        self._invalidate_path(dest)
         return str(dest)
 
     def reject(self, staging_file: str) -> None:
@@ -554,6 +828,7 @@ class KnowledgeStore:
         entry.metadata["validated"] = date.today().isoformat()
 
         target.write_text(_render_md(dict(entry.metadata), entry.title, new_content))
+        self._invalidate_path(target)
         return str(target)
 
     def deprecate(self, title_query: str) -> str:
@@ -577,6 +852,7 @@ class KnowledgeStore:
         entry.metadata["deprecated"] = date.today().isoformat()
 
         target.write_text(_render_md(dict(entry.metadata), entry.title, entry.body))
+        self._invalidate_path(target)
         return str(target)
 
     def list_staged(self) -> list[KnowledgeEntry]:
@@ -619,74 +895,235 @@ class KnowledgeStore:
         return entries
 
 
-def _score_entry(
+def _iter_table_strings(entry: KnowledgeEntry) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for tbl in [*entry.tables, *entry.table_rules.keys()]:
+        cleaned = str(tbl).strip()
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            names.append(cleaned)
+    return names
+
+
+def _iter_column_strings(columns: Any) -> list[str]:
+    parts: list[str] = []
+    if isinstance(columns, list):
+        parts.extend(str(col).strip() for col in columns if str(col).strip())
+    elif isinstance(columns, dict):
+        for tbl_cols in columns.values():
+            if isinstance(tbl_cols, list):
+                parts.extend(str(col).strip() for col in tbl_cols if str(col).strip())
+            elif isinstance(tbl_cols, str) and tbl_cols.strip():
+                parts.append(tbl_cols.strip())
+    elif isinstance(columns, str) and columns.strip():
+        parts.append(columns.strip())
+    return parts
+
+
+def _flatten_tables_text(entry: KnowledgeEntry) -> str:
+    """Flatten table names from entry.tables and entry.table_rules for FTS indexing."""
+    return " ".join(_iter_table_strings(entry))
+
+
+def _flatten_columns_text(columns: Any) -> str:
+    """Flatten list or per-table dict column metadata into space-separated text."""
+    return " ".join(_iter_column_strings(columns))
+
+
+def _extract_quoted_phrase_clauses(query: str) -> list[str]:
+    """Extract normalized FTS5 phrase clauses from balanced double-quoted spans."""
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for match in _QUOTED_PHRASE_RE.finditer(query):
+        words = _FTS_WORD_RE.findall(match.group(1))
+        if words:
+            clause = '"' + " ".join(words) + '"'
+            key = clause.lower()
+            if key not in seen:
+                seen.add(key)
+                phrases.append(clause)
+    return phrases
+
+
+def _entry_matches_query_clauses(
+    conn: sqlite3.Connection,
     entry: KnowledgeEntry,
-    query_lower: str,
-    query_tokens: list[str],
-) -> int:
-    """Compute tokenized relevance score across tables, title, domain, columns, and body."""
-    score = 0
-    unique_tokens = set(query_tokens)
+    required_phrases: list[str],
+    or_terms: list[str],
+) -> bool:
+    """Verify phrase and multi-word identifier clauses match within individual field values.
 
-    title_lower = entry.title.lower()
-    title_tokens = set(_TOKEN_RE.findall(title_lower))
+    - Every clause in ``required_phrases`` must match at least one single field value (AND).
+    - When ``or_terms`` is non-empty, at least one clause in ``or_terms`` must match
+      at least one single field value (OR).
+    """
+    field_values = [
+        v
+        for v in (
+            entry.title,
+            entry.domain,
+            entry.body,
+            *entry.aliases,
+            *_iter_table_strings(entry),
+            *_iter_column_strings(entry.columns),
+        )
+        if v and v.strip()
+    ]
+    if not field_values:
+        return False
+    conn.execute("DELETE FROM phrase_probe")
+    conn.executemany("INSERT INTO phrase_probe(val) VALUES (?)", [(v,) for v in field_values])
+    try:
+        for clause in required_phrases:
+            hit = conn.execute(
+                "SELECT 1 FROM phrase_probe WHERE phrase_probe MATCH ? LIMIT 1",
+                (clause,),
+            ).fetchone()
+            if hit is None:
+                return False
+        if or_terms:
+            or_clause = " OR ".join(or_terms)
+            hit = conn.execute(
+                "SELECT 1 FROM phrase_probe WHERE phrase_probe MATCH ? LIMIT 1",
+                (or_clause,),
+            ).fetchone()
+            if hit is None:
+                return False
+        return True
+    finally:
+        conn.execute("DELETE FROM phrase_probe")
 
-    domain_lower = entry.domain.lower()
-    domain_tokens = set(_TOKEN_RE.findall(domain_lower))
 
-    body_lower = entry.body.lower()
-    body_tokens = set(_TOKEN_RE.findall(body_lower))
+def _parse_fts_query(query: str) -> tuple[str | None, list[str], list[str]]:
+    """Parse arbitrary user text into ``(fts_match_expr, required_phrases, or_terms)``."""
+    phrases = _extract_quoted_phrase_clauses(query)
+    remainder = _QUOTED_PHRASE_RE.sub(" ", query).replace('"', " ")
 
-    # Table identifier matching (highest weight)
-    table_tokens: set[str] = set()
-    table_matched_exact = False
+    terms: list[str] = []
+    seen_terms: set[str] = set()
+    for part in _UNQUOTED_PART_RE.findall(remainder):
+        words = _FTS_WORD_RE.findall(part)
+        if not words:
+            continue
+        clause = '"' + " ".join(words) + '"'
+        key = clause.lower()
+        if key not in seen_terms:
+            seen_terms.add(key)
+            terms.append(clause)
+
+    if not phrases and not terms:
+        return None, [], []
+    if phrases and not terms:
+        return " AND ".join(phrases), phrases, []
+    if terms and not phrases:
+        return " OR ".join(terms), [], terms
+    return f"({' AND '.join(phrases)}) AND ({' OR '.join(terms)})", phrases, terms
+
+
+def _build_fts_query(query: str) -> str | None:
+    """Build a safe SQLite FTS5 MATCH query from arbitrary user text."""
+    fts_query, _, _ = _parse_fts_query(query)
+    return fts_query
+
+
+def _contains_phrase(haystack: str, needle: str) -> bool:
+    """Return True if ``needle`` appears in ``haystack`` on alphanumeric boundaries."""
+    if not haystack or not needle:
+        return False
+    pattern = rf"(?<![^\W_]){re.escape(needle)}(?![^\W_])"
+    return bool(re.search(pattern, haystack))
+
+
+def _compute_search_boost(entry: KnowledgeEntry, query: str) -> float:
+    """Compute structural relevance boosts layered on top of SQLite FTS5 BM25.
+
+    Boosts trailing table-segment matches (e.g. querying ``orders`` or
+    ``sales.orders`` against ``analytics.sales.orders``), exact/phrase alias
+    matches, exact/phrase title matches, exact domain matches, and multi-word
+    body phrase matches.
+    """
+    boost = 0.0
+    query_lower = query.strip().lower()
+    clean_lower = query_lower
+    if len(clean_lower) >= 2 and clean_lower[0] == '"' and clean_lower[-1] == '"':
+        clean_lower = clean_lower[1:-1].strip()
+
+    query_norm_table = normalize_table_name(clean_lower)
+    raw_tokens = [
+        tok.strip('"`[](),;:')
+        for tok in clean_lower.split()
+        if tok.strip('"`[](),;:')
+    ]
+
+    # 1. Trailing table-segment matching (highest structural signal)
+    exact_table_match = False
+    trailing_table_match = False
+    token_qualified_table_match = False
+    token_unqualified_table_match = False
+
     for tbl in [*entry.tables, *entry.table_rules.keys()]:
         norm = normalize_table_name(tbl)
-        table_tokens.update(_TOKEN_RE.findall(norm))
-        if table_matches(query_lower, norm):
-            table_matched_exact = True
+        if not norm:
+            continue
+        if query_norm_table and query_norm_table == norm:
+            exact_table_match = True
+            trailing_table_match = True
+            break
+        if table_matches(clean_lower, norm):
+            trailing_table_match = True
+        elif len(raw_tokens) > 1:
+            for tok in raw_tokens:
+                if table_matches(tok, norm):
+                    if "." in tok:
+                        token_qualified_table_match = True
+                    else:
+                        token_unqualified_table_match = True
 
-    if table_matched_exact:
-        score += 20
+    if exact_table_match:
+        boost += 24.0
+    elif trailing_table_match:
+        boost += 20.0
+    elif token_qualified_table_match:
+        boost += 12.0
+    elif token_unqualified_table_match:
+        boost += 6.0
 
-    # Domain matching
-    if domain_lower and query_lower == domain_lower:
-        score += 8
+    # 2. Alias matching
+    alias_boost = 0.0
+    for alias in entry.aliases:
+        alias_lower = alias.lower()
+        if not alias_lower:
+            continue
+        if clean_lower == alias_lower:
+            alias_boost = max(alias_boost, 18.0)
+        elif _contains_phrase(clean_lower, alias_lower):
+            alias_boost = max(alias_boost, 10.0)
+        elif len(clean_lower) >= 2 and _contains_phrase(alias_lower, clean_lower):
+            alias_boost = max(alias_boost, 6.0)
+    boost += alias_boost
 
-    # Column metadata tokens
-    col_tokens: set[str] = set()
-    if isinstance(entry.columns, list):
-        for col in entry.columns:
-            col_tokens.update(_TOKEN_RE.findall(str(col).lower()))
-    elif isinstance(entry.columns, dict):
-        for tbl_cols in entry.columns.values():
-            if isinstance(tbl_cols, list):
-                for col in tbl_cols:
-                    col_tokens.update(_TOKEN_RE.findall(str(col).lower()))
+    # 3. Title matching
+    title_lower = entry.title.lower()
+    if title_lower:
+        if clean_lower == title_lower:
+            boost += 16.0
+        elif len(clean_lower) >= 2 and _contains_phrase(title_lower, clean_lower):
+            boost += 8.0
 
-    # Token-level scoring across fields
-    for tok in unique_tokens:
-        if tok in table_tokens:
-            score += 6
-        if tok in title_tokens:
-            score += 5
-        if tok in domain_tokens:
-            score += 4
-        if tok in col_tokens:
-            score += 3
-        if tok in body_tokens:
-            score += 2
-        elif tok in title_lower or tok in body_lower:
-            score += 1
+    # 4. Exact domain matching
+    domain_lower = entry.domain.lower()
+    if domain_lower and clean_lower == domain_lower:
+        boost += 8.0
 
-    # Phrase bonuses
-    if score > 0:
-        if query_lower in title_lower:
-            score += 8
-        if query_lower in body_lower:
-            score += 3
+    # 5. Multi-word phrase match in body
+    if len(_FTS_WORD_RE.findall(clean_lower)) >= 2 and _contains_phrase(
+        entry.body.lower(), clean_lower
+    ):
+        boost += 4.0
 
-    return score
+    return boost
 
 
 def _build_frontmatter(
@@ -698,6 +1135,7 @@ def _build_frontmatter(
     status: str,
     confidence: str,
     tables: list[str],
+    aliases: list[str] | None = None,
     partition_by: list[str] | None = None,
     required_filters: list[str] | None = None,
     table_rules: dict[str, dict[str, list[str]]] | None = None,
@@ -712,6 +1150,9 @@ def _build_frontmatter(
         "confidence": confidence,
         "tables": list(tables),
     }
+    norm_aliases = _normalize_aliases(aliases)
+    if norm_aliases:
+        fm["aliases"] = norm_aliases
     if partition_by:
         fm["partition_by"] = list(partition_by)
     if required_filters:
@@ -730,22 +1171,55 @@ def _render_md(frontmatter: dict[str, Any], title: str, body: str) -> str:
     )
 
 
-def _parse_md(filepath: str) -> KnowledgeEntry:
+def _is_frontmatter_delimiter(line: str) -> bool:
+    """Return True if ``line`` is a column-zero ``---`` YAML frontmatter delimiter."""
+    return line.rstrip("\r\n").rstrip(" \t") == "---"
+
+
+def _split_frontmatter_lines(text: str) -> tuple[str | None, str, bool]:
+    """Split YAML frontmatter bounded by column-zero ``---`` lines from Markdown body.
+
+    Returns ``(frontmatter_text, body_text, unterminated)``.
+    """
+    lines = text.splitlines(keepends=True)
+    if not lines or not _is_frontmatter_delimiter(lines[0]):
+        return None, text, False
+    for idx in range(1, len(lines)):
+        if _is_frontmatter_delimiter(lines[idx]):
+            fm_text = "".join(lines[1:idx])
+            body_text = "".join(lines[idx + 1 :])
+            return fm_text, body_text, False
+    return None, text, True
+
+
+def _parse_md(filepath: str, *, strict_frontmatter: bool = False) -> KnowledgeEntry:
     """Parse a markdown file with optional YAML frontmatter."""
     text = Path(filepath).read_text()
+    if strict_frontmatter:
+        stripped_text = text.strip()
+        if not stripped_text or stripped_text in {"-", "--"}:
+            raise ValueError(f"Incomplete or empty knowledge file read: {filepath}")
+        first_line = text.splitlines()[0].rstrip(" \t")
+        if first_line in {"-", "--"}:
+            raise ValueError(f"Truncated opening frontmatter delimiter in {filepath}")
     metadata: dict[str, Any] = {}
     body = text
 
-    if text.startswith("---"):
-        parts = text.split("---", 2)
-        if len(parts) >= 3:
-            try:
-                loaded = yaml.safe_load(parts[1])
-                if isinstance(loaded, dict):
-                    metadata = loaded
-            except yaml.YAMLError:
-                pass
-            body = parts[2].strip()
+    fm_text, body_text, unterminated = _split_frontmatter_lines(text)
+    if unterminated and strict_frontmatter:
+        raise ValueError(f"Unterminated YAML frontmatter in {filepath}")
+    if fm_text is not None:
+        try:
+            loaded = yaml.safe_load(fm_text)
+        except yaml.YAMLError:
+            if strict_frontmatter:
+                raise
+            loaded = None
+        if isinstance(loaded, dict):
+            metadata = loaded
+        elif strict_frontmatter and loaded is not None:
+            raise ValueError(f"YAML frontmatter in {filepath} must be a mapping.")
+        body = body_text.strip()
 
     title = ""
     for line in body.split("\n"):

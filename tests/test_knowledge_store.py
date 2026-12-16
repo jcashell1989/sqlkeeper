@@ -382,3 +382,559 @@ class TestGuardrailMetadataAndSearchRanking:
                 tables=["sales.orders"],
                 table_rules={"sales.orders": bad_cfg},
             )
+
+
+class TestAliasesAndFts5Search:
+    def test_aliases_frontmatter_roundtrip_and_lifecycle_preservation(self, store):
+        staged = store.propose(
+            entry_type="term_mapping",
+            domain="billing",
+            title="Recurring Revenue Metric",
+            content="Calculated as SUM(mrr_cents) * 12 / 100 for active contracts.",
+            tables=["billing.subscriptions"],
+            aliases=["ARR", "annual recurring revenue", "  arr  ", "", "churn"],
+        )
+
+        # Staged entry exposes normalized aliases but stays invisible to search
+        staged_entries = store.list_staged()
+        assert len(staged_entries) == 1
+        assert staged_entries[0].aliases == ["ARR", "annual recurring revenue", "churn"]
+        assert store.search("ARR") == []
+        assert store.search("annual recurring revenue") == []
+
+        # Approve preserves aliases and makes entry searchable via FTS5
+        approved_path = store.approve(staged)
+        approved_entries = store.get(domain="billing")
+        assert len(approved_entries) == 1
+        assert approved_entries[0].aliases == ["ARR", "annual recurring revenue", "churn"]
+        assert len(store.search("ARR")) == 1
+        assert store.search("annual recurring revenue")[0].title == "Recurring Revenue Metric"
+
+        # update_entry preserves aliases and re-indexes updated body
+        store.update_entry(
+            "Recurring Revenue Metric",
+            "Updated formula excludes trial contracts and paused seats.",
+        )
+        updated = store.get(domain="billing")[0]
+        assert updated.aliases == ["ARR", "annual recurring revenue", "churn"]
+        assert store.search("ARR")[0].title == "Recurring Revenue Metric"
+        assert store.search("paused seats")[0].title == "Recurring Revenue Metric"
+        assert store.search("mrr_cents") == []
+
+        # deprecate preserves aliases in frontmatter while removing from FTS5 search
+        store.deprecate("Recurring Revenue Metric")
+        assert store.search("ARR") == []
+        assert store.search("paused seats") == []
+        deprecated_entries = store.get(domain="billing", include_deprecated=True)
+        assert len(deprecated_entries) == 1
+        assert deprecated_entries[0].status == "deprecated"
+        assert deprecated_entries[0].aliases == ["ARR", "annual recurring revenue", "churn"]
+        assert Path(approved_path).exists()
+
+    def test_alias_retrieval_ranks_curated_alias_above_casual_body_mention(self, store):
+        store.save_active(
+            "term_mapping",
+            "billing",
+            "Subscription Contract Value",
+            "Active contract run-rate computed from active monthly subscriptions.",
+            tables=["billing.subscriptions"],
+            aliases=["ARR", "annual recurring revenue"],
+        )
+        store.save_active(
+            "gotcha",
+            "finance",
+            "Invoice Reconciliation Notes",
+            "Finance teams reconcile invoices against ARR reports at quarter close.",
+            tables=["finance.invoices"],
+        )
+        store.save_active(
+            "term_mapping",
+            "commerce",
+            "Order Volume Definition",
+            "Total gross order total before discounts and refunds.",
+            tables=["commerce.orders"],
+            aliases=["GMV", "gross merchandise value"],
+        )
+        store.save_active(
+            "term_mapping",
+            "retention",
+            "Logo Attrition",
+            "Accounts that cancelled before renewal.",
+            tables=["retention.accounts"],
+            aliases=["churn", "customer churn"],
+        )
+
+        # Exact acronym alias ranks curated entry #1 above casual body mention
+        arr_results = store.search("ARR")
+        assert len(arr_results) == 2
+        assert arr_results[0].title == "Subscription Contract Value"
+
+        # Multi-word alias lookup
+        multi_results = store.search("annual recurring revenue")
+        assert multi_results[0].title == "Subscription Contract Value"
+
+        # Other synonyms (GMV, churn) retrieve entries even when absent from title/body
+        assert store.search("GMV")[0].title == "Order Volume Definition"
+        assert store.search("churn")[0].title == "Logo Attrition"
+        assert store.search("customer churn")[0].title == "Logo Attrition"
+
+    def test_phrase_queries_and_multi_term_bm25_relevance_ranking(self, store):
+        store.save_active(
+            "term_mapping",
+            "billing",
+            "Contract Metrics",
+            "Net dollar retention measures expansion minus contraction on existing cohorts.",
+            tables=["billing.cohorts"],
+        )
+        store.save_active(
+            "gotcha",
+            "billing",
+            "Scattered Words Note",
+            "Net revenue is reported in dollar units; user retention is tracked separately.",
+            tables=["billing.summary"],
+        )
+        store.save_active(
+            "gotcha",
+            "billing",
+            "Retention Only",
+            "Basic retention notes.",
+            tables=["billing.retention_basic"],
+        )
+        store.save_active(
+            "gotcha",
+            "ops",
+            "Unrelated Ops Note",
+            "Cluster health and queue latency metrics.",
+            tables=["ops.health"],
+        )
+
+        # Quoted phrase query matches ONLY contiguous phrase
+        phrase_results = store.search('"net dollar retention"')
+        assert [e.title for e in phrase_results] == ["Contract Metrics"]
+
+        # Unquoted multi-term query ranks full-coverage phrase match above partial matches
+        multi_results = store.search("net dollar retention")
+        assert len(multi_results) == 3
+        assert multi_results[0].title == "Contract Metrics"
+        assert multi_results[-1].title == "Retention Only"
+
+    def test_bm25_term_frequency_and_column_weighting(self, store):
+        store.save_active(
+            "gotcha",
+            "analytics",
+            "General Analytics Notes",
+            "Covers dashboards and mentions latency once.",
+            tables=["analytics.dashboards"],
+        )
+        store.save_active(
+            "gotcha",
+            "infra",
+            "Latency Spikes",
+            "Query latency spikes happen when partitions are skipped. "
+            "Monitor p95 latency and p99 latency per warehouse.",
+            tables=["infra.query_logs"],
+        )
+        store.save_active(
+            "gotcha",
+            "ops",
+            "Heartbeat Overview",
+            "Uptime checks for endpoints.",
+            tables=["ops.heartbeats"],
+        )
+
+        results = store.search("latency")
+        assert [e.title for e in results] == ["Latency Spikes", "General Analytics Notes"]
+
+    def test_automatic_index_sync_on_disk_create_edit_deprecate_and_delete(self, store):
+        # Prime the index with an initial search
+        assert store.search("warehouse") == []
+
+        # 1. External file creation on disk
+        domain_dir = Path(store.root) / "domains" / "finance"
+        domain_dir.mkdir(parents=True, exist_ok=True)
+        external_file = domain_dir / "2026-03-01_manual_note.md"
+        external_file.write_text(
+            "---\n"
+            "type: term_mapping\n"
+            "domain: finance\n"
+            "status: active\n"
+            "tables:\n"
+            "  - finance.ledger\n"
+            "aliases:\n"
+            "  - EBITDA\n"
+            "---\n"
+            "# Manual Finance Note\n\n"
+            "Initial warehouse ledger explanation.\n"
+        )
+
+        res_created = store.search("EBITDA")
+        assert [e.title for e in res_created] == ["Manual Finance Note"]
+        assert store.search("warehouse")[0].title == "Manual Finance Note"
+
+        # 2. Direct disk edit updates content and aliases (bump mtime to guarantee stat change)
+        external_file.write_text(
+            "---\n"
+            "type: term_mapping\n"
+            "domain: finance\n"
+            "status: active\n"
+            "tables:\n"
+            "  - finance.ledger\n"
+            "aliases:\n"
+            "  - operating income\n"
+            "---\n"
+            "# Manual Finance Note\n\n"
+            "Revised accounting reconciliation rules.\n"
+        )
+        st = external_file.stat()
+        os.utime(external_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+        assert store.search("EBITDA") == []
+        assert store.search("warehouse") == []
+        assert store.search("operating income")[0].title == "Manual Finance Note"
+        assert store.search("reconciliation")[0].title == "Manual Finance Note"
+
+        # 3. Direct disk status flip to deprecated removes entry from FTS5 index
+        external_file.write_text(
+            "---\n"
+            "type: term_mapping\n"
+            "domain: finance\n"
+            "status: deprecated\n"
+            "tables:\n"
+            "  - finance.ledger\n"
+            "aliases:\n"
+            "  - operating income\n"
+            "---\n"
+            "# Manual Finance Note\n\n"
+            "Revised accounting reconciliation rules.\n"
+        )
+        st2 = external_file.stat()
+        os.utime(external_file, ns=(st2.st_atime_ns, st2.st_mtime_ns + 1_000_000))
+        assert store.search("operating income") == []
+        assert store.search("reconciliation") == []
+
+        # 4. Flip back to active, verify searchable, then delete from disk
+        external_file.write_text(
+            "---\n"
+            "type: term_mapping\n"
+            "domain: finance\n"
+            "status: active\n"
+            "tables:\n"
+            "  - finance.ledger\n"
+            "---\n"
+            "# Manual Finance Note\n\n"
+            "Back online.\n"
+        )
+        st3 = external_file.stat()
+        os.utime(external_file, ns=(st3.st_atime_ns, st3.st_mtime_ns + 1_000_000))
+        assert len(store.search("Back online")) == 1
+
+        external_file.unlink()
+        assert store.search("Back online") == []
+
+        # Verify zero SQLite/binary index files were written inside .sqlkeeper/
+        non_md_files = [
+            p for p in Path(store.root).rglob("*") if p.is_file() and p.suffix != ".md"
+        ]
+        assert non_md_files == []
+
+    def test_trailing_table_segment_matching_boosts(self, store):
+        store.save_active(
+            "gotcha",
+            "sales",
+            "Order Summary Notes",
+            "Summary rollup mentioning sales and orders repeatedly: orders, orders.",
+            tables=["sales.order_summary"],
+        )
+        store.save_active(
+            "gotcha",
+            "billing",
+            "Billing Orders",
+            "Orders in the billing schema.",
+            tables=["billing.orders"],
+        )
+        store.save_active(
+            "column_semantic",
+            "analytics",
+            "Core Orders Fact",
+            "Canonical orders fact table.",
+            tables=["analytics.sales.orders"],
+        )
+
+        # Unqualified "orders" boosts both trailing-segment matches above order_summary
+        unqual = store.search("orders")
+        assert len(unqual) == 3
+        assert unqual[-1].title == "Order Summary Notes"
+
+        # Two-part "sales.orders" strongly boosts analytics.sales.orders #1
+        two_part = store.search("sales.orders")
+        assert two_part[0].title == "Core Orders Fact"
+
+        # Exact three-part match ranks #1
+        three_part = store.search("analytics.sales.orders")
+        assert three_part[0].title == "Core Orders Fact"
+
+    def test_special_characters_and_fts5_operators_are_safe(self, store):
+        store.save_active(
+            "gotcha",
+            "commerce",
+            "Foo-Bar Pipeline",
+            'Handles "exact phrase" transforms for commerce.orders (NOT OR NEAR *).',
+            tables=["commerce.orders"],
+            aliases=["foo-bar"],
+        )
+
+        # None of these queries may raise sqlite3.OperationalError
+        assert store.search("commerce.orders")[0].title == "Foo-Bar Pipeline"
+        assert store.search('"exact phrase"')[0].title == "Foo-Bar Pipeline"
+        assert store.search("foo-bar")[0].title == "Foo-Bar Pipeline"
+        assert store.search("NOT OR *")[0].title == "Foo-Bar Pipeline"
+        assert store.search("NEAR(foo, bar, 3)")[0].title == "Foo-Bar Pipeline"
+        assert store.search("title:orders")[0].title == "Foo-Bar Pipeline"
+        assert store.search('"unclosed quote foo')[0].title == "Foo-Bar Pipeline"
+        assert store.search("orders*")[0].title == "Foo-Bar Pipeline"
+        assert store.search("^orders")[0].title == "Foo-Bar Pipeline"
+        assert store.search("*** --- ... \"\" () :") == []
+        assert store.search('"""') == []
+
+    def test_deprecate_then_delete_and_update_then_move_to_staging_evict_from_search(
+        self, store
+    ):
+        p1 = Path(
+            store.save_active(
+                "term_mapping",
+                "finance",
+                "Temporary Metric",
+                "Tracks quarterly bookings.",
+                tables=["finance.bookings"],
+                aliases=["QBK"],
+            )
+        )
+        p2 = Path(
+            store.save_active(
+                "gotcha",
+                "finance",
+                "Movable Rule",
+                "Tracks pipeline stage drift.",
+                tables=["finance.pipeline"],
+                aliases=["PIPE_DRIFT"],
+            )
+        )
+        # Prime the index
+        assert len(store.search("QBK")) == 1
+        assert len(store.search("PIPE_DRIFT")) == 1
+
+        # deprecate() followed by deletion before next search must evict completely
+        store.deprecate("Temporary Metric")
+        p1.unlink()
+        assert store.search("QBK") == []
+        assert store.search("Temporary Metric") == []
+
+        # update_entry() followed by moving into _staging/ before next search must evict completely
+        store.update_entry("Movable Rule", "Updated text before move.")
+        staged_dest = store.staging_dir / p2.name
+        p2.rename(staged_dest)
+        assert store.search("PIPE_DRIFT") == []
+        assert store.search("Movable Rule") == []
+
+    def test_triple_dash_in_alias_preserves_frontmatter_and_guardrails(self, store):
+        store.save_active(
+            "gotcha",
+            "finance",
+            "Gross To Net Adjustment",
+            "Always apply tenant filter.",
+            tables=["finance.revenue"],
+            aliases=["gross---net"],
+            required_filters=["tenant_id"],
+        )
+        hits = store.search("gross---net")
+        assert len(hits) == 1
+        assert hits[0].aliases == ["gross---net"]
+        assert hits[0].required_filters == ["tenant_id"]
+
+        # Deprecated entry with '---' inside alias before status must stay excluded
+        dep_file = store.domains_dir / "finance" / "2026-03-01_deprecated_dash.md"
+        dep_file.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: finance\n"
+            "aliases:\n"
+            "  - legacy---metric\n"
+            "status: deprecated\n"
+            "tables:\n"
+            "  - finance.old_rev\n"
+            "---\n"
+            "# Deprecated Dash Entry\n\nDo not return this.\n"
+        )
+        assert store.search("legacy---metric") == []
+
+    def test_quoted_phrases_do_not_match_across_distinct_metadata_values(self, store):
+        store.save_active(
+            "term_mapping",
+            "growth",
+            "Customer Metrics",
+            "Customer lifecycle definitions.",
+            tables=["sales.orders", "billing.invoices"],
+            aliases=["new customers", "churn"],
+            columns=["customer_name", "signup_date"],
+        )
+
+        # Phrases within a single alias still match
+        assert len(store.search('"new customers"')) == 1
+        # Cross-boundary phrases across distinct aliases/tables/columns must NOT match
+        assert store.search('"customers churn"') == []
+        assert store.search('"orders billing"') == []
+        assert store.search('"name signup"') == []
+        # Unquoted multi-word identifier phrases must also respect value boundaries,
+        # while preserving OR semantics when another term matches.
+        assert store.search("name_signup") == []
+        assert len(store.search("name_signup orders")) == 1
+        assert len(store.search("customer_name")) == 1
+
+    def test_transient_read_failure_recovers_on_next_sync(self, store, monkeypatch):
+        from sqlkeeper.knowledge import store as store_mod
+
+        path = store.save_active(
+            "gotcha",
+            "ops",
+            "Transient Entry",
+            "Contains unique_transient_token.",
+            tables=["ops.events"],
+        )
+        orig_parse = store_mod._parse_md
+        failed_once = {"done": False}
+
+        def flaky_parse(filepath: str, **kwargs):
+            if filepath == str(Path(path).resolve()) and not failed_once["done"]:
+                failed_once["done"] = True
+                raise OSError("temporary I/O glitch")
+            return orig_parse(filepath, **kwargs)
+
+        monkeypatch.setattr(store_mod, "_parse_md", flaky_parse)
+        # First search hits transient OSError
+        assert store.search("unique_transient_token") == []
+        # Next search retries and succeeds even though file mtime/size did not change
+        recovered = store.search("unique_transient_token")
+        assert len(recovered) == 1
+        assert recovered[0].title == "Transient Entry"
+
+    def test_strict_alias_validation_and_isolated_returned_entries(self, store):
+        with pytest.raises(TypeError, match="aliases"):
+            store.save_active(
+                "term_mapping",
+                "sales",
+                "Bad Alias Type",
+                "Body",
+                aliases=[123],  # type: ignore[list-item]
+            )
+        with pytest.raises(TypeError, match="aliases"):
+            store.propose(
+                "term_mapping",
+                "sales",
+                "Bad Staged Alias Type",
+                "Body",
+                aliases={"k": "v"},  # type: ignore[arg-type]
+            )
+
+        store.save_active(
+            "term_mapping",
+            "sales",
+            "Immutable Result Test",
+            "Original body.",
+            tables=["sales.orders"],
+            aliases=["IMM"],
+        )
+        first = store.search("IMM")
+        assert len(first) == 1
+        first[0].metadata["aliases"] = ["MUTATED"]
+        first[0].metadata["status"] = "deprecated"
+
+        second = store.search("IMM")
+        assert len(second) == 1
+        assert second[0].aliases == ["IMM"]
+        assert second[0].status == "active"
+
+    def test_multiline_alias_with_indented_triple_dash_and_yaml_parse_retry(
+        self, store, monkeypatch
+    ):
+        # Multiline alias containing an indented "---" line must preserve metadata & guardrails
+        store.save_active(
+            "gotcha",
+            "finance",
+            "Multiline Dash Alias",
+            "Must keep required filters.",
+            tables=["finance.ledger"],
+            aliases=["gross\n---\nnet", "profit"],
+            required_filters=["tenant_id"],
+        )
+        hits = store.search("Multiline Dash Alias")
+        assert len(hits) == 1
+        assert hits[0].aliases == ["gross\n---\nnet", "profit"]
+        assert hits[0].required_filters == ["tenant_id"]
+
+        # Deprecated entry with indented "---" in a YAML block scalar must NOT appear active
+        dep_file = store.domains_dir / "finance" / "2026-03-02_dep_multiline.md"
+        dep_file.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: finance\n"
+            "aliases:\n"
+            "  - |\n"
+            "    alpha\n"
+            "    ---\n"
+            "    beta_multiline_secret\n"
+            "status: deprecated\n"
+            "---\n"
+            "# Deprecated Multiline\n\nHidden.\n"
+        )
+        assert store.search("beta_multiline_secret") == []
+
+        # No synthetic sentinel token exists in the index (even stemmed plural)
+        assert store.search('"net xsksep9q7zs profit"') == []
+        assert store.search('"net profit"') == []
+
+        # Simulated transient YAML parse error must not poison cache as active or permanently hide
+        from sqlkeeper.knowledge import store as store_mod
+
+        orig_load = store_mod.yaml.safe_load
+        fail_once = {"done": False}
+
+        def flaky_yaml_load(text):
+            if "beta_multiline_secret" in text and not fail_once["done"]:
+                fail_once["done"] = True
+                raise store_mod.yaml.YAMLError("transient malformed read")
+            return orig_load(text)
+
+        monkeypatch.setattr(store_mod.yaml, "safe_load", flaky_yaml_load)
+        dep_file.write_text(dep_file.read_text() + " ")
+        assert store.search("beta_multiline_secret") == []
+        # After recovery, still deprecated (never cached as active)
+        assert store.search("beta_multiline_secret") == []
+
+        # Truncated/unterminated, empty, and partial-delimiter ("-", "--") reads on a
+        # deprecated entry must never cache it as active and must reread the intact file.
+        orig_read_text = Path.read_text
+        for truncated_payload in (
+            "---\ntype: gotcha\naliases:\n  - beta_multiline_secret\n",
+            "",
+            "-",
+            "--",
+        ):
+            # Force a fresh fingerprint BEFORE installing the flaky reader
+            dep_file.write_text(orig_read_text(dep_file) + "\n")
+            reads = {"count": 0}
+
+            def flaky_read_text(
+                self, *args, _payload=truncated_payload, _reads=reads, **kwargs
+            ):
+                if self.resolve() == dep_file.resolve():
+                    _reads["count"] += 1
+                    if _reads["count"] == 1:
+                        return _payload
+                return orig_read_text(self, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "read_text", flaky_read_text)
+            assert store.search("dep_multiline") == []
+            assert store.search("beta_multiline_secret") == []
+            # Subsequent search rereads the intact deprecated file and still excludes it
+            assert reads["count"] == 2
+            monkeypatch.undo()
