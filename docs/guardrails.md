@@ -49,6 +49,8 @@ sqlkeeper --dialect postgres check "SELECT * FROM commerce.orders WHERE order_da
 sqlkeeper --dialect postgres check "SELECT * FROM commerce.orders" --strict --json
 ```
 
+See the [Claude Code and Cursor hook setup guide](hooks.md) for tested adapter scripts, `.claude/settings.json` and `.cursor/hooks.json` configs, fail-closed error handling, and scope limitations.
+
 ## Exposed MCP Tools
 
 | Tool | Availability | Description |
