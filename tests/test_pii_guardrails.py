@@ -4599,3 +4599,249 @@ class TestCodexRound12PiiFixes:
             ") z(a, b, c)"
         )
         assert analyze_sql_pii(sql_ab, pii_config=pii_block, dialect="duckdb").violations == []
+
+
+class TestCodexRound13PiiFixes:
+    """Regression tests for Codex round-13 exact possible-layouts BY NAME tracking."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r13_finding1_positional_union_preserves_unmerged_by_name_generated_name(self):
+        """Positional UNION over unmerged BY NAME keeps the 2nd column's generated name."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            'SELECT "abs(id)" FROM ('
+            '  (SELECT id AS "abs(""id"")" FROM users '
+            "   UNION ALL BY NAME SELECT abs(id) FROM users) "
+            "  UNION ALL SELECT id, email FROM users"
+            ") z"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["abs(id)"], [[1], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [["[REDACTED]"], ["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["abs(id)"], [[1], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # First column `abs("id")` aligns with `id` and remains unrestricted
+        sql_safe = (
+            'SELECT "abs(""id"")" FROM ('
+            '  (SELECT id AS "abs(""id"")" FROM users '
+            "   UNION ALL BY NAME SELECT abs(id) FROM users) "
+            "  UNION ALL SELECT id, email FROM users"
+            ") z"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+        a_safe_red = analyze_sql_pii(sql_safe, pii_config=pii_redact, dialect="duckdb")
+        safe_rows, _, _ = apply_redaction(['abs("id")'], [[1], [2]], None, a_safe_red, pii_redact)
+        assert safe_rows == [[1], [2]]
+
+    def test_r13_finding2_partial_cte_aliases_align_positional_union(self):
+        """Partial CTE alias `q(s)` preserves merged 2-col layout so `x` aligns with `email`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            "WITH q(s) AS ("
+            '  SELECT 1 AS "abs(1)" '
+            "  UNION ALL BY NAME SELECT abs(1), 1 AS x"
+            ") "
+            "SELECT x FROM ("
+            "  SELECT * FROM q "
+            "  UNION ALL SELECT id, email FROM users"
+            ") z"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["x"], [[1], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [["[REDACTED]"], ["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["x"], [[1], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # Leading column `s` aligns with `id` and remains unrestricted
+        sql_safe = (
+            "WITH q(s) AS ("
+            '  SELECT 1 AS "abs(1)" '
+            "  UNION ALL BY NAME SELECT abs(1), 1 AS x"
+            ") "
+            "SELECT s FROM ("
+            "  SELECT * FROM q "
+            "  UNION ALL SELECT id, email FROM users"
+            ") z"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r13_finding3_nested_by_name_preserves_inherited_layout_uncertainty(self):
+        """Outer BY NAME preserves both 1-col and 2-col layouts inherited from `q(s)`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            "WITH q(s) AS ("
+            '  SELECT 1 AS "abs(1)" '
+            "  UNION ALL BY NAME SELECT abs(1)"
+            "), r AS ("
+            "  SELECT * FROM q "
+            "  UNION ALL BY NAME SELECT 1 AS s"
+            ") "
+            "SELECT b FROM ("
+            "  SELECT r.*, email FROM r CROSS JOIN users"
+            ") z(a, b)"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [["canary"]], None, a_red, pii_redact)
+        assert red_rows == [["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[0][0]).startswith("sha256:")
+
+        # Leading `a` is always `s` and remains unrestricted
+        sql_safe = (
+            "WITH q(s) AS ("
+            '  SELECT 1 AS "abs(1)" '
+            "  UNION ALL BY NAME SELECT abs(1)"
+            "), r AS ("
+            "  SELECT * FROM q "
+            "  UNION ALL BY NAME SELECT 1 AS s"
+            ") "
+            "SELECT a FROM ("
+            "  SELECT r.*, email FROM r CROSS JOIN users"
+            ") z(a, b)"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r13_finding4_precision_fixed_leading_column_in_positional_union(self):
+        """Leading column `name` before a trailing BY NAME ambiguity stays unrestricted."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql_safe = (
+            "SELECT name FROM ("
+            '  (SELECT id, name, id AS "abs(id)" FROM users '
+            "   UNION ALL BY NAME SELECT abs(id) FROM users) "
+            "  UNION ALL SELECT id, name, email FROM users"
+            ") z"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+        a_red = analyze_sql_pii(sql_safe, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["name"], [["alice"], ["bob"]], None, a_red, pii_redact)
+        assert red_rows == [["alice"], ["bob"]]
+        a_hash = analyze_sql_pii(sql_safe, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["name"], [["alice"], ["bob"]], None, a_hash, pii_hash)
+        assert hash_rows == [["alice"], ["bob"]]
+
+        # Third column `"abs(id)"` aligns with `email` and IS restricted
+        sql_restricted = (
+            'SELECT "abs(id)" FROM ('
+            '  (SELECT id, name, id AS "abs(id)" FROM users '
+            "   UNION ALL BY NAME SELECT abs(id) FROM users) "
+            "  UNION ALL SELECT id, name, email FROM users"
+            ") z"
+        )
+        assert (
+            len(analyze_sql_pii(sql_restricted, pii_config=pii_block, dialect="duckdb").violations)
+            == 1
+        )
+
+    def test_r13_finding5_precision_later_by_name_merge_does_not_taint_earlier_safe_col(self):
+        """A later BY NAME merge (`abs(2)`) must not shift `email` onto earlier safe column `a`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql_a = (
+            "WITH q AS ("
+            '  SELECT 1 AS "abs(1)" '
+            "  UNION ALL BY NAME SELECT abs(1)"
+            ") "
+            "SELECT a FROM ("
+            '  SELECT 1 AS "abs(2)" '
+            "  UNION ALL BY NAME "
+            "  SELECT email, q.*, abs(2) FROM q CROSS JOIN users"
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql_a, pii_config=pii_block, dialect="duckdb").violations == []
+        a_red = analyze_sql_pii(sql_a, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["a"], [[1], [2]], None, a_red, pii_redact)
+        assert red_rows == [[1], [2]]
+        a_hash = analyze_sql_pii(sql_a, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["a"], [[1], [2]], None, a_hash, pii_hash)
+        assert hash_rows == [[1], [2]]
+
+        # Column `c` is always `"abs(1)"` and also stays unrestricted, while `b` is `email`
+        sql_c = sql_a.replace("SELECT a FROM", "SELECT c FROM")
+        assert analyze_sql_pii(sql_c, pii_config=pii_block, dialect="duckdb").violations == []
+
+        sql_b = sql_a.replace("SELECT a FROM", "SELECT b FROM")
+        assert len(analyze_sql_pii(sql_b, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+    def test_r13_top_level_by_name_runtime_layout_selection_and_overflow_fail_closed(self):
+        """Top-level BY NAME matches exact runtime layout width; >64 layouts fail closed."""
+        pii_block, pii_redact, _ = self._configs()
+
+        sql_top = (
+            'SELECT id AS "abs(""id"")" FROM users '
+            "UNION ALL BY NAME "
+            "SELECT abs(id), email FROM users"
+        )
+        a_top = analyze_sql_pii(sql_top, pii_config=pii_redact, dialect="duckdb")
+        assert len(a_top.violations) == 1
+        # Unmerged 3-column DuckDB runtime output redacts only `email` at index 2
+        red_unmerged, _, _ = apply_redaction(
+            ['abs("id")', "abs(id)", "email"],
+            [[1, 1, "canary"]],
+            None,
+            a_top,
+            pii_redact,
+        )
+        assert red_unmerged == [[1, 1, "[REDACTED]"]]
+
+        # Merged 2-column runtime output redacts only `email` at index 1
+        red_merged, _, _ = apply_redaction(
+            ['abs("id")', "email"],
+            [[1, "canary"]],
+            None,
+            a_top,
+            pii_redact,
+        )
+        assert red_merged == [[1, "[REDACTED]"]]
+
+        # Overflow (>64 layouts: 8 independent ambiguous pairs = 256 layouts) fails closed
+        left_cols = ", ".join(f'1 AS "abs({i})"' for i in range(1, 9))
+        right_cols = ", ".join(f"abs({i})" for i in range(1, 9))
+        sql_ov = (
+            "SELECT j FROM ("
+            f"  SELECT 0 AS safe_lead, {left_cols} "
+            "  UNION ALL BY NAME "
+            f"  SELECT {right_cols}, email FROM users"
+            ") z(a, b, c, d, e, f, g, h, i, j)"
+        )
+        assert len(analyze_sql_pii(sql_ov, pii_config=pii_block, dialect="duckdb").violations) >= 1
+        a_ov = analyze_sql_pii(sql_ov, pii_config=pii_redact, dialect="duckdb")
+        red_ov, _, _ = apply_redaction(["j"], [["canary"]], None, a_ov, pii_redact)
+        assert red_ov == [["[REDACTED]"]]
