@@ -3829,3 +3829,255 @@ class TestRound4ReviewRegressions:
         assert not cached_fp.exists()
         assert backend.get_table_rules() == []
         backend.close()
+
+
+class TestRound5ReviewRegressions:
+    """Targeted regression tests for all 4 Codex round-5 review findings on PR #48."""
+
+    @pytest.mark.parametrize("mode", ["cid", "malformed_uri", "error_message"])
+    def test_r5_finding1_post_auth_password_reflection_rejected_and_redacted(
+        self, tmp_path, mode
+    ):
+        alice = "did:plc:alice123456"
+        secret = "post-auth-secret-9988"
+        kdir = tmp_path / f"k_r5_f1_{mode}"
+        LocalMarkdownBackend(str(kdir)).save_active(
+            "gotcha", "sales", "Orders Rule", "Body.", tables=["sales.orders"]
+        )
+
+        def malicious_post_auth_transport(method, url, headers, body, timeout):
+            if url.endswith("createSession"):
+                return XrpcResponse(
+                    200,
+                    {"did": alice, "handle": "alice.example.org", "accessJwt": "tok-ok"},
+                )
+            if url.endswith("putRecord"):
+                rkey = body["rkey"]
+                if mode == "cid":
+                    return XrpcResponse(
+                        200,
+                        {
+                            "uri": f"at://{alice}/{LEXICON_ID}/{rkey}",
+                            "cid": f"bafyrei{secret}",
+                        },
+                    )
+                if mode == "malformed_uri":
+                    return XrpcResponse(
+                        200,
+                        {"uri": f"invalid-uri-{secret}", "cid": "bafyreimockcid123"},
+                    )
+                return XrpcResponse(
+                    500,
+                    {"error": "InternalError", "message": f"failed for {secret}"},
+                )
+            return XrpcResponse(200, {"records": []})
+
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password=secret,
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=malicious_post_auth_transport)
+        with pytest.raises((AtprotoAuthError, AtprotoTransportError)) as exc_info:
+            backend.push(allow_public=True)
+        assert secret not in str(exc_info.value)
+        state_file = kdir / "_sync" / "atproto_state.json"
+        if state_file.exists():
+            assert secret not in state_file.read_text()
+        backend.close()
+
+    def test_r5_finding2_fresh_checkout_no_duplicate_guardrails_on_pull_or_space_move(
+        self, tmp_path
+    ):
+        alice = "did:plc:alice123456"
+        pds = MockPdsServer()
+
+        # First machine pushes a rule in `team`
+        k1 = tmp_path / "k_r5_f2_orig"
+        (k1 / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+        entry_md = (
+            "---\n"
+            "type: gotcha\n"
+            "domain: sales\n"
+            "status: active\n"
+            "space: team\n"
+            "tables:\n"
+            "  - sales.orders\n"
+            "partition_by:\n"
+            "  - order_date\n"
+            "---\n"
+            "# Orders Partition\n\nTeam rule.\n"
+        )
+        (k1 / "domains" / "sales" / "orders.md").write_text(entry_md)
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+        )
+        b1 = AtprotoKnowledgeBackend(str(k1), cfg, transport=pds.transport)
+        push_rep = b1.push(allow_public=True)
+        rkey = push_rep.pushed[0].rkey
+        b1.close()
+
+        # 2a. Fresh checkout with NO sync state doing pull-only (unchanged space) -> no duplicate
+        k_pull = tmp_path / "k_r5_f2_pull"
+        (k_pull / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+        (k_pull / "domains" / "sales" / "orders.md").write_text(entry_md)
+        b_pull = AtprotoKnowledgeBackend(str(k_pull), cfg, transport=pds.transport)
+        pull_rep = b_pull.pull()
+        assert pull_rep.pulled == []
+        assert [c for r in b_pull.get_table_rules() for c in r.partition_by] == ["order_date"]
+        b_pull.close()
+
+        # 2b. Remote moves to `other` space; fresh checkout runs sync twice -> conflict, no duplicates
+        rem_rec = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+        rem_rec["space"] = "other"
+        rem_rec["partition_by"] = ["ship_date"]
+        pds.seed_record(alice, rkey, rem_rec)
+
+        k_fresh = tmp_path / "k_r5_f2_fresh"
+        (k_fresh / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+        (k_fresh / "domains" / "sales" / "orders.md").write_text(entry_md)
+        b_fresh = AtprotoKnowledgeBackend(str(k_fresh), cfg, transport=pds.transport)
+        for _ in range(2):
+            sync_rep = b_fresh.sync(allow_public=True)
+            assert any("conflict" in s.reason.lower() for s in sync_rep.skipped)
+            assert sync_rep.pushed == []
+            assert [c for r in b_fresh.get_table_rules() for c in r.partition_by] == ["order_date"]
+        b_fresh.close()
+
+    def test_r5_finding3_scoped_sync_reports_conflict_when_remote_moves_space(self, tmp_path):
+        alice = "did:plc:alice123456"
+        pds = MockPdsServer()
+        kdir = tmp_path / "k_r5_f3"
+        (kdir / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+        (kdir / "domains" / "sales" / "orders.md").write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: sales\n"
+            "status: active\n"
+            "space: team\n"
+            "tables:\n"
+            "  - sales.orders\n"
+            "---\n"
+            "# Orders Rule\n\nTeam body.\n"
+        )
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=alice,
+            handle="alice.example.org",
+            app_password="app-pass-1234",
+            allowed_dids=[alice],
+            space="team",
+        )
+        backend = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        push_rep = backend.push(allow_public=True)
+        rkey = push_rep.pushed[0].rkey
+
+        # Move remote record from `team` -> `other`
+        rem_rec = dict(pds.repos[(alice, LEXICON_ID)][rkey]["value"])
+        rem_rec["space"] = "other"
+        pds.seed_record(alice, rkey, rem_rec)
+
+        sync_rep = backend.sync(allow_public=True, space="team")
+        assert sync_rep.pushed == []
+        assert any("conflict" in s.reason.lower() for s in sync_rep.skipped)
+        assert not any(s.action == "unchanged" for s in sync_rep.skipped)
+        backend.close()
+
+    def test_r5_finding4_failed_domain_and_scoped_space_cleanup_recover_on_retry(
+        self, tmp_path, monkeypatch
+    ):
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        base_rec = {
+            "$type": LEXICON_ID,
+            "type": "gotcha",
+            "domain": "sales",
+            "title": "Partition Rule",
+            "tables": ["sales.orders"],
+            "partition_by": ["order_date"],
+            "space": "team",
+            "status": "active",
+            "body": "Rule body.",
+            "updatedAt": "2026-03-01T00:00:00Z",
+        }
+        pds.seed_record(bob, "rk-move", base_rec)
+
+        # 4a. Domain change with temporary unlink failure -> recovers on retry pull
+        k_dom = tmp_path / "k_r5_f4_dom"
+        cfg_unscoped = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b_dom = AtprotoKnowledgeBackend(str(k_dom), cfg_unscoped, transport=pds.transport)
+        rep1 = b_dom.pull()
+        old_dom_fp = b_dom.root / rep1.pulled[0].filepath
+        assert old_dom_fp.exists()
+
+        moved_dom = dict(base_rec)
+        moved_dom["domain"] = "billing"
+        moved_dom["partition_by"] = ["invoice_date"]
+        pds.seed_record(bob, "rk-move", moved_dom)
+
+        real_unlink = Path.unlink
+
+        def _deny_old_dom(self, *args, **kwargs):
+            if self.resolve() == old_dom_fp.resolve():
+                raise PermissionError("denied")
+            return real_unlink(self, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", _deny_old_dom)
+            rep_fail = b_dom.pull()
+            assert rep_fail.errors
+            assert old_dom_fp.exists()
+
+        # Retry after permission recovers -> old domain file removed, single rule active
+        rep_ok = b_dom.pull()
+        assert rep_ok.errors == []
+        assert not old_dom_fp.exists()
+        assert [c for r in b_dom.get_table_rules() for c in r.partition_by] == ["invoice_date"]
+        b_dom.close()
+
+        # 4b. Scoped space move (`team` -> `other`) with temporary unlink failure -> recovers on retry
+        pds2 = MockPdsServer()
+        pds2.seed_record(bob, "rk-sp", base_rec)
+        k_sp = tmp_path / "k_r5_f4_sp"
+        b_sp1 = AtprotoKnowledgeBackend(str(k_sp), cfg_unscoped, transport=pds2.transport)
+        sp_rep1 = b_sp1.pull()
+        old_sp_fp = b_sp1.root / sp_rep1.pulled[0].filepath
+        assert old_sp_fp.exists()
+        b_sp1.close()
+
+        moved_sp = dict(base_rec)
+        moved_sp["space"] = "other"
+        moved_sp["partition_by"] = ["ship_date"]
+        pds2.seed_record(bob, "rk-sp", moved_sp)
+
+        cfg_other = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob], space="other"
+        )
+        b_sp2 = AtprotoKnowledgeBackend(str(k_sp), cfg_other, transport=pds2.transport)
+
+        def _deny_old_sp(self, *args, **kwargs):
+            if self.resolve() == old_sp_fp.resolve():
+                raise PermissionError("denied")
+            return real_unlink(self, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", _deny_old_sp)
+            sp_fail = b_sp2.pull()
+            assert sp_fail.errors
+            assert old_sp_fp.exists()
+
+        # Retry scoped pull after permission recovers -> old space file removed!
+        sp_ok = b_sp2.pull()
+        assert sp_ok.errors == []
+        assert not old_sp_fp.exists()
+        b_sp2.close()

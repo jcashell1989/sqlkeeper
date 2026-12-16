@@ -1362,6 +1362,21 @@ class AtprotoXrpcClient:
         self.pds_url = validate_pds_url(pds_url)
         self.timeout_seconds = float(timeout_seconds)
         self._transport: XrpcTransport = transport or urllib_xrpc_transport
+        self._known_secrets: list[str] = []
+
+    def register_secret(self, secret: str) -> None:
+        """Register a credential secret so later transport errors/responses never echo it."""
+        if isinstance(secret, str) and secret and secret not in self._known_secrets:
+            self._known_secrets.append(secret)
+
+    def _contains_known_secret(self, text: str) -> bool:
+        if not text:
+            return False
+        low = text.lower()
+        return any(
+            secret and (secret in text or secret.lower() in low)
+            for secret in self._known_secrets
+        )
 
     def _call(
         self,
@@ -1384,10 +1399,19 @@ class AtprotoXrpcClient:
         if access_jwt:
             headers["Authorization"] = f"Bearer {access_jwt}"
 
-        secrets = _extract_request_secrets(headers, json_body)
+        secrets = [*self._known_secrets, *_extract_request_secrets(headers, json_body)]
         is_auth_call = nsid == "com.atproto.server.createSession"
 
-        resp = self._transport(method, endpoint, headers, json_body, self.timeout_seconds)
+        try:
+            resp = self._transport(method, endpoint, headers, json_body, self.timeout_seconds)
+        except AtprotoTransportError as exc:
+            safe_msg = _sanitize_error_text(str(exc), secrets=secrets)
+            safe_code = _safe_redacted_error_code(exc.error_code, secrets=secrets)
+            raise AtprotoTransportError(
+                safe_msg,
+                status_code=exc.status_code,
+                error_code=safe_code,
+            ) from None
         if 300 <= resp.status_code < 400:
             raise AtprotoTransportError(
                 f"Refused HTTP redirect ({resp.status_code}) on XRPC request.",
@@ -1423,6 +1447,7 @@ class AtprotoXrpcClient:
                 "ATProto app password is required for push authentication "
                 "(set SQLKEEPER_ATPROTO_APP_PASSWORD in your environment)."
             )
+        self.register_secret(app_password)
         parsed = urllib.parse.urlsplit(self.pds_url)
         if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname or ""):
             raise AtprotoAuthError(
@@ -1479,6 +1504,10 @@ class AtprotoXrpcClient:
             or app_password.lower() in handle.lower()
         ):
             raise AtprotoAuthError(invalid_session_msg)
+
+        self.register_secret(access_jwt)
+        if refresh_jwt:
+            self.register_secret(refresh_jwt)
 
         return AtprotoSession(
             did=did,
@@ -1630,10 +1659,14 @@ class AtprotoXrpcClient:
             raise AtprotoTransportError(
                 "putRecord response is missing required 'uri' field."
             )
+        if self._contains_known_secret(raw_uri):
+            raise AtprotoTransportError(
+                "putRecord returned invalid 'uri' containing sensitive credential material."
+            )
         try:
             resp_did, resp_col, resp_rkey = parse_at_uri(raw_uri)
         except (ValueError, AtprotoConfigError) as exc:
-            safe_exc = _sanitize_error_text(str(exc), secrets=[access_jwt])
+            safe_exc = _sanitize_error_text(str(exc), secrets=[*self._known_secrets, access_jwt])
             raise AtprotoTransportError(
                 f"putRecord returned invalid 'uri': {safe_exc}"
             ) from None
@@ -1645,11 +1678,17 @@ class AtprotoXrpcClient:
             raise AtprotoTransportError(
                 "putRecord response 'uri' does not match target repo/collection/rkey."
             )
-        try:
-            validate_cid(resp.get("cid"), allow_empty=False)
-        except (ValueError, TypeError) as exc:
+        raw_cid = resp.get("cid")
+        if isinstance(raw_cid, str) and self._contains_known_secret(raw_cid):
             raise AtprotoTransportError(
-                f"putRecord returned missing or invalid CID: {exc}"
+                "putRecord returned invalid CID containing sensitive credential material."
+            )
+        try:
+            validate_cid(raw_cid, allow_empty=False)
+        except (ValueError, TypeError) as exc:
+            safe_exc = _sanitize_error_text(str(exc), secrets=[*self._known_secrets, access_jwt])
+            raise AtprotoTransportError(
+                f"putRecord returned missing or invalid CID: {safe_exc}"
             ) from None
         return resp
 
@@ -1828,6 +1867,8 @@ class AtprotoKnowledgeBackend:
                 timeout_seconds=self._config.timeout_seconds,
                 transport=self._transport,
             )
+            if self._config.app_password:
+                self._client.register_secret(self._config.app_password)
         return self._client
 
     # --- KnowledgeBackend protocol methods (100% offline, zero network calls) ---
@@ -2985,16 +3026,39 @@ class AtprotoKnowledgeBackend:
         if own_did is None and self._config.did and self._config.did.strip():
             own_did = validate_did(self._config.did)
 
-        # Build lookup of local authored files under domains/ by (space, rkey)
-        # during bidirectional sync so fresh checkouts without prior sync state
-        # detect pre-existing remote records before push() runs.
+        # Build lookup of local authored files under domains/ by (space, rkey) AND bare rkey
+        # for BOTH pull() and sync() so fresh checkouts without prior sync state never
+        # create duplicate cached rules in .sqlkeeper/remotes/ or miss remote space moves.
+        # Exclude files already tracked in pushed_state under a different (pds_url, did, collection)
+        # so pulling a distinct collection with a colliding rkey caches cleanly into remotes/.
+        tracked_elsewhere_paths: set[str] = {
+            str(m.get("filepath", ""))
+            for m in pushed_state.values()
+            if isinstance(m, dict)
+            and m.get("filepath")
+            and (
+                m.get("pds_url") != pds_url
+                or m.get("authority") != own_did
+                or m.get("collection") != collection
+            )
+        }
+        tracked_here_paths: set[str] = {
+            str(m.get("filepath", ""))
+            for m in pushed_state.values()
+            if isinstance(m, dict)
+            and m.get("filepath")
+            and m.get("pds_url") == pds_url
+            and m.get("authority") == own_did
+            and m.get("collection") == collection
+        }
         local_by_rkey: dict[tuple[str | None, str], tuple[str, KnowledgeEntry]] = {}
-        if _for_sync and own_did is not None and own_did in target_dids:
+        local_by_bare_rkey: dict[str, tuple[str | None, str, KnowledgeEntry]] = {}
+        if own_did is not None and own_did in target_dids:
             local_entries, _ = self._discover_local_authored_entries()
             for rel_path, local_entry in local_entries:
-                local_space = effective_scope.space or local_entry.space
-                if effective_scope.space and local_entry.space and local_entry.space != effective_scope.space:
+                if rel_path in tracked_elsewhere_paths and rel_path not in tracked_here_paths:
                     continue
+                local_space = local_entry.space if local_entry.space is not None else effective_scope.space
                 explicit_rkey = local_entry.metadata.get("atproto_rkey")
                 try:
                     if explicit_rkey:
@@ -3005,6 +3069,7 @@ class AtprotoKnowledgeBackend:
                 except ValueError:
                     continue
                 local_by_rkey[(local_space, derived)] = (rel_path, local_entry)
+                local_by_bare_rkey.setdefault(derived, (local_space, rel_path, local_entry))
 
         conflict_paths: set[str] = set()
         conflict_rkeys: set[str] = set()
@@ -3230,7 +3295,10 @@ class AtprotoKnowledgeBackend:
                     )
                     continue
 
-                # Space filter when scoped to a specific ATProto Space
+                # Space filter when scoped to a specific ATProto Space.
+                # Before skipping a record in another space, check if this exact rkey is
+                # locally tracked under our target space — if so, the remote record moved
+                # spaces and MUST be reported as a conflict rather than silently skipped!
                 record_space = (
                     str(raw_value["space"]).strip()
                     if isinstance(raw_value.get("space"), str)
@@ -3238,6 +3306,66 @@ class AtprotoKnowledgeBackend:
                     else None
                 )
                 if effective_scope.space and record_space != effective_scope.space:
+                    target_skey = _state_key(
+                        pds_url=pds_url,
+                        did=uri_did,
+                        collection=collection,
+                        space=effective_scope.space,
+                        rkey=rkey,
+                    )
+                    tracked_meta = pushed_state.get(target_skey)
+                    tracked_rel: str | None = None
+                    if (
+                        isinstance(tracked_meta, dict)
+                        and tracked_meta.get("filepath")
+                        and (self.root / str(tracked_meta["filepath"])).exists()
+                    ):
+                        tracked_rel = str(tracked_meta["filepath"])
+                    elif (
+                        own_did is not None
+                        and uri_did == own_did
+                        and (effective_scope.space, rkey) in local_by_rkey
+                    ):
+                        tracked_rel = local_by_rkey[(effective_scope.space, rkey)][0]
+
+                    if tracked_rel is not None:
+                        if not dry_run:
+                            self._remove_cached_remote_record(
+                                pulled_state,
+                                pds_url=pds_url,
+                                repo_did=uri_did,
+                                collection=collection,
+                                rkey=rkey,
+                                domain=str(raw_value.get("domain", "")),
+                                space=effective_scope.space,
+                                report=report,
+                            )
+                        conflict_paths.add(tracked_rel)
+                        conflict_rkeys.add(rkey)
+                        conflict_msg = (
+                            f"Sync conflict for {raw_uri}: remote record moved space "
+                            f"from {effective_scope.space!r} to {record_space!r} while local file "
+                            f"{tracked_rel} is tracked under {effective_scope.space!r}."
+                        )
+                        report.warnings.append(conflict_msg)
+                        report.skipped.append(
+                            SyncItem(
+                                rkey=rkey,
+                                uri=raw_uri,
+                                authority=uri_did,
+                                space=record_space,
+                                domain=str(raw_value.get("domain", "")),
+                                title=str(raw_value.get("title", "")),
+                                filepath=tracked_rel,
+                                action="skipped",
+                                reason=(
+                                    f"remote record moved space from {effective_scope.space!r} "
+                                    f"to {record_space!r} (conflict)"
+                                ),
+                            )
+                        )
+                        continue
+
                     report.skipped.append(
                         SyncItem(
                             rkey=rkey,
@@ -3629,6 +3757,52 @@ class AtprotoKnowledgeBackend:
                     )
                     continue
 
+                # Fresh checkout with NO prior sync state: check if a local authored file in
+                # domains/ maps to this exact rkey in ANOTHER space (remote space move).
+                if (
+                    own_did is not None
+                    and uri_did == own_did
+                    and (record_space, rkey) not in local_by_rkey
+                    and rkey in local_by_bare_rkey
+                ):
+                    local_space_other, local_rel_other, _ = local_by_bare_rkey[rkey]
+                    if not dry_run:
+                        self._remove_cached_remote_record(
+                            pulled_state,
+                            pds_url=pds_url,
+                            repo_did=uri_did,
+                            collection=collection,
+                            rkey=rkey,
+                            domain=safe_domain,
+                            space=record_space,
+                            report=report,
+                        )
+                    conflict_paths.add(local_rel_other)
+                    conflict_rkeys.add(rkey)
+                    conflict_msg = (
+                        f"Sync conflict for {raw_uri}: remote record is in space "
+                        f"{record_space!r} while local file {local_rel_other} uses space "
+                        f"{local_space_other!r} for the same rkey."
+                    )
+                    report.warnings.append(conflict_msg)
+                    report.skipped.append(
+                        SyncItem(
+                            rkey=rkey,
+                            uri=raw_uri,
+                            authority=uri_did,
+                            space=record_space,
+                            domain=safe_domain,
+                            title=title,
+                            filepath=local_rel_other,
+                            action="skipped",
+                            reason=(
+                                f"remote space {record_space!r} conflicts with local space "
+                                f"{local_space_other!r} (conflict)"
+                            ),
+                        )
+                    )
+                    continue
+
                 seen_pulled_keys_for_did.add(skey)
                 dest = self._remote_cache_path(
                     pds_url=pds_url,
@@ -3640,6 +3814,71 @@ class AtprotoKnowledgeBackend:
                 )
                 rel_dest = dest.relative_to(self.root).as_posix()
                 prev_pulled = pulled_state.get(skey)
+
+                # Retry any pending stale-file removals from earlier domain/space moves
+                # BEFORE the unchanged early-return so temporary unlink errors always recover.
+                remaining_stale_paths: list[str] = []
+                if not dry_run:
+                    prior_stale = (
+                        list(prev_pulled.get("stale_filepaths", []))
+                        if isinstance(prev_pulled, dict)
+                        and isinstance(prev_pulled.get("stale_filepaths"), list)
+                        else []
+                    )
+                    for stale_rel in prior_stale:
+                        stale_str = str(stale_rel)
+                        if not stale_str or stale_str == rel_dest:
+                            continue
+                        stale_path = self.root / stale_str
+                        try:
+                            _assert_no_symlink_components(stale_path, stop_at=self.root)
+                            stale_resolved = _ensure_within(stale_path, self.remotes_dir)
+                            if stale_resolved.exists():
+                                stale_resolved.unlink()
+                                self._store._invalidate_path(stale_resolved)
+                        except (ValueError, OSError) as exc:
+                            remaining_stale_paths.append(stale_str)
+                            err_msg = (
+                                f"Failed to remove superseded cached file '{stale_str}': {exc}"
+                            )
+                            report.errors.append(err_msg)
+                            logger.warning("{}", err_msg)
+                    if isinstance(prev_pulled, dict):
+                        if remaining_stale_paths:
+                            prev_pulled["stale_filepaths"] = remaining_stale_paths
+                        else:
+                            prev_pulled.pop("stale_filepaths", None)
+
+                    # Also clean up any superseded pulled_state entry for the same
+                    # (pds_url, did, collection, rkey) in a different space (even on retry!).
+                    for old_pkey, old_pmeta in list(pulled_state.items()):
+                        if old_pkey == skey or not isinstance(old_pmeta, dict):
+                            continue
+                        if (
+                            old_pmeta.get("pds_url") == pds_url
+                            and old_pmeta.get("authority") == uri_did
+                            and old_pmeta.get("collection") == collection
+                            and str(old_pmeta.get("rkey", "")) == rkey
+                        ):
+                            old_rel = str(old_pmeta.get("filepath", ""))
+                            removed_ok = True
+                            if old_rel and old_rel != rel_dest:
+                                old_path = self.root / old_rel
+                                try:
+                                    _assert_no_symlink_components(old_path, stop_at=self.root)
+                                    old_resolved = _ensure_within(old_path, self.remotes_dir)
+                                    if old_resolved.exists():
+                                        old_resolved.unlink()
+                                        self._store._invalidate_path(old_resolved)
+                                except (ValueError, OSError) as exc:
+                                    removed_ok = False
+                                    err_msg = (
+                                        f"Failed to remove superseded cached file '{old_rel}': {exc}"
+                                    )
+                                    report.errors.append(err_msg)
+                                    logger.warning("{}", err_msg)
+                            if removed_ok:
+                                del pulled_state[old_pkey]
 
                 if (
                     isinstance(prev_pulled, dict)
@@ -3679,6 +3918,7 @@ class AtprotoKnowledgeBackend:
                     continue
 
                 # If domain changed for an existing key, clean up the old cached file
+                # (recording it in remaining_stale_paths if unlink fails so retry cleans it up)
                 if (
                     isinstance(prev_pulled, dict)
                     and prev_pulled.get("filepath")
@@ -3693,40 +3933,11 @@ class AtprotoKnowledgeBackend:
                             old_resolved.unlink()
                             self._store._invalidate_path(old_resolved)
                     except (ValueError, OSError) as exc:
+                        if old_rel not in remaining_stale_paths:
+                            remaining_stale_paths.append(old_rel)
                         err_msg = f"Failed to remove superseded cached file '{old_rel}': {exc}"
                         report.errors.append(err_msg)
                         logger.warning("{}", err_msg)
-
-                # If the same (pds_url, did, collection, rkey) was previously cached in a
-                # different space, clean up the superseded cached file and pulled-state entry.
-                for old_pkey, old_pmeta in list(pulled_state.items()):
-                    if old_pkey == skey or not isinstance(old_pmeta, dict):
-                        continue
-                    if (
-                        old_pmeta.get("pds_url") == pds_url
-                        and old_pmeta.get("authority") == uri_did
-                        and old_pmeta.get("collection") == collection
-                        and str(old_pmeta.get("rkey", "")) == rkey
-                    ):
-                        old_rel = str(old_pmeta.get("filepath", ""))
-                        removed_ok = True
-                        if old_rel and old_rel != rel_dest:
-                            old_path = self.root / old_rel
-                            try:
-                                _assert_no_symlink_components(old_path, stop_at=self.root)
-                                old_resolved = _ensure_within(old_path, self.remotes_dir)
-                                if old_resolved.exists():
-                                    old_resolved.unlink()
-                                    self._store._invalidate_path(old_resolved)
-                            except (ValueError, OSError) as exc:
-                                removed_ok = False
-                                err_msg = (
-                                    f"Failed to remove superseded cached file '{old_rel}': {exc}"
-                                )
-                                report.errors.append(err_msg)
-                                logger.warning("{}", err_msg)
-                        if removed_ok:
-                            del pulled_state[old_pkey]
 
                 _safe_write_text(
                     dest,
@@ -3735,7 +3946,7 @@ class AtprotoKnowledgeBackend:
                     root_dir=self.root,
                 )
                 self._store._invalidate_path(dest)
-                pulled_state[skey] = {
+                new_pulled_entry: dict[str, Any] = {
                     "uri": raw_uri,
                     "pds_url": pds_url,
                     "filepath": rel_dest,
@@ -3748,6 +3959,9 @@ class AtprotoKnowledgeBackend:
                     "domain": safe_domain,
                     "title": title,
                 }
+                if remaining_stale_paths:
+                    new_pulled_entry["stale_filepaths"] = remaining_stale_paths
+                pulled_state[skey] = new_pulled_entry
                 report.pulled.append(
                     SyncItem(
                         rkey=rkey,
