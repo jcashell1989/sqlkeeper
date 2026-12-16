@@ -5645,3 +5645,119 @@ class TestCodexRound19PiiFixes:
                 ["('É' || email)"], [[1]], None, a_hash, pii_hash
             )
             assert hash_rows == [[1]]
+
+
+class TestCodexRound20PiiFixes:
+    """Regression tests for Codex round-20 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r20_finding1_literal_normalization_and_qualified_funcs_in_by_name(self):
+        """DuckDB literal normalization (`01` -> `1`, `TRUE` -> `CAST('t' AS BOOLEAN)`) and `main."trim"` align."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql, col in (
+            (
+                (
+                    "SELECT b FROM ("
+                    '  SELECT NULL AS "(id + 1)" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT id + 01, email FROM users"
+                    ") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    "SELECT a FROM ("
+                    "  SELECT id + 01 FROM users "
+                    "  UNION ALL BY NAME "
+                    '  SELECT email AS "(id + 1)" FROM users'
+                    ") z(a)"
+                ),
+                "a",
+            ),
+            (
+                (
+                    "SELECT a FROM ("
+                    '  SELECT NULL AS "CASE  WHEN (CAST(\'t\' AS BOOLEAN)) THEN (email) ELSE NULL END" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT CASE WHEN TRUE THEN email END FROM users"
+                    ") z(a)"
+                ),
+                "a",
+            ),
+            (
+                (
+                    "SELECT a FROM ("
+                    '  SELECT NULL AS "main.""trim""(email)" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT TRIM(email) FROM users"
+                    ") z(a)"
+                ),
+                "a",
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([col], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r20_finding2_validator_preserves_nested_substr_across_dialects(self):
+        """`inject_limit` preserves `SUBSTR(...)` spelling on DuckDB, SQLite, and PostgreSQL."""
+        from sqlkeeper.validator import inject_limit
+
+        sql = (
+            'SELECT "(\'É\' || substr(email, 1))" '
+            "FROM ("
+            '  SELECT (\'É\' || substr(email, 1)), '
+            '         id AS "(\'é\' || substr(email, 1))" '
+            "  FROM users"
+            ") z"
+        )
+        for dialect in ("duckdb", "sqlite", "postgres"):
+            rewritten = inject_limit(sql, 100, dialect=dialect)
+            assert "SUBSTRING(" not in rewritten.upper()
+            assert "SUBSTR(" in rewritten.upper()
+
+    def test_r20_finding3_explicit_unicode_aliases_do_not_conflate(self):
+        """Explicit `\"É\"` (unrestricted) stays unrestricted alongside `\"é\"` (restricted)."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql_safe = 'SELECT "É" FROM (SELECT email AS "é", id AS "É" FROM users) z'
+        sql_restricted = 'SELECT "é" FROM (SELECT email AS "é", id AS "É" FROM users) z'
+
+        for dialect in ("duckdb", "sqlite", "postgres"):
+            assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect=dialect).violations == []
+            a_safe_red = analyze_sql_pii(sql_safe, pii_config=pii_redact, dialect=dialect)
+            red_safe, _, _ = apply_redaction(["É"], [[1]], None, a_safe_red, pii_redact)
+            assert red_safe == [[1]]
+
+            assert (
+                len(analyze_sql_pii(sql_restricted, pii_config=pii_block, dialect=dialect).violations)
+                == 1
+            )
+            a_res_hash = analyze_sql_pii(sql_restricted, pii_config=pii_hash, dialect=dialect)
+            hash_res, _, _ = apply_redaction(["é"], [["canary"]], None, a_res_hash, pii_hash)
+            assert "canary" not in str(hash_res)

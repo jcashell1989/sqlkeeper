@@ -907,6 +907,7 @@ _SQL_EXPR_NON_VALUE_KEYWORDS: frozenset[str] = frozenset(
         "else",
         "end",
         "escape",
+        "false",
         "filter",
         "float",
         "float4",
@@ -951,6 +952,7 @@ _SQL_EXPR_NON_VALUE_KEYWORDS: frozenset[str] = frozenset(
         "timestamptz",
         "tinyint",
         "to",
+        "true",
         "try_cast",
         "ubigint",
         "uhugeint",
@@ -974,38 +976,67 @@ _SQL_EXPR_NON_VALUE_KEYWORDS: frozenset[str] = frozenset(
         "zone",
     }
 )
-_FUNC_CALL_TOKEN_RE = re.compile(r'["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?\s*\(')
+_FUNC_CALL_TOKEN_RE = re.compile(
+    r'^(?:["`]?[a-zA-Z_][a-zA-Z0-9_]*["`]?\s*\.\s*)*["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?\s*\('
+)
+_SCHEMA_QUAL_FUNC_LOOKAHEAD_RE = re.compile(
+    r'\s*\.\s*(?:["`]?[a-zA-Z_][a-zA-Z0-9_]*["`]?\s*\.\s*)*["`]?[a-zA-Z_][a-zA-Z0-9_]*["`]?\s*\('
+)
 _DUCKDB_RENAMEABLE_FUNCS: frozenset[str] = frozenset(
-    {"count", "count_star", "power", "pow", "substr", "substring"}
+    {
+        "btrim",
+        "count",
+        "count_star",
+        "ltrim",
+        "pow",
+        "power",
+        "rtrim",
+        "substr",
+        "substring",
+        "trim",
+    }
 )
 
 
-def _expr_value_tokens(text: str) -> frozenset[str]:
-    """Return ASCII-lowercased non-keyword operand/argument tokens from an expression or alias.
+def _expr_column_and_literal_tokens(text: str) -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(column_ident_tokens, normalized_numeric_tokens)`` outside single-quoted literals.
 
-    Excludes SQL keywords/type names and function names immediately followed by ``(`` so
-    distinct column arguments like ``lower(name)`` vs ``lower(email)`` do not match.
+    Excludes SQL keywords/type names, function names immediately followed by ``(``, and
+    schema/catalog qualifiers preceding a function call (e.g. ``main.`` in ``main."trim"(email)``).
+    Integer numeric literals are normalized (e.g. ``01`` -> ``1``) for literal-only fallback.
     """
-    tokens: set[str] = set()
-    n = len(text)
-    for match in _EXPR_TOKEN_RE.finditer(text):
-        tok = _ascii_lower(match.group(0))
+    # Strip single-quoted string literals while keeping identifier quotes intact so
+    # lookaheads across `main."trim"(email)` see the full qualified function call.
+    masked = "".join(
+        " " if (is_quoted and seg.startswith("'") and seg.endswith("'")) else seg
+        for is_quoted, seg in _split_sql_quoted_segments(text)
+    )
+    col_tokens: set[str] = set()
+    num_tokens: set[str] = set()
+    seg_n = len(masked)
+    for match in _EXPR_TOKEN_RE.finditer(masked):
+        raw_tok = match.group(0)
+        tok = _ascii_lower(raw_tok)
+        if tok.isdigit():
+            num_tokens.add(str(int(tok)))
+            continue
         if tok in _SQL_EXPR_NON_VALUE_KEYWORDS:
             continue
-        # Skip function names followed by optional closing quote + whitespace + `(`
         pos = match.end()
-        if pos < n and text[pos] in ('"', "`"):
+        if pos < seg_n and masked[pos] in ('"', "`"):
             pos += 1
-        while pos < n and text[pos].isspace():
+        while pos < seg_n and masked[pos].isspace():
             pos += 1
-        if pos < n and text[pos] == "(":
+        if pos < seg_n and masked[pos] == "(":
             continue
-        tokens.add(tok)
-    return frozenset(tokens)
+        if pos < seg_n and masked[pos] == "." and _SCHEMA_QUAL_FUNC_LOOKAHEAD_RE.match(masked, pos):
+            continue
+        col_tokens.add(tok)
+    return frozenset(col_tokens), frozenset(num_tokens)
 
 
 def _leading_func_name(text: str) -> str | None:
-    """Return the leading function name if ``text`` is a bare function call like ``lower(...)``."""
+    """Return the leading function name if ``text`` is a bare (optionally qualified) function call."""
     stripped = text.strip()
     m = _FUNC_CALL_TOKEN_RE.match(stripped)
     if not m:
@@ -1025,10 +1056,14 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
     """Return True if an expression-shaped explicit alias could plausibly be DuckDB's name for ``expr_sql``."""
     if _is_whitespace_only_mismatch(alias_key, expr_sql):
         return False
-    alias_vals = _expr_value_tokens(alias_key)
-    expr_vals = _expr_value_tokens(expr_sql)
-    if not alias_vals or alias_vals != expr_vals:
-        return False
+    alias_cols, alias_nums = _expr_column_and_literal_tokens(alias_key)
+    expr_cols, expr_nums = _expr_column_and_literal_tokens(expr_sql)
+    if alias_cols or expr_cols:
+        if alias_cols != expr_cols:
+            return False
+    else:
+        if not alias_nums or alias_nums != expr_nums:
+            return False
     f_alias = _leading_func_name(alias_key)
     f_expr = _leading_func_name(expr_sql)
     return not (
@@ -1386,6 +1421,11 @@ def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
                 inner = inner.this
             if inner is not None:
                 return inner
+        if isinstance(cur, exp.Boolean):
+            return exp.Cast(
+                this=exp.Literal.string("t" if cur.this else "f"),
+                to=exp.DataType.build("BOOLEAN"),
+            )
         if isinstance(cur, exp.Count) and (cur.this is None or isinstance(cur.this, exp.Star)):
             if in_window_target:
                 return exp.Count()
@@ -1890,7 +1930,10 @@ class _PiiAnalyzer:
             unrestricted_explicit_ascii.difference_update(restricted_explicit_ascii)
             matched_restricted_direct = False
 
-            if col_lower in summary.named_direct:
+            if col_ascii in restricted_explicit_ascii or (
+                col_lower in summary.named_direct
+                and col_ascii not in unrestricted_explicit_ascii
+            ):
                 origins.extend(summary.named_direct[col_lower])
                 matched_restricted_direct = True
             else:

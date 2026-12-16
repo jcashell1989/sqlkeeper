@@ -642,32 +642,35 @@ def inject_limit(
 
 def _emit_sql(stmt: exp.Expression, dialect: str | None) -> str:
     """Render ``stmt`` in ``dialect`` while preserving dialect-specific output semantics."""
-    if dialect == "sqlite" and any(
+    needs_sqlite_cte_alias = dialect == "sqlite" and any(
         isinstance(cte.args.get("alias"), exp.TableAlias) and cte.args["alias"].columns
         for cte in stmt.find_all(exp.CTE)
-    ):
-        from sqlglot.dialects.sqlite import SQLite
-
-        gen = SQLite().generator()
-        gen.SUPPORTS_TABLE_ALIAS_COLUMNS = True
-        return gen.sql(stmt)
-    if dialect == "postgres" and any(
+    )
+    needs_substr_preserve = any(
         "start" in (node.meta or {}) for node in stmt.find_all(exp.Substring)
-    ):
-        # Preserve PostgreSQL `SUBSTR(...)` vs `SUBSTRING(...)` spelling so LIMIT
-        # rewriting never breaks `SELECT substr FROM (SELECT substr(...) ...) x`.
-        from sqlglot.dialects.postgres import Postgres
+    )
+    if needs_sqlite_cte_alias or needs_substr_preserve:
+        from sqlglot.dialects.dialect import Dialect
 
-        orig_substring = Postgres.Generator.TRANSFORMS[exp.Substring]
-        gen = Postgres().generator()
-        gen.TRANSFORMS = {
-            **gen.TRANSFORMS,
-            exp.Substring: lambda self, e: (
-                self.func("SUBSTR", e.this, e.args.get("start"), e.args.get("length"))
-                if "start" in (e.meta or {})
-                else orig_substring(self, e)
-            ),
-        }
+        gen = Dialect.get_or_raise(dialect).generator()
+        if needs_sqlite_cte_alias:
+            gen.SUPPORTS_TABLE_ALIAS_COLUMNS = True
+        if needs_substr_preserve:
+            # Preserve `SUBSTR(...)` vs `SUBSTRING(...)` spelling across dialects so LIMIT
+            # rewriting never breaks outer references to unaliased `substr(...)` columns.
+            orig_substring = gen.TRANSFORMS.get(exp.Substring)
+            gen.TRANSFORMS = {
+                **gen.TRANSFORMS,
+                exp.Substring: lambda self, e: (
+                    self.func("SUBSTR", e.this, e.args.get("start"), e.args.get("length"))
+                    if "start" in (e.meta or {})
+                    else (
+                        orig_substring(self, e)
+                        if orig_substring is not None
+                        else self.substring_sql(e)
+                    )
+                ),
+            }
         return gen.sql(stmt)
     return stmt.sql(dialect=dialect)
 
