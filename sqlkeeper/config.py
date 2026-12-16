@@ -351,6 +351,11 @@ class Config:
             elif self.backend.dsn or self.trino_host:
                 self.backend.type = "direct"
 
+        if self.dialect and not isinstance(self.dialect, str):
+            raise TypeError(f"dialect must be a string (got {type(self.dialect).__name__}).")
+        if self.dialect:
+            self.dialect = self.dialect.strip()
+
         # Infer SQL dialect when unset
         if not self.dialect:
             dsn_for_dialect = self.backend.dsn or self.dsn
@@ -368,15 +373,14 @@ class Config:
 
 
 def _load_yaml_dict(path: Path) -> dict[str, Any]:
-    """Load a YAML mapping from ``path`` without leaking source snippets on parse errors."""
+    """Load a YAML mapping from ``path`` without leaking source snippets or tokens on errors."""
     try:
         raw = path.read_text(encoding="utf-8")
         loaded = yaml.safe_load(raw)
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
-        problem = getattr(exc, "problem", None) or type(exc).__name__
-        raise ValueError(f"Invalid YAML in {path}{loc}: {problem}") from None
+        raise ValueError(f"Invalid YAML syntax in {path}{loc} ({type(exc).__name__})") from None
     except OSError as exc:
         raise ValueError(f"Cannot read config file {path}: {exc}") from exc
 

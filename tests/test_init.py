@@ -447,3 +447,106 @@ class TestSqlkeeperInitExistingProject:
         assert parsed["dsn"] == "sqlite:///local.db"
         assert parsed["default_limit"] == 100
         assert parsed["max_limit"] == 10000
+
+    def test_round2_regressions_dsn_symlinks_yaml_aliases_column_rename_env_dialect_and_next_steps(
+        self, tmp_path, monkeypatch
+    ):
+        runner = CliRunner()
+
+        # 1. Unescaped '@' variants (slash, question mark, colon) rejected without leaking secret
+        for bad_dsn in (
+            "postgresql://user:p@ss/secret_slash_XYZ@db.internal:5432/app",
+            "postgresql://user:p@ss?secret_q_XYZ@db.internal:5432/app",
+            "postgresql://user:p@ss:secret_colon_XYZ@db.internal:5432/app",
+        ):
+            target = tmp_path / f"bad_dsn_{abs(hash(bad_dsn))}"
+            res = runner.invoke(cli, ["init", str(target), "--dsn", bad_dsn])
+            assert res.exit_code == 1
+            assert "secret_" not in res.output
+            assert not (target / "sqlkeeper.yaml").exists()
+
+        # 2. Symlinked custom knowledge_dir in YAML and symlinked domains in knowledge seed are refused
+        outside = tmp_path / "outside_dir"
+        outside.mkdir()
+        proj_sym_kdir = tmp_path / "proj_sym_kdir"
+        proj_sym_kdir.mkdir()
+        (proj_sym_kdir / "link_kb").symlink_to(outside)
+        (proj_sym_kdir / "sqlkeeper.yaml").write_text("knowledge_dir: link_kb\n")
+        res_sym_kdir = runner.invoke(cli, ["init", str(proj_sym_kdir)])
+        assert res_sym_kdir.exit_code == 1
+        assert "symlink" in res_sym_kdir.output.lower()
+        assert list(outside.iterdir()) == []
+
+        proj_sym_dom = tmp_path / "proj_sym_dom"
+        (proj_sym_dom / "schema" / "sales").mkdir(parents=True)
+        (proj_sym_dom / "schema" / "sales" / "orders.sql").write_text(
+            "CREATE TABLE sales.orders (id INT);"
+        )
+        (proj_sym_dom / ".sqlkeeper").mkdir(parents=True)
+        (proj_sym_dom / ".sqlkeeper" / "domains").symlink_to(outside)
+        res_sym_seed = runner.invoke(
+            cli, ["--config", str(proj_sym_dom / "sqlkeeper.yaml"), "knowledge", "seed"]
+        )
+        assert res_sym_seed.exit_code == 1
+        assert "symlink" in res_sym_seed.output.lower()
+        assert list(outside.iterdir()) == []
+
+        # 3. Undefined YAML alias containing a secret marker does not leak in config or dbt errors
+        proj_alias = tmp_path / "proj_alias"
+        proj_alias.mkdir()
+        (proj_alias / "sqlkeeper.yaml").write_text("dsn: *synthetic_secret_alias_999\n")
+        res_alias = runner.invoke(cli, ["init", str(proj_alias)])
+        assert res_alias.exit_code == 1
+        assert "synthetic_secret_alias_999" not in res_alias.output
+
+        proj_dbt_alias = tmp_path / "proj_dbt_alias"
+        (proj_dbt_alias / "dbt" / "models").mkdir(parents=True)
+        (proj_dbt_alias / "dbt" / "dbt_project.yml").write_text("name: demo\n")
+        (proj_dbt_alias / "dbt" / "models" / "m.yml").write_text(
+            "models:\n  - name: *dbt_secret_alias_888\n"
+        )
+        res_dbt_alias = runner.invoke(cli, ["init", str(proj_dbt_alias)])
+        assert res_dbt_alias.exit_code == 0, res_dbt_alias.output
+        assert "dbt_secret_alias_888" not in res_dbt_alias.output
+
+        # 4. Renamed DDL column is replaced in frontmatter while manual column is preserved
+        proj_col = tmp_path / "proj_col_rename"
+        (proj_col / "schema" / "sales").mkdir(parents=True)
+        ddl_file = proj_col / "schema" / "sales" / "orders.sql"
+        ddl_file.write_text("CREATE TABLE sales.orders (order_id BIGINT, old_col TEXT);")
+        assert runner.invoke(cli, ["init", str(proj_col)]).exit_code == 0
+        cat_file = proj_col / ".sqlkeeper" / "domains" / "sales.md"
+        parts = cat_file.read_text().split("---", 2)
+        fm = yaml.safe_load(parts[1])
+        fm["columns"]["sales.orders"].append("manual_col")
+        cat_file.write_text(f"---\n{yaml.safe_dump(fm, sort_keys=False)}---{parts[2]}")
+
+        ddl_file.write_text("CREATE TABLE sales.orders (order_id BIGINT, new_col TEXT);")
+        assert runner.invoke(cli, ["init", str(proj_col), "--seed"]).exit_code == 0
+        updated_fm = yaml.safe_load(cat_file.read_text().split("---", 2)[1])
+        assert updated_fm["columns"]["sales.orders"] == ["order_id", "new_col", "manual_col"]
+
+        # 5. Invalid SQLKEEPER_DIALECT env var and list-valued YAML dialect fail cleanly before writing
+        proj_env_d = tmp_path / "proj_env_dialect"
+        monkeypatch.setenv("SQLKEEPER_DIALECT", "totally_bogus")
+        res_env_d = runner.invoke(cli, ["init", str(proj_env_d)])
+        monkeypatch.delenv("SQLKEEPER_DIALECT", raising=False)
+        assert res_env_d.exit_code == 1
+        assert "Unknown SQL dialect" in res_env_d.output
+        assert not proj_env_d.exists()
+
+        proj_list_d = tmp_path / "proj_list_dialect"
+        proj_list_d.mkdir()
+        (proj_list_d / "sqlkeeper.yaml").write_text("dialect:\n  - postgres\n")
+        res_list_d = runner.invoke(cli, ["init", str(proj_list_d)])
+        assert res_list_d.exit_code == 1
+        assert "dialect must be a string" in res_list_d.output
+
+        # 6. `sqlkeeper init PATH` from another cwd prints `--config <target>` in next steps
+        caller = tmp_path / "caller_dir"
+        caller.mkdir()
+        target_p = tmp_path / "sub_target"
+        monkeypatch.chdir(caller)
+        res_next = runner.invoke(cli, ["init", str(target_p)])
+        assert res_next.exit_code == 0, res_next.output
+        assert f"--config {target_p / 'sqlkeeper.yaml'}" in res_next.output

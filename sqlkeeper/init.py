@@ -10,7 +10,6 @@ from pathlib import Path
 import sqlglot
 import yaml
 from sqlalchemy.engine.url import make_url
-from sqlalchemy.exc import ArgumentError
 
 from sqlkeeper.config import (
     CONFIG_FILENAME,
@@ -145,27 +144,45 @@ def sanitize_dsn_for_config(dsn: str) -> tuple[str, bool]:
 
     Uses SQLAlchemy's URL parser so passwords containing ``#``, ``?``, or ``/``
     and encoded ``odbc_connect`` query parameters are detected accurately.
-    Rejects non-URL or ambiguously formatted DSNs that cannot be safely
-    sanitized. Returns ``(sanitized_dsn, redacted)``.
+    Rejects non-URL or ambiguously formatted DSNs (such as unescaped ``@`` in
+    credentials) before writing anything and never echoes raw DSN text in errors.
+    Returns ``(sanitized_dsn, redacted)``.
     """
     cleaned = dsn.strip()
     if not cleaned:
         return "", False
 
-    try:
-        url = make_url(cleaned)
-    except ArgumentError as exc:
+    if "://" not in cleaned:
         raise ValueError(
             "Cannot safely sanitize DSN: expected a valid SQLAlchemy URL "
             "(e.g. postgresql+psycopg://user:${PG_PASSWORD}@host:5432/db or sqlite:///app.db). "
             "Pass credentials via environment variables instead."
-        ) from exc
+        )
 
-    if url.host and any(ch in _BAD_HOST_CHARS for ch in url.host):
+    _, rest = cleaned.split("://", 1)
+    if rest.count("@") > 1:
         raise ValueError(
-            "Cannot safely sanitize DSN: host contains ambiguous delimiter characters "
-            "(such as an unescaped '@' or '#' in credentials). URL-encode special characters "
-            "or use a ${ENV_VAR} placeholder."
+            "Cannot safely sanitize DSN: multiple '@' characters found in URL (ambiguous delimiter). "
+            "URL-encode special characters in credentials or use a ${ENV_VAR} placeholder."
+        )
+
+    try:
+        url = make_url(cleaned)
+    except Exception:
+        raise ValueError(
+            "Cannot safely sanitize DSN: expected a valid SQLAlchemy URL "
+            "(e.g. postgresql+psycopg://user:${PG_PASSWORD}@host:5432/db or sqlite:///app.db). "
+            "Pass credentials via environment variables instead."
+        ) from None
+
+    if (
+        (url.host and any(ch in _BAD_HOST_CHARS for ch in url.host))
+        or (url.database and "@" in url.database)
+        or any("@" in str(k) for k in url.query)
+    ):
+        raise ValueError(
+            "Cannot safely sanitize DSN: ambiguous delimiter characters found in authority/query. "
+            "URL-encode special characters in credentials or use a ${ENV_VAR} placeholder."
         )
 
     sentinels: dict[str, str] = {}
@@ -221,11 +238,11 @@ def sanitize_dsn_for_config(dsn: str) -> tuple[str, bool]:
     # Verify the rendered DSN still parses cleanly as a SQLAlchemy URL
     try:
         make_url(rendered)
-    except ArgumentError as exc:
+    except Exception:
         raise ValueError(
             "Sanitized DSN could not be reconstructed as a valid URL; "
             "configure the connection with environment variables instead."
-        ) from exc
+        ) from None
 
     return rendered, redacted
 
@@ -354,6 +371,38 @@ def _write_new_file_exclusively(path: Path, content: str) -> None:
         raise
 
 
+def _assert_no_symlink_under(base: Path, target: Path, *, label: str) -> None:
+    """Reject symlinks on ``target`` itself or any component relative to ``base``."""
+    if target.is_symlink():
+        raise ValueError(f"Refusing to initialize through symlinked {label}: {target}")
+    try:
+        rel_parts = target.relative_to(base).parts
+    except ValueError:
+        return
+    cur = base
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to initialize through symlinked {label}: {cur}")
+
+
+def _resolve_raw_knowledge_dir(project_root: Path, raw_yaml_cfg: dict) -> Path:
+    """Compute the un-resolved knowledge_dir path honoring SQLKEEPER_KNOWLEDGE_DIR > YAML > default."""
+    env_kdir = os.environ.get("SQLKEEPER_KNOWLEDGE_DIR")
+    if env_kdir is not None and env_kdir.strip():
+        return Path(env_kdir.strip()).expanduser()
+    yaml_kdir = raw_yaml_cfg.get("knowledge_dir")
+    if yaml_kdir is not None:
+        if not isinstance(yaml_kdir, str):
+            raise TypeError(
+                f"knowledge_dir in sqlkeeper.yaml must be a string (got {type(yaml_kdir).__name__})."
+            )
+        if yaml_kdir.strip():
+            candidate = Path(yaml_kdir.strip()).expanduser()
+            return candidate if candidate.is_absolute() else (project_root / candidate)
+    return project_root / DEFAULT_KNOWLEDGE_DIRNAME
+
+
 def init_project(
     path: str | Path | None = None,
     *,
@@ -371,6 +420,8 @@ def init_project(
     repeat runs, strips inline credentials from DSNs before writing config, and
     reuses the existing DDL/dbt/SQLMesh seeders when local sources are present.
     """
+    from sqlkeeper.config import _load_yaml_dict
+
     if path is not None and config_path is not None:
         raise ValueError(
             "Cannot specify both --config and PATH with `sqlkeeper init`; pass one or the other."
@@ -391,14 +442,32 @@ def init_project(
     if project_root.exists() and not project_root.is_dir():
         raise ValueError(f"Target path is not a directory: {project_root}")
 
-    # Validate inputs before creating or writing any files on disk
+    # Validate ALL inputs (CLI flags, env vars, existing YAML, symlink safety, explicit source paths)
+    # BEFORE creating or modifying any directories or files on disk.
     sanitized_dsn, credentials_redacted = sanitize_dsn_for_config(dsn) if dsn else ("", False)
     resolved_dialect = validate_dialect(dialect) if dialect else ""
     if not resolved_dialect and sanitized_dsn:
         inferred = infer_dialect_from_dsn(sanitized_dsn)
         resolved_dialect = validate_dialect(inferred) if inferred else ""
 
-    # Validate explicit source paths before writing anything
+    env_dialect = os.environ.get("SQLKEEPER_DIALECT", "").strip()
+    if env_dialect:
+        validate_dialect(env_dialect)
+
+    raw_yaml_cfg: dict = {}
+    if target_config.exists():
+        if target_config.is_dir():
+            raise ValueError(f"Config path is a directory, not a file: {target_config}")
+        raw_yaml_cfg = _load_yaml_dict(target_config)
+        existing_cfg = load_config(str(target_config))
+        if existing_cfg.dialect:
+            validate_dialect(existing_cfg.dialect)
+
+    # Check symlink safety on un-resolved knowledge_dir & domains BEFORE creating anything
+    raw_kdir = _resolve_raw_knowledge_dir(project_root, raw_yaml_cfg)
+    _assert_no_symlink_under(project_root, raw_kdir, label="knowledge_dir")
+    _assert_no_symlink_under(project_root, raw_kdir / "domains", label="domains directory")
+
     sources = detect_local_sources(
         project_root,
         schema_dir=schema_dir,
@@ -409,10 +478,7 @@ def init_project(
     project_root.mkdir(parents=True, exist_ok=True)
 
     config_created = False
-    if target_config.exists():
-        if target_config.is_dir():
-            raise ValueError(f"Config path is a directory, not a file: {target_config}")
-    else:
+    if not target_config.exists():
         target_config.parent.mkdir(parents=True, exist_ok=True)
         _write_new_file_exclusively(
             target_config,
@@ -422,14 +488,7 @@ def init_project(
 
     # Share config/path resolution and env precedence with all other commands
     effective_cfg = load_config(str(target_config))
-    kdir_raw = Path(effective_cfg.knowledge_dir).expanduser()
-    if kdir_raw.is_symlink():
-        raise ValueError(f"Refusing to initialize through symlinked knowledge_dir: {kdir_raw}")
-    kdir_path = kdir_raw.resolve()
-    if (kdir_path / "domains").is_symlink():
-        raise ValueError(
-            f"Refusing to initialize through symlinked domains directory: {kdir_path / 'domains'}"
-        )
+    kdir_path = Path(effective_cfg.knowledge_dir).expanduser().resolve()
 
     knowledge_dir_created = not kdir_path.exists()
     has_existing_knowledge = (kdir_path / "domains").is_dir() and any(

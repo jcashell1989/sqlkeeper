@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import getpass
 import json
+import shlex
 from pathlib import Path
 
 import click
@@ -201,7 +202,10 @@ def init(
             "\n[dim]Detected local schema sources (skipped because --no-seed was set).[/dim]"
         )
 
-    cfg_prefix = f"--config {result.config_path} " if config_path is not None else ""
+    needs_config_flag = config_path is not None or result.project_root != Path.cwd().resolve()
+    cfg_prefix = (
+        f"--config {shlex.quote(str(result.config_path))} " if needs_config_flag else ""
+    )
     seed_flags: list[str] = []
     if schema_dir:
         seed_flags.append(f"--schema-dir {schema_dir}")
@@ -216,23 +220,27 @@ def init(
         console.print(
             "  1. Seed your knowledge catalog:\n"
             f"     sqlkeeper {cfg_prefix}knowledge seed{seed_flags_str or ' [--schema-dir ./schema] [--dbt-dir ./dbt] [--sqlmesh-dir ./sqlmesh/models]'}\n"
-            f"     sqlkeeper {cfg_prefix}--dsn <DSN> knowledge seed --from-db --dry-run"
+            f"     sqlkeeper {cfg_prefix}--dsn <DSN> knowledge seed --from-db --dry-run",
+            soft_wrap=True,
         )
     else:
         console.print(
             "  1. Re-seed anytime after schema changes or validate offline:\n"
             f"     sqlkeeper {cfg_prefix}knowledge seed{seed_flags_str}\n"
-            f"     sqlkeeper {cfg_prefix}knowledge validate --offline"
+            f"     sqlkeeper {cfg_prefix}knowledge validate --offline",
+            soft_wrap=True,
         )
 
     dialect_flag = f"--dialect {result.dialect} " if result.dialect else ""
     console.print(
         f"  2. Check SQL offline against guardrails:\n"
-        f'     sqlkeeper {cfg_prefix}{dialect_flag}check "SELECT 1" --json'
+        f'     sqlkeeper {cfg_prefix}{dialect_flag}check "SELECT 1" --json',
+        soft_wrap=True,
     )
     console.print(
         "  3. Start the MCP server for your coding agent:\n"
-        f"     sqlkeeper {cfg_prefix}serve"
+        f"     sqlkeeper {cfg_prefix}serve",
+        soft_wrap=True,
     )
 
 
@@ -635,17 +643,21 @@ def knowledge_seed(
 
     console.print("[bold]Seeding knowledge base...[/bold]\n")
 
-    domains = seed_from_schema(resolved_schema, config.knowledge_dir, dialect=dialect)
-    console.print(f"  Schema:  [green]{domains} domains[/green] seeded")
+    try:
+        domains = seed_from_schema(resolved_schema, config.knowledge_dir, dialect=dialect)
+        console.print(f"  Schema:  [green]{domains} domains[/green] seeded")
 
-    if resolved_dbt:
-        dbt_models = seed_from_dbt(resolved_dbt, config.knowledge_dir)
-        console.print(f"  dbt:     [green]{dbt_models} models[/green] processed")
-    else:
-        console.print("  dbt:     [dim]not detected (use --dbt-dir to specify)[/dim]")
+        if resolved_dbt:
+            dbt_models = seed_from_dbt(resolved_dbt, config.knowledge_dir)
+            console.print(f"  dbt:     [green]{dbt_models} models[/green] processed")
+        else:
+            console.print("  dbt:     [dim]not detected (use --dbt-dir to specify)[/dim]")
 
-    models = seed_from_sqlmesh(resolved_sqlmesh, config.knowledge_dir, dialect=dialect)
-    console.print(f"  SQLMesh: [green]{models} models[/green] processed")
+        models = seed_from_sqlmesh(resolved_sqlmesh, config.knowledge_dir, dialect=dialect)
+        console.print(f"  SQLMesh: [green]{models} models[/green] processed")
+    except ValueError as exc:
+        console.print(f"[red]Seeding failed:[/red] {exc}")
+        raise SystemExit(1) from exc
 
     console.print(f"\nKnowledge base: {config.knowledge_dir}")
 
