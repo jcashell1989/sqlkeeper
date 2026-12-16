@@ -910,17 +910,31 @@ class TestAliasesAndFts5Search:
         # After recovery, still deprecated (never cached as active)
         assert store.search("beta_multiline_secret") == []
 
-        # Truncated/unterminated frontmatter read on a deprecated entry must not cache as active
+        # Truncated/unterminated, empty, and partial-delimiter ("-", "--") reads on a
+        # deprecated entry must never cache it as active and must reread the intact file.
         orig_read_text = Path.read_text
-        trunc_once = {"done": False}
+        for truncated_payload in (
+            "---\ntype: gotcha\naliases:\n  - beta_multiline_secret\n",
+            "",
+            "-",
+            "--",
+        ):
+            # Force a fresh fingerprint BEFORE installing the flaky reader
+            dep_file.write_text(orig_read_text(dep_file) + "\n")
+            reads = {"count": 0}
 
-        def flaky_read_text(self, *args, **kwargs):
-            if self.resolve() == dep_file.resolve() and not trunc_once["done"]:
-                trunc_once["done"] = True
-                return "---\ntype: gotcha\naliases:\n  - beta_multiline_secret\n"
-            return orig_read_text(self, *args, **kwargs)
+            def flaky_read_text(
+                self, *args, _payload=truncated_payload, _reads=reads, **kwargs
+            ):
+                if self.resolve() == dep_file.resolve():
+                    _reads["count"] += 1
+                    if _reads["count"] == 1:
+                        return _payload
+                return orig_read_text(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_text", flaky_read_text)
-        dep_file.write_text(dep_file.read_text() + "\n")
-        assert store.search("beta_multiline_secret") == []
-        assert store.search("beta_multiline_secret") == []
+            monkeypatch.setattr(Path, "read_text", flaky_read_text)
+            assert store.search("dep_multiline") == []
+            assert store.search("beta_multiline_secret") == []
+            # Subsequent search rereads the intact deprecated file and still excludes it
+            assert reads["count"] == 2
+            monkeypatch.undo()

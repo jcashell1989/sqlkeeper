@@ -1195,6 +1195,13 @@ def _split_frontmatter_lines(text: str) -> tuple[str | None, str, bool]:
 def _parse_md(filepath: str, *, strict_frontmatter: bool = False) -> KnowledgeEntry:
     """Parse a markdown file with optional YAML frontmatter."""
     text = Path(filepath).read_text()
+    if strict_frontmatter:
+        stripped_text = text.strip()
+        if not stripped_text or stripped_text in {"-", "--"}:
+            raise ValueError(f"Incomplete or empty knowledge file read: {filepath}")
+        first_line = text.splitlines()[0].rstrip(" \t")
+        if first_line in {"-", "--"}:
+            raise ValueError(f"Truncated opening frontmatter delimiter in {filepath}")
     metadata: dict[str, Any] = {}
     body = text
 
