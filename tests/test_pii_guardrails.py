@@ -3763,8 +3763,12 @@ class TestCodexRound7PiiFixes:
             ") x"
         )
         rewritten = inject_limit(sql_ok, 100, dialect="postgres")
-        assert "SUBSTR(name, 1)" in rewritten
-        assert "SUBSTRING(email FROM 1)" in rewritten
+        assert "SUBSTR(NAME, 1)" in rewritten.upper()
+        assert "SUBSTRING(EMAIL FROM 1)" in rewritten.upper()
+        # Fallback AST-emit path (when OFFSET forces re-emission) also preserves SUBSTR vs SUBSTRING.
+        rewritten_emit = inject_limit(f"{sql_ok} OFFSET 0", 100, dialect="postgres")
+        assert "SUBSTR(NAME, 1)" in rewritten_emit.upper()
+        assert "SUBSTRING(EMAIL FROM 1)" in rewritten_emit.upper()
 
         chk_ok = check_query(sql_ok, cfg_pg)
         assert chk_ok.error is None
@@ -5896,3 +5900,167 @@ class TestCodexRound21PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction([col], [[1], [None]], None, a_hash, pii_hash)
             assert hash_rows == [[1], [None]]
+
+
+class TestCodexRound22PiiFixes:
+    """Regression tests for Codex round-22 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r22_finding1_decimal_scale_interval_string_trailing_dot_and_null_trim(self):
+        """DuckDB `DECIMAL(5)`->`DECIMAL(5,0)`, `INTERVAL '1' DAY`, `1.e2`, and `TRIM(NULL)` align."""
+        from sqlkeeper.validator import inject_limit
+
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "CAST(id AS DECIMAL(5,0))" '
+                "  UNION ALL BY NAME "
+                "  SELECT id::DECIMAL(5), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "to_days(CAST(trunc(CAST(\'1\' AS DOUBLE)) AS INTEGER))" '
+                "  UNION ALL BY NAME "
+                "  SELECT INTERVAL '1' DAY, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "to_days(CAST(trunc(CAST(\'1.5\' AS DOUBLE)) AS INTEGER))" '
+                "  UNION ALL BY NAME "
+                "  SELECT INTERVAL '1.5' DAY, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id + 100.0)" '
+                "  UNION ALL BY NAME "
+                "  SELECT id + 1.e2, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "main.""trim""(NULL)" '
+                "  UNION ALL BY NAME "
+                "  SELECT TRIM(NULL), email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            for candidate_sql in (sql, inject_limit(sql, 100, dialect="duckdb")):
+                assert (
+                    len(
+                        analyze_sql_pii(
+                            candidate_sql, pii_config=pii_block, dialect="duckdb"
+                        ).violations
+                    )
+                    == 1
+                )
+                a_red = analyze_sql_pii(candidate_sql, pii_config=pii_redact, dialect="duckdb")
+                red_rows, _, _ = apply_redaction(
+                    ["b"], [[None], ["canary"]], None, a_red, pii_redact
+                )
+                assert red_rows == [[None], ["[REDACTED]"]]
+                a_hash = analyze_sql_pii(candidate_sql, pii_config=pii_hash, dialect="duckdb")
+                hash_rows, _, _ = apply_redaction(
+                    ["b"], [[None], ["canary"]], None, a_hash, pii_hash
+                )
+                assert "canary" not in str(hash_rows)
+                assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r22_finding2_distinct_operators_and_reordered_arguments_stay_unrestricted(self):
+        """Distinct operators (`=` vs `!=`, `+` vs `-`) and swapped literal args do not conflate."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql, col in (
+            (
+                (
+                    "SELECT b FROM ("
+                    '  SELECT NULL AS "(\'x\' != \'y\')" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT 'x' = 'y', email FROM users"
+                    ") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    "SELECT b FROM ("
+                    '  SELECT NULL AS "(id + 1)" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT id - 1, email FROM users"
+                    ") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    'SELECT "replace(email, \'a\', \'b\')" FROM ('
+                    '  SELECT 1 AS "replace(email, \'a\', \'b\')" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT replace(email, 'b', 'a') FROM users"
+                    ") z"
+                ),
+                "replace(email, 'a', 'b')",
+            ),
+            (
+                (
+                    'SELECT "substr(email, 1, 2)" FROM ('
+                    '  SELECT 1 AS "substr(email, 1, 2)" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT substr(email, 2, 1) FROM users"
+                    ") z"
+                ),
+                "substr(email, 1, 2)",
+            ),
+        ):
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col], [[None], [False]], None, a_red, pii_redact)
+            assert red_rows == [[None], [False]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([col], [[None], [False]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [False]]
+
+    def test_r22_finding3_sqlite_inject_limit_preserves_unaliased_column_semantics(self):
+        """`inject_limit` preserves verbatim SQLite expressions so outer column references keep working."""
+        import sqlite3
+
+        from sqlkeeper.validator import inject_limit
+
+        sql = """SELECT "substring('abc',2)" FROM (SELECT substr('abc',1), substring('abc',2)) z"""
+        con = sqlite3.connect(":memory:")
+        orig_rows = con.execute(sql).fetchall()
+        assert orig_rows == [("bc",)]
+
+        rewritten = inject_limit(sql, 100, dialect="sqlite")
+        assert con.execute(rewritten).fetchall() == [("bc",)]
+
+        clamped = inject_limit(f"{sql} LIMIT 50000", 100, max_limit=25, dialect="sqlite")
+        assert con.execute(clamped).fetchall() == [("bc",)]
+        assert "LIMIT 25" in clamped.upper()
+
+        # DuckDB INTERVAL 1 DAY is also preserved verbatim through inject_limit
+        duck_sql = "SELECT INTERVAL 1 DAY, email FROM users"
+        duck_rewritten = inject_limit(duck_sql, 100, dialect="duckdb")
+        assert "INTERVAL 1 DAY" in duck_rewritten

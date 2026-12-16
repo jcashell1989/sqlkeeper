@@ -584,6 +584,72 @@ def _validate_ast(
     )
 
 
+_TRAILING_LIMIT_RE = re.compile(r"\bLIMIT\s+(?:\d+|ALL)\s*;?\s*$", re.IGNORECASE)
+_NO_TRAILING_LIMIT_DIALECTS: frozenset[str] = frozenset({"tsql", "oracle"})
+
+
+def _strip_outer_limit(stmt: exp.Expression) -> exp.Expression:
+    """Return a shallow-copied AST with any outer LIMIT removed for equivalence checks."""
+    cloned = stmt.copy()
+    cloned.set("limit", None)
+    return cloned
+
+
+def _try_preserve_sql_with_limit(
+    sql: str,
+    orig_stmt: exp.Expression,
+    target_limit: int,
+    *,
+    has_outer_limit: bool,
+    dialect: str | None,
+) -> str | None:
+    """Apply ``LIMIT target_limit`` without re-emitting SQL when AST equivalence proves safety.
+
+    Preserving verbatim SQL keeps dialect-specific unaliased column names intact (for example,
+    SQLite's exact whitespace in ``substring('abc',2)`` and DuckDB's ``INTERVAL 1 DAY``).
+    """
+    if dialect in _NO_TRAILING_LIMIT_DIALECTS:
+        return None
+    if (
+        orig_stmt.args.get("offset") is not None
+        or orig_stmt.args.get("locks")
+        or orig_stmt.args.get("format") is not None
+        or orig_stmt.args.get("settings") is not None
+        or orig_stmt.args.get("options") is not None
+        or orig_stmt.args.get("into") is not None
+    ):
+        return None
+
+    if not has_outer_limit:
+        body = sql.rstrip()
+        if body.endswith(";"):
+            body = body[:-1].rstrip()
+        if not body:
+            return None
+        sep = "\n" if "--" in body.rsplit("\n", 1)[-1] else " "
+        candidate = f"{body}{sep}LIMIT {target_limit}"
+    else:
+        match = _TRAILING_LIMIT_RE.search(sql)
+        if match is None:
+            return None
+        candidate = f"{sql[: match.start()]}LIMIT {target_limit}"
+
+    try:
+        reparsed_list = [s for s in sqlglot.parse(candidate, dialect=dialect) if s is not None]
+    except sqlglot.errors.ParseError:
+        return None
+    if len(reparsed_list) != 1:
+        return None
+    reparsed = reparsed_list[0]
+    if type(reparsed) is not type(orig_stmt):
+        return None
+    if _extract_outer_limit(reparsed) != (True, target_limit):
+        return None
+    if _strip_outer_limit(reparsed) != _strip_outer_limit(orig_stmt):
+        return None
+    return candidate
+
+
 def inject_limit(
     sql: str,
     limit: int,
@@ -630,14 +696,32 @@ def inject_limit(
     has_outer_limit, outer_val = _extract_outer_limit(stmt)
 
     if not has_outer_limit:
+        preserved = _try_preserve_sql_with_limit(
+            sql,
+            stmt,
+            effective_limit,
+            has_outer_limit=False,
+            dialect=norm_dialect,
+        )
+        if preserved is not None:
+            return preserved
         stmt = stmt.limit(effective_limit)
         return _emit_sql(stmt, norm_dialect)
 
     if max_limit is not None and (outer_val is None or outer_val > max_limit):
+        preserved = _try_preserve_sql_with_limit(
+            sql,
+            stmt,
+            max_limit,
+            has_outer_limit=True,
+            dialect=norm_dialect,
+        )
+        if preserved is not None:
+            return preserved
         stmt = stmt.limit(max_limit)
         return _emit_sql(stmt, norm_dialect)
 
-    return _emit_sql(stmt, norm_dialect)
+    return sql
 
 
 def _emit_sql(stmt: exp.Expression, dialect: str | None) -> str:

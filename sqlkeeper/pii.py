@@ -875,9 +875,13 @@ _PLAIN_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _EXPR_TOKEN_RE = re.compile(r"\w+")
 _SQL_NUMERIC_LITERAL_RE = re.compile(
     r"(?<!\w)"
-    r"(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+(?:_\d+)*)"
+    r"(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)"
     r"(?:[eE][+-]?\d+(?:_\d+)*)?"
     r"(?!\w)"
+)
+_SQL_COMP_OP_RE = re.compile(
+    r"!=|<>|<=|>=|~~\*|~~|\|\||=|<|>|\+|-|/|\b(?:i?like)\b|(?<!\()\*|%",
+    re.IGNORECASE,
 )
 _DUCKDB_BOOL_CAST_PREFIX_RE = re.compile(r"\bcast\s*\(\s*$", re.IGNORECASE)
 _DUCKDB_BOOL_CAST_SUFFIX_RE = re.compile(r"^\s+as\s+boolean\s*\)", re.IGNORECASE)
@@ -1023,18 +1027,26 @@ def _normalize_sql_number(raw: str) -> str:
 
 def _expr_column_and_literal_tokens(
     text: str,
-) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
-    """Return ``(column_ident_tokens, normalized_numeric_tokens, string_literal_tokens, bool_literal_tokens)``.
+) -> tuple[
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    bool,
+    int,
+]:
+    """Return ordered ``(cols, nums, strs, bools, comp_ops, has_not, null_count)`` for an expression.
 
     Excludes SQL keywords/type names, function names immediately followed by ``(``, and
     schema/catalog qualifiers preceding a function call (e.g. ``main.`` in ``main."trim"(email)``).
-    Numeric literals (including decimals and scientific notation such as ``1e2`` / ``100.0``)
-    are normalized via :class:`decimal.Decimal`. DuckDB's synthetic ``CAST('t'/'f' AS BOOLEAN)``
-    casts and bare ``TRUE``/``FALSE`` keywords normalize into ``bool_literal_tokens``.
+    Numeric literals (including decimals, trailing-dot floats, and scientific notation such as
+    ``1e2`` / ``1.e2`` / ``100.0``) are normalized via :class:`decimal.Decimal`. DuckDB's synthetic
+    ``CAST('t'/'f' AS BOOLEAN)`` casts and bare ``TRUE``/``FALSE`` keywords normalize into ``bools``.
     """
     segments = _split_sql_quoted_segments(text)
-    str_tokens: set[str] = set()
-    bool_tokens: set[str] = set()
+    str_tokens: list[str] = []
+    bool_tokens: list[str] = []
     masked_parts: list[str] = []
     for idx, (is_quoted, seg) in enumerate(segments):
         if is_quoted and seg.startswith("'") and seg.endswith("'"):
@@ -1048,37 +1060,58 @@ def _expr_column_and_literal_tokens(
                     and _DUCKDB_BOOL_CAST_PREFIX_RE.search(prev_seg)
                     and _DUCKDB_BOOL_CAST_SUFFIX_RE.match(next_seg)
                 ):
-                    bool_tokens.add("true" if low_seg == "'t'" else "false")
+                    bool_tokens.append("true" if low_seg == "'t'" else "false")
                     masked_parts.append(" ")
                     continue
-            str_tokens.add(low_seg)
+            str_tokens.append(low_seg)
             masked_parts.append(" ")
         else:
             masked_parts.append(seg)
     masked = "".join(masked_parts)
 
-    # Extract numeric literals first (including decimals and scientific notation like `1e2`)
-    # and blank them out so tokens like `1e2` are never misclassified as column identifiers.
-    num_tokens: set[str] = set()
+    # Extract numeric literals first (including decimals, trailing dots, and scientific notation
+    # like `1e2` / `1.e2`) and blank them out so tokens like `1e2` never become column identifiers
+    # and signs inside exponents (`1e-2`, `1e+2`) are not misclassified as binary operators.
+    num_tokens: list[str] = []
 
     def _consume_number(match: re.Match[str]) -> str:
-        num_tokens.add(_normalize_sql_number(match.group(0)))
+        num_tokens.append(_normalize_sql_number(match.group(0)))
         return " " * (match.end() - match.start())
 
     masked_no_nums = _SQL_NUMERIC_LITERAL_RE.sub(_consume_number, masked)
 
-    col_tokens: set[str] = set()
+    # Extract comparison/arithmetic/concat operators outside quoted segments in order,
+    # normalizing DuckDB aliases (`<>` -> `!=`, `like` -> `~~`, `ilike` -> `~~*`).
+    comp_ops: list[str] = []
+    for op_match in _SQL_COMP_OP_RE.finditer(masked_no_nums):
+        raw_op = _ascii_lower(op_match.group(0))
+        if raw_op == "<>":
+            comp_ops.append("!=")
+        elif raw_op == "like":
+            comp_ops.append("~~")
+        elif raw_op == "ilike":
+            comp_ops.append("~~*")
+        else:
+            comp_ops.append(raw_op)
+
+    col_tokens: list[str] = []
+    has_not = False
+    null_count = 0
     seg_n = len(masked_no_nums)
     for match in _EXPR_TOKEN_RE.finditer(masked_no_nums):
         raw_tok = match.group(0)
         tok = _ascii_lower(raw_tok)
-        if tok in ("true", "false"):
-            # Unquoted TRUE / FALSE outside member access or calls are boolean literals.
-            start = match.start()
-            prev_char = masked_no_nums[start - 1] if start > 0 else ""
-            if prev_char not in ('"', "`", "."):
-                bool_tokens.add(tok)
-                continue
+        start = match.start()
+        prev_char = masked_no_nums[start - 1] if start > 0 else ""
+        if tok == "not" and prev_char not in ('"', "`", "."):
+            has_not = True
+            continue
+        if tok == "null" and prev_char not in ('"', "`", "."):
+            null_count += 1
+            continue
+        if tok in ("true", "false") and prev_char not in ('"', "`", "."):
+            bool_tokens.append(tok)
+            continue
         if tok in _SQL_EXPR_NON_VALUE_KEYWORDS:
             continue
         pos = match.end()
@@ -1094,12 +1127,15 @@ def _expr_column_and_literal_tokens(
             and _SCHEMA_QUAL_FUNC_LOOKAHEAD_RE.match(masked_no_nums, pos)
         ):
             continue
-        col_tokens.add(tok)
+        col_tokens.append(tok)
     return (
-        frozenset(col_tokens),
-        frozenset(num_tokens),
-        frozenset(str_tokens),
-        frozenset(bool_tokens),
+        tuple(col_tokens),
+        tuple(num_tokens),
+        tuple(str_tokens),
+        tuple(bool_tokens),
+        tuple(comp_ops),
+        has_not,
+        null_count,
     )
 
 
@@ -1124,10 +1160,36 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
     """Return True if an expression-shaped explicit alias could plausibly be DuckDB's name for ``expr_sql``."""
     if _is_whitespace_only_mismatch(alias_key, expr_sql):
         return False
-    alias_cols, alias_nums, alias_strs, alias_bools = _expr_column_and_literal_tokens(alias_key)
-    expr_cols, expr_nums, expr_strs, expr_bools = _expr_column_and_literal_tokens(expr_sql)
-    if not (alias_cols or alias_nums or alias_strs or alias_bools):
+    (
+        alias_cols,
+        alias_nums,
+        alias_strs,
+        alias_bools,
+        alias_ops,
+        alias_has_not,
+        alias_nulls,
+    ) = _expr_column_and_literal_tokens(alias_key)
+    (
+        expr_cols,
+        expr_nums,
+        expr_strs,
+        expr_bools,
+        expr_ops,
+        expr_has_not,
+        expr_nulls,
+    ) = _expr_column_and_literal_tokens(expr_sql)
+
+    f_alias = _leading_func_name(alias_key)
+    f_expr = _leading_func_name(expr_sql)
+    if (
+        f_alias is not None
+        and f_expr is not None
+        and f_alias != f_expr
+        and f_alias not in _DUCKDB_RENAMEABLE_FUNCS
+        and f_expr not in _DUCKDB_RENAMEABLE_FUNCS
+    ):
         return False
+
     if (
         alias_cols != expr_cols
         or alias_nums != expr_nums
@@ -1135,15 +1197,20 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
         or alias_bools != expr_bools
     ):
         return False
-    f_alias = _leading_func_name(alias_key)
-    f_expr = _leading_func_name(expr_sql)
-    return not (
-        f_alias is not None
-        and f_expr is not None
-        and f_alias != f_expr
-        and f_alias not in _DUCKDB_RENAMEABLE_FUNCS
-        and f_expr not in _DUCKDB_RENAMEABLE_FUNCS
-    )
+
+    if not alias_has_not and not expr_has_not and alias_ops != expr_ops:
+        return False
+
+    if not (alias_cols or alias_nums or alias_strs or alias_bools):
+        # Allow NULL-only function calls (e.g. `TRIM(NULL)` <-> `main."trim"(NULL)`) when both
+        # sides share compatible function names and matching NULL counts.
+        return (
+            f_alias is not None
+            and f_expr is not None
+            and alias_nulls > 0
+            and alias_nulls == expr_nulls
+        )
+    return True
 
 
 def _compact_sql_outside_quotes(name: str) -> str:
@@ -1473,12 +1540,29 @@ _DUCKDB_INTERVAL_FUNCS: dict[str, tuple[str, str | None]] = {
 }
 
 
-def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
+_DUCKDB_NOT_COMPARISON_MAP: dict[type[exp.Binary], type[exp.Binary]] = {
+    exp.EQ: exp.NEQ,
+    exp.NEQ: exp.EQ,
+    exp.GT: exp.LTE,
+    exp.GTE: exp.LT,
+    exp.LT: exp.GTE,
+    exp.LTE: exp.GT,
+}
+
+
+def _canonicalize_duckdb_ast(
+    node: exp.Expression,
+    *,
+    interval_string_literal: bool = False,
+) -> exp.Expression:
     """Return an AST copy rewritten bottom-up for DuckDB canonical unaliased expression naming.
 
     - Rewrites ``COUNT(*)`` / ``COUNT()`` to ``count_star()`` outside window functions and
       to ``COUNT()`` inside ``OVER (...)`` windows, without ever touching string literals.
     - Unwraps redundant parentheses around columns/literals/calls/casts (e.g. ``(id)::int``).
+    - Rewrites ``DECIMAL(p)`` to ``DECIMAL(p, 0)``, ``TRIM(...)`` to ``main."trim"(...)``,
+      ``EXTRACT(...)`` to ``main.date_part(...)``, ``INTERVAL ...`` to ``to_<units>(...)``,
+      and negated comparisons ``NOT (a = b)`` to ``(a != b)``.
     - Parenthesizes nested binary expressions bottom-up (e.g. ``((id + 1) > 0)``).
     """
     cloned = node.copy()
@@ -1517,6 +1601,35 @@ def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
                 this=exp.Literal.string("t" if cur.this else "f"),
                 to=exp.DataType.build("BOOLEAN"),
             )
+        if (
+            isinstance(cur, exp.DataType)
+            and cur.this == exp.DataType.Type.DECIMAL
+            and len(cur.expressions) == 1
+        ):
+            cur.append("expressions", exp.DataTypeParam(this=exp.Literal.number(0)))
+            return cur
+        if isinstance(cur, exp.Trim) and cur.this is not None:
+            trim_args = [cur.this]
+            if cur.expression is not None:
+                trim_args.append(cur.expression)
+            pos = str(cur.args.get("position") or "").upper()
+            if pos == "LEADING":
+                trim_fn: exp.Expression = exp.Anonymous(this="ltrim", expressions=trim_args)
+            elif pos == "TRAILING":
+                trim_fn = exp.Anonymous(this="rtrim", expressions=trim_args)
+            else:
+                trim_fn = exp.Anonymous(
+                    this=exp.Identifier(this="trim", quoted=True),
+                    expressions=trim_args,
+                )
+            return exp.Dot(this=exp.Identifier(this="main"), expression=trim_fn)
+        if isinstance(cur, exp.Not) and cur.this is not None:
+            inner = cur.this
+            while isinstance(inner, exp.Paren) and inner.this is not None:
+                inner = inner.this
+            inv_cls = _DUCKDB_NOT_COMPARISON_MAP.get(type(inner))
+            if inv_cls is not None:
+                return exp.Paren(this=inv_cls(this=inner.this, expression=inner.expression))
         if isinstance(cur, exp.Extract) and cur.this is not None and cur.expression is not None:
             return exp.Dot(
                 this=exp.Identifier(this="main"),
@@ -1531,20 +1644,27 @@ def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
         if isinstance(cur, exp.Interval) and cur.this is not None and cur.unit is not None:
             unit_key = _ascii_lower(cur.unit.name)
             interval_spec = _DUCKDB_INTERVAL_FUNCS.get(unit_key)
-            if interval_spec is not None and isinstance(cur.this, exp.Literal):
-                raw_n = cur.this.this
-                if isinstance(raw_n, str) and raw_n.strip().lstrip("+-").isdigit():
-                    func_name, cast_type = interval_spec
-                    num_lit = exp.Literal.number(raw_n.strip())
-                    dbl = exp.Cast(this=num_lit, to=exp.DataType.build("DOUBLE"))
-                    if cast_type is not None:
-                        inner = exp.Cast(
-                            this=exp.Anonymous(this="trunc", expressions=[dbl]),
-                            to=exp.DataType.build(cast_type),
-                        )
+            if interval_spec is not None:
+                func_name, cast_type = interval_spec
+                if isinstance(cur.this, exp.Literal) and isinstance(cur.this.this, str):
+                    stripped_n = cur.this.this.strip()
+                    if interval_string_literal:
+                        val_expr: exp.Expression = exp.Literal.string(stripped_n)
+                    elif stripped_n.lstrip("+-").replace(".", "", 1).isdigit():
+                        val_expr = exp.Literal.number(stripped_n)
                     else:
-                        inner = dbl
-                    return exp.Anonymous(this=func_name, expressions=[inner])
+                        val_expr = cur.this.copy()
+                else:
+                    val_expr = cur.this
+                dbl = exp.Cast(this=val_expr, to=exp.DataType.build("DOUBLE"))
+                if cast_type is not None:
+                    inner = exp.Cast(
+                        this=exp.Anonymous(this="trunc", expressions=[dbl]),
+                        to=exp.DataType.build(cast_type),
+                    )
+                else:
+                    inner = dbl
+                return exp.Anonymous(this=func_name, expressions=[inner])
         if isinstance(cur, exp.Count) and (cur.this is None or isinstance(cur.this, exp.Star)):
             if in_window_target:
                 return exp.Count()
@@ -1642,6 +1762,11 @@ def _unaliased_expr_name_groups(
             for rn in list(render_nodes):
                 render_nodes.append(rn.copy().transform(_restore_substr, copy=False))
         duckdb_ast_nodes = [_canonicalize_duckdb_ast(rn) for rn in render_nodes]
+        if node.find(exp.Interval) is not None:
+            duckdb_ast_nodes.extend(
+                _canonicalize_duckdb_ast(rn, interval_string_literal=True)
+                for rn in render_nodes
+            )
 
         for rnode in render_nodes:
             if dialect:
