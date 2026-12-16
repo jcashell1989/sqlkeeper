@@ -5006,7 +5006,7 @@ class TestCodexRound14bPiiFixes:
             (
                 "SELECT b FROM ("
                 '  SELECT 1 AS "count_star()" '
-                "  UNION ALL BY NAME SELECT count(*), email FROM users"
+                "  UNION ALL BY NAME SELECT count(*), email FROM users GROUP BY email"
                 ") z(a, b)"
             ),
         ):
@@ -5045,3 +5045,164 @@ class TestCodexRound14bPiiFixes:
         elapsed = time.monotonic() - t0
         assert analysis.violations == []
         assert elapsed < 1.0
+
+
+class TestCodexRound15PiiFixes:
+    """Regression tests for Codex round-15 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r15_finding1_duckdb_unsigned_type_mapping_uint8_vs_ubigint_and_utinyint(self):
+        """UINT8 maps to UTINYINT (not UBIGINT), keeping UINT8 vs UBIGINT distinct."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql_distinct = (
+            "SELECT c FROM ("
+            "  SELECT id::UINT8 FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT id::UBIGINT, email FROM users"
+            ") z(a, b, c)"
+        )
+        assert (
+            len(analyze_sql_pii(sql_distinct, pii_config=pii_block, dialect="duckdb").violations)
+            == 1
+        )
+        a_red = analyze_sql_pii(sql_distinct, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+        a_hash = analyze_sql_pii(sql_distinct, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # UINT8 and UTINYINT DO merge in DuckDB, putting `email` at `b`
+        sql_merged = (
+            "SELECT b FROM ("
+            "  SELECT id::UINT8 FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT id::UTINYINT, email FROM users"
+            ") z(a, b)"
+        )
+        assert (
+            len(analyze_sql_pii(sql_merged, pii_config=pii_block, dialect="duckdb").violations)
+            == 1
+        )
+
+    def test_r15_finding2_canonicalization_never_rewrites_string_literals(self):
+        """AST-level canonicalization keeps `'count(*)'` and `'count_star()'` literals distinct."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            "SELECT c FROM ("
+            "  SELECT concat('count(*)', id) FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT concat('count_star()', id), email FROM users"
+            ") z(a, b, c)"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        sql_ab = (
+            "SELECT a, b FROM ("
+            "  SELECT concat('count(*)', id) FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT concat('count_star()', id), email FROM users"
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql_ab, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r15_finding3_duckdb_decimal_paren_cast_and_window_count_names(self):
+        """DuckDB DECIMAL(10,2), parenthesized CAST, and windowed count() OVER () merge cleanly."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "CAST(id AS DECIMAL(10,2))" '
+                "  UNION ALL BY NAME "
+                "  SELECT id::DECIMAL(10,2), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "CAST(id AS INTEGER)" '
+                "  UNION ALL BY NAME "
+                "  SELECT (id)::int, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "count() OVER ()" '
+                "  UNION ALL BY NAME "
+                "  SELECT count(*) OVER (), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "count() FILTER (WHERE (id > 0)) OVER ()" '
+                "  UNION ALL BY NAME "
+                "  SELECT count(*) FILTER (WHERE id > 0) OVER (), email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r15_finding4_exclude_unnamed_wildcard_slot_preserves_shifted_lineage(self):
+        """`SELECT * EXCLUDE(k)` over an unnamed leading wildcard slot marks later slots shifted."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            "WITH q AS ("
+            "  SELECT t.*, email FROM t CROSS JOIN users "
+            "  UNION ALL SELECT id, name FROM users"
+            ") "
+            "SELECT a FROM (SELECT * EXCLUDE(k) FROM q) d(a)"
+        )
+        assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["a"], [["canary"], ["alice"]], None, a_red, pii_redact)
+        assert red_rows == [["[REDACTED]"], ["[REDACTED]"]]
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["a"], [["canary"], ["alice"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[0][0]).startswith("sha256:")
+
+        # Named leading column before the unnamed wildcard slot stays unrestricted
+        sql_safe = (
+            "WITH q AS ("
+            "  SELECT id, t.*, email FROM t CROSS JOIN users "
+            "  UNION ALL SELECT id, id, name FROM users"
+            ") "
+            "SELECT a FROM (SELECT * EXCLUDE(k) FROM q) d(a, b)"
+        )
+        assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []

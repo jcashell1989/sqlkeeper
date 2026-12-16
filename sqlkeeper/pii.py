@@ -1055,16 +1055,21 @@ def _strip_identifier_quotes(node: exp.Expression) -> exp.Expression:
 _DUCKDB_CAST_TYPE_ALIASES: dict[str, str] = {
     "int": "INTEGER",
     "int4": "INTEGER",
+    "int32": "INTEGER",
     "signed": "INTEGER",
     "int1": "TINYINT",
     "int2": "SMALLINT",
+    "int16": "SMALLINT",
     "short": "SMALLINT",
     "int8": "BIGINT",
+    "int64": "BIGINT",
     "long": "BIGINT",
-    "uint1": "UTINYINT",
-    "uint2": "USMALLINT",
-    "uint4": "UINTEGER",
-    "uint8": "UBIGINT",
+    "int128": "HUGEINT",
+    "uint8": "UTINYINT",
+    "uint16": "USMALLINT",
+    "uint32": "UINTEGER",
+    "uint64": "UBIGINT",
+    "uint128": "UHUGEINT",
     "bool": "BOOLEAN",
     "logical": "BOOLEAN",
     "text": "VARCHAR",
@@ -1085,12 +1090,86 @@ _DUCKDB_CAST_AS_TYPE_RE = re.compile(
     r"(\bAS\s+)([a-zA-Z_][a-zA-Z0-9_]*)(\s*(?:\(|[\)\s,]|$))",
     flags=re.IGNORECASE,
 )
-_DUCKDB_COUNT_STAR_RE = re.compile(r"\bcount\s*\(\s*\*?\s*\)", flags=re.IGNORECASE)
+_DUCKDB_DECIMAL_SPACE_RE = re.compile(
+    r"(\bDECIMAL\s*\(\s*\d+\s*),\s+(\d+\s*\))",
+    flags=re.IGNORECASE,
+)
+_DUCKDB_FILTER_SPACE_RE = re.compile(r"\bFILTER\s*\(", flags=re.IGNORECASE)
+
+
+def _split_sql_quoted_segments(sql: str) -> list[tuple[bool, str]]:
+    """Split ``sql`` into ``(is_quoted, text)`` segments so rewrites never touch string literals."""
+    segments: list[tuple[bool, str]] = []
+    buf: list[str] = []
+    quote_char: str | None = None
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if quote_char is not None:
+            buf.append(ch)
+            if ch == quote_char:
+                if i + 1 < n and sql[i + 1] == quote_char:
+                    buf.append(sql[i + 1])
+                    i += 2
+                    continue
+                segments.append((True, "".join(buf)))
+                buf = []
+                quote_char = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            if buf:
+                segments.append((False, "".join(buf)))
+                buf = []
+            quote_char = ch
+            buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        segments.append((quote_char is not None, "".join(buf)))
+    return segments
+
+
+def _canonicalize_duckdb_ast(node: exp.Expression) -> exp.Expression:
+    """Return an AST copy rewritten for DuckDB canonical unaliased expression naming.
+
+    - Rewrites ``COUNT(*)`` / ``COUNT()`` to ``count_star()`` outside window functions and
+      to ``COUNT()`` inside ``OVER (...)`` windows, without ever touching string literals.
+    - Unwraps redundant parentheses around columns/literals/calls/casts inside ``CAST`` /
+      ``TRY_CAST`` (e.g. ``(id)::int`` -> ``CAST(id AS INT)``).
+    """
+    cloned = node.copy()
+
+    def _transform(cur: exp.Expression) -> exp.Expression:
+        if isinstance(cur, exp.Paren):
+            inner = cur.this
+            while isinstance(inner, exp.Paren) and inner.this is not None:
+                inner = inner.this
+            if isinstance(
+                inner,
+                (exp.Column, exp.Literal, exp.Cast, exp.TryCast, exp.Func, exp.Anonymous),
+            ):
+                return inner
+        if isinstance(cur, exp.Count) and (cur.this is None or isinstance(cur.this, exp.Star)):
+            parent = cur.parent
+            in_window = isinstance(parent, exp.Window) or (
+                isinstance(parent, exp.Filter) and isinstance(parent.parent, exp.Window)
+            )
+            if in_window:
+                return exp.Count()
+            return exp.Anonymous(this="count_star", expressions=[])
+        if isinstance(cur, exp.Binary) and not isinstance(cur.parent, exp.Paren):
+            return exp.Paren(this=cur)
+        return cur
+
+    return cloned.transform(_transform, copy=False)
 
 
 def _canonicalize_duckdb_expr_name(form: str) -> str:
-    """Normalize SQLGlot expression SQL to DuckDB's canonical unaliased column name."""
-    out = _DUCKDB_COUNT_STAR_RE.sub("count_star()", form)
+    """Normalize unquoted SQL segments to DuckDB's canonical CAST/DECIMAL/FILTER formatting."""
 
     def _replace_cast_type(match: re.Match[str]) -> str:
         prefix, type_name, suffix = match.group(1), match.group(2), match.group(3)
@@ -1099,7 +1178,16 @@ def _canonicalize_duckdb_expr_name(form: str) -> str:
             return match.group(0)
         return f"{prefix}{canonical}{suffix}"
 
-    return _DUCKDB_CAST_AS_TYPE_RE.sub(_replace_cast_type, out)
+    rebuilt: list[str] = []
+    for is_quoted, seg in _split_sql_quoted_segments(form):
+        if is_quoted:
+            rebuilt.append(seg)
+            continue
+        out = _DUCKDB_CAST_AS_TYPE_RE.sub(_replace_cast_type, seg)
+        out = _DUCKDB_DECIMAL_SPACE_RE.sub(r"\1,\2", out)
+        out = _DUCKDB_FILTER_SPACE_RE.sub("FILTER (", out)
+        rebuilt.append(out)
+    return "".join(rebuilt)
 
 
 def _unaliased_expr_name_groups(
@@ -1146,6 +1234,7 @@ def _unaliased_expr_name_groups(
         render_nodes: list[exp.Expression] = [node]
         if any(getattr(ident, "quoted", False) for ident in node.find_all(exp.Identifier)):
             render_nodes.append(_strip_identifier_quotes(node))
+        duckdb_ast_nodes = [_canonicalize_duckdb_ast(rn) for rn in render_nodes]
 
         for rnode in render_nodes:
             if dialect:
@@ -1169,12 +1258,25 @@ def _unaliased_expr_name_groups(
                 base_form = form
             expanded_forms.append(base_form)
 
-            # DuckDB canonicalizes type aliases in CAST(... AS <type>) and names COUNT(*)
-            # as `count_star()`. Include the DuckDB-canonicalized spelling as a primary form
-            # so UNION BY NAME and quoted references align with DuckDB runtime column names.
             duckdb_form = _canonicalize_duckdb_expr_name(base_form)
             if duckdb_form.lower() != base_form.lower():
                 expanded_forms.append(duckdb_form)
+
+        for dnode in duckdb_ast_nodes:
+            d_raw: list[str] = []
+            if dialect:
+                try:
+                    d_raw.append(dnode.sql(dialect=dialect))
+                except Exception:
+                    pass
+            try:
+                d_raw.append(dnode.sql())
+            except Exception:
+                pass
+            for form in d_raw:
+                duckdb_form = _canonicalize_duckdb_expr_name(form)
+                if duckdb_form:
+                    expanded_forms.append(duckdb_form)
 
         for form in expanded_forms:
             _add_primary(form)
@@ -2022,6 +2124,10 @@ class _PiiAnalyzer:
                         out_name = child_slot.output_name
                         if out_name and out_name in source_excluded:
                             continue
+                        if out_name is None and source_excluded:
+                            # EXCLUDE/REPLACE may remove an unnamed/generated column at
+                            # runtime, shifting all subsequent positional slots.
+                            has_unknown_wc = True
                         new_name = source_rename.get(out_name, out_name) if out_name else None
                         new_display = (
                             new_name
@@ -2039,7 +2145,11 @@ class _PiiAnalyzer:
                                 direct_origins=list(child_slot.direct_origins),
                                 wildcard_origins=list(child_slot.wildcard_origins),
                                 is_wildcard=False,
-                                fixed_width=(not collapse_join_columns) and child_slot.fixed_width,
+                                fixed_width=(
+                                    (not collapse_join_columns)
+                                    and child_slot.fixed_width
+                                    and not (out_name is None and source_excluded)
+                                ),
                                 generated_names=child_slot.generated_names,
                                 quoted=(
                                     False
@@ -2072,6 +2182,11 @@ class _PiiAnalyzer:
                         covered_names.update(child_slot.generated_names)
                         if out_name and out_name in source_excluded:
                             continue
+                        if out_name is None and source_excluded:
+                            # An unnamed slot (e.g. from an earlier wildcard in a positional
+                            # UNION) may be removed by `EXCLUDE (col)` at runtime, shifting
+                            # all following slots left.
+                            has_unknown_wc = True
                         new_name = source_rename.get(out_name, out_name) if out_name else None
                         new_display = (
                             new_name
@@ -2087,7 +2202,10 @@ class _PiiAnalyzer:
                                 direct_origins=list(child_slot.direct_origins),
                                 wildcard_origins=list(child_slot.wildcard_origins),
                                 is_wildcard=False,
-                                fixed_width=not collapse_join_columns,
+                                fixed_width=(
+                                    (not collapse_join_columns)
+                                    and not (out_name is None and source_excluded)
+                                ),
                                 generated_names=child_slot.generated_names,
                                 quoted=(
                                     False
@@ -2681,6 +2799,7 @@ class _PiiAnalyzer:
                     "by_explicit",
                     "by_explicit_unquoted",
                     "by_unaliased",
+                    "by_unaliased_exact",
                     "by_unaliased_unquoted",
                     "local_taints_all",
                 )
@@ -2689,7 +2808,8 @@ class _PiiAnalyzer:
                     self.built: list[_OutputSlot] = []
                     self.by_explicit: dict[str, int] = {}
                     self.by_explicit_unquoted: dict[str, list[int]] = {}
-                    self.by_unaliased: dict[str, int] = {}
+                    self.by_unaliased_exact: dict[str, int] = {}
+                    self.by_unaliased: dict[str, list[int]] = {}
                     self.by_unaliased_unquoted: dict[str, list[int]] = {}
                     self.local_taints_all: bool = False
 
@@ -2700,7 +2820,8 @@ class _PiiAnalyzer:
                     copy.by_explicit_unquoted = {
                         k: list(v) for k, v in self.by_explicit_unquoted.items()
                     }
-                    copy.by_unaliased = dict(self.by_unaliased)
+                    copy.by_unaliased_exact = dict(self.by_unaliased_exact)
+                    copy.by_unaliased = {k: list(v) for k, v in self.by_unaliased.items()}
                     copy.by_unaliased_unquoted = {
                         k: list(v) for k, v in self.by_unaliased_unquoted.items()
                     }
@@ -2736,8 +2857,11 @@ class _PiiAnalyzer:
                             _unquote_expr_name(slot.output_name),
                             target_ord,
                         )
-                    for form in _exact_unaliased_forms(slot):
-                        self.by_unaliased.setdefault(form, target_ord)
+                    un_forms = _exact_unaliased_forms(slot)
+                    if un_forms:
+                        self.by_unaliased_exact.setdefault(un_forms[0], target_ord)
+                    for form in un_forms:
+                        _register_ord(self.by_unaliased, form, target_ord)
                     for uform in _unquoted_unaliased_forms(slot):
                         _register_ord(self.by_unaliased_unquoted, uform, target_ord)
 
@@ -2764,8 +2888,11 @@ class _PiiAnalyzer:
                             _unquote_expr_name(slot.output_name),
                             new_ord,
                         )
-                    for form in _exact_unaliased_forms(slot):
-                        self.by_unaliased.setdefault(form, new_ord)
+                    un_forms = _exact_unaliased_forms(slot)
+                    if un_forms:
+                        self.by_unaliased_exact.setdefault(un_forms[0], new_ord)
+                    for form in un_forms:
+                        _register_ord(self.by_unaliased, form, new_ord)
                     for uform in _unquoted_unaliased_forms(slot):
                         _register_ord(self.by_unaliased_unquoted, uform, new_ord)
                     if (
@@ -2786,7 +2913,7 @@ class _PiiAnalyzer:
                         _layout_signature(st.built),
                         st.local_taints_all,
                         tuple(sorted(st.by_explicit.items())),
-                        tuple(sorted(st.by_unaliased.items())),
+                        tuple(sorted(st.by_unaliased_exact.items())),
                     )
                     if key not in seen_keys:
                         seen_keys.add(key)
@@ -2829,9 +2956,9 @@ class _PiiAnalyzer:
                                         next_slot_states.append(st)
                                         continue
                                     cand_ords: list[int] = []
-                                    un_ord = st.by_unaliased.get(slot.output_name)
-                                    if un_ord is not None:
-                                        cand_ords.append(un_ord)
+                                    for cand in st.by_unaliased.get(slot.output_name, []):
+                                        if cand not in cand_ords:
+                                            cand_ords.append(cand)
                                     for cand in st.by_unaliased_unquoted.get(
                                         _unquote_expr_name(slot.output_name), []
                                     ):
@@ -2849,18 +2976,20 @@ class _PiiAnalyzer:
                                         next_slot_states.append(st)
                                 elif slot.primary_generated_names:
                                     un_forms = _exact_unaliased_forms(slot)
-                                    exact_un_ord: int | None = None
-                                    for form in un_forms:
-                                        hit = st.by_unaliased.get(form)
-                                        if hit is not None:
-                                            exact_un_ord = hit
-                                            break
+                                    exact_un_ord: int | None = (
+                                        st.by_unaliased_exact.get(un_forms[0])
+                                        if un_forms
+                                        else None
+                                    )
                                     if exact_un_ord is not None:
                                         st.merge_into(exact_un_ord, slot)
                                         next_slot_states.append(st)
                                         continue
                                     cand_ords = []
                                     for form in un_forms:
+                                        for cand in st.by_unaliased.get(form, []):
+                                            if cand not in cand_ords:
+                                                cand_ords.append(cand)
                                         exp_ord = st.by_explicit.get(form)
                                         if exp_ord is not None and exp_ord not in cand_ords:
                                             cand_ords.append(exp_ord)
