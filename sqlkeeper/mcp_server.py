@@ -31,7 +31,8 @@ from sqlkeeper.backends.mcp_proxy import (
 )
 from sqlkeeper.config import Config, load_config
 from sqlkeeper.executor import check_query, execute_query
-from sqlkeeper.knowledge.store import EntryType, KnowledgeStore
+from sqlkeeper.knowledge.backend import create_knowledge_backend
+from sqlkeeper.knowledge.store import EntryType
 from sqlkeeper.knowledge.validator import validate_all_async, write_report
 from sqlkeeper.validator import normalize_table_name, table_matches
 
@@ -89,7 +90,7 @@ def create_server(
             list_tables_tool=cfg.backend.list_tables_tool,
             resolution_source="configured via backend.query_tool",
         )
-    store = KnowledgeStore(cfg.knowledge_dir)
+    store = create_knowledge_backend(cfg)
 
     state: dict[str, Any] = {
         "backend": backend,

@@ -14,7 +14,7 @@ from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from sqlkeeper.config import Config, infer_dialect_from_dsn, load_config
-from sqlkeeper.knowledge.store import KnowledgeStore
+from sqlkeeper.knowledge.backend import create_knowledge_backend
 
 console = Console()
 
@@ -286,14 +286,17 @@ def check(ctx, sql, limit, strict, as_json):
     from sqlkeeper.executor import check_query, is_blocking_violation
 
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-    result = check_query(
-        sql,
-        config,
-        limit=limit,
-        knowledge_tables=store.get_known_tables(),
-        table_rules=store.get_table_rules(),
-    )
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        result = check_query(
+            sql,
+            config,
+            limit=limit,
+            knowledge_tables=store.get_known_tables(),
+            table_rules=store.get_table_rules(),
+        )
+    finally:
+        store.close()
 
     warnings = result.assumptions.warnings if result.assumptions else []
     unknowns = result.assumptions.unknowns if result.assumptions else []
@@ -385,14 +388,16 @@ def knowledge():
 def knowledge_list(ctx, staged):
     """List knowledge entries."""
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-
-    if staged:
-        entries = store.list_staged()
-        title = "Staged Knowledge Entries"
-    else:
-        entries = store.get()
-        title = "Knowledge Entries"
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        if staged:
+            entries = store.list_staged()
+            title = "Staged Knowledge Entries"
+        else:
+            entries = store.get()
+            title = "Knowledge Entries"
+    finally:
+        store.close()
 
     if not entries:
         console.print(f"[dim]No {title.lower()} found.[/dim]")
@@ -419,28 +424,30 @@ def knowledge_list(ctx, staged):
 def knowledge_approve(ctx, file, approve_all):
     """Approve staged knowledge entries."""
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-
-    if approve_all:
-        destinations = store.approve_all()
-        if not destinations:
-            console.print("[dim]No staged entries to approve.[/dim]")
-            return
-        for dest in destinations:
-            console.print(f"[green]Approved![/green] {dest}")
-        console.print(f"\n[bold]{len(destinations)}[/bold] entries approved.")
-        return
-
-    if not file:
-        console.print("[red]Provide a filename or use --all[/red]")
-        raise SystemExit(1)
-
+    store = create_knowledge_backend(config)
     try:
-        dest = store.approve(file)
-        console.print(f"[green]Approved![/green] Moved to {dest}")
-    except (FileNotFoundError, ValueError) as exc:
-        console.print(f"[red]{exc}[/red]")
-        raise SystemExit(1)
+        if approve_all:
+            destinations = store.approve_all()
+            if not destinations:
+                console.print("[dim]No staged entries to approve.[/dim]")
+                return
+            for dest in destinations:
+                console.print(f"[green]Approved![/green] {dest}")
+            console.print(f"\n[bold]{len(destinations)}[/bold] entries approved.")
+            return
+
+        if not file:
+            console.print("[red]Provide a filename or use --all[/red]")
+            raise SystemExit(1)
+
+        try:
+            dest = store.approve(file)
+            console.print(f"[green]Approved![/green] Moved to {dest}")
+        except (FileNotFoundError, ValueError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise SystemExit(1)
+    finally:
+        store.close()
 
 
 @knowledge.command("reject")
@@ -449,12 +456,14 @@ def knowledge_approve(ctx, file, approve_all):
 def knowledge_reject(ctx, file):
     """Reject a staged knowledge entry."""
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
+    store = create_knowledge_backend(config)
     try:
         store.reject(file)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise SystemExit(1)
+    finally:
+        store.close()
     console.print("[yellow]Rejected and removed.[/yellow]")
 
 
@@ -479,7 +488,7 @@ def knowledge_validate(ctx, domain, offline, fail_on_issues):
     from sqlkeeper.knowledge.validator import validate_all_async, write_report
 
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
+    store = create_knowledge_backend(config)
     backend = None if offline else create_backend(config)
 
     async def _run():
@@ -498,7 +507,10 @@ def knowledge_validate(ctx, domain, offline, fail_on_issues):
             dialect=config.dialect or None,
         )
 
-    report = asyncio.run(_run())
+    try:
+        report = asyncio.run(_run())
+    finally:
+        store.close()
     report_path = write_report(report, config.knowledge_dir)
 
     mode = "offline" if backend is None else "live"
@@ -682,9 +694,9 @@ def knowledge_seed(
     console.print(f"\nKnowledge base: {config.knowledge_dir}")
 
 
-def _build_atproto_backend(config: Config):
+def _build_atproto_backend(config: Config, *, create_dirs: bool = False):
     """Build an AtprotoKnowledgeBackend from CLI config or exit with guidance."""
-    from sqlkeeper.knowledge.atproto import AtprotoKnowledgeBackend
+    from sqlkeeper.knowledge.atproto import AtprotoError, AtprotoKnowledgeBackend
 
     if not config.atproto.is_configured:
         console.print(
@@ -694,7 +706,15 @@ def _build_atproto_backend(config: Config):
             "SQLKEEPER_ATPROTO_ALLOWED_DIDS) in your environment."
         )
         raise SystemExit(1)
-    return AtprotoKnowledgeBackend(config.knowledge_dir, config.atproto)
+    try:
+        return AtprotoKnowledgeBackend(
+            config.knowledge_dir,
+            config.atproto,
+            create_dirs=create_dirs,
+        )
+    except (AtprotoError, ValueError) as exc:
+        console.print(f"[red]ATProto backend error:[/red] {rich_escape(str(exc))}", soft_wrap=True)
+        raise SystemExit(1) from exc
 
 
 def _render_sync_report(report, *, as_json: bool) -> None:
@@ -961,12 +981,15 @@ def discover(ctx, question):
     from sqlkeeper.schema import discover_tables
 
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-    knowledge_hits = [
-        TableInfo(name=tbl)
-        for entry in store.search(question)[:5]
-        for tbl in entry.tables
-    ]
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        knowledge_hits = [
+            TableInfo(name=tbl)
+            for entry in store.search(question)[:5]
+            for tbl in entry.tables
+        ]
+    finally:
+        store.close()
 
     backend = create_backend(config)
     if backend is None:
@@ -1013,7 +1036,12 @@ def query(ctx, sql, limit):
         )
         raise SystemExit(1)
 
-    store = KnowledgeStore(config.knowledge_dir)
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        known_tables = store.get_known_tables()
+        table_rules = store.get_table_rules()
+    finally:
+        store.close()
 
     async def _run():
         async with backend:
@@ -1022,8 +1050,8 @@ def query(ctx, sql, limit):
                 sql,
                 config,
                 limit=limit,
-                knowledge_tables=store.get_known_tables(),
-                table_rules=store.get_table_rules(),
+                knowledge_tables=known_tables,
+                table_rules=table_rules,
             )
 
     result = asyncio.run(_run())
@@ -1066,9 +1094,11 @@ def query(ctx, sql, limit):
 def get_knowledge(ctx, topic):
     """Search the knowledge base for a topic."""
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-
-    results = store.search(topic)
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        results = store.search(topic)
+    finally:
+        store.close()
     if not results:
         console.print(f"[dim]No knowledge found for topic: '{topic}'[/dim]")
         return

@@ -404,8 +404,8 @@ class Config:
 
     @property
     def effective_knowledge_backend(self) -> str:
-        """Return 'atproto' when ATProto sync backend is opted in, else 'local'."""
-        if self.knowledge_backend == "atproto" or self.atproto.enabled:
+        """Return 'atproto' when ATProto sync backend is opted in and enabled, else 'local'."""
+        if self.atproto.enabled:
             return "atproto"
         return "local"
 
@@ -750,9 +750,10 @@ def load_config(config_path: str | None = None) -> Config:
 
     if atproto_data:
         if atproto_data.get("enabled") is None:
+            explicit_kb = str(data.get("knowledge_backend", "")).strip().lower()
             atproto_data["enabled"] = bool(
-                str(data.get("knowledge_backend", "")).strip().lower() == "atproto"
-                or atproto_data.get("pds_url")
+                explicit_kb == "atproto"
+                or (explicit_kb != "local" and atproto_data.get("pds_url"))
             )
         data["atproto"] = AtprotoKnowledgeConfig.from_dict(atproto_data)
         if data["atproto"].enabled and "knowledge_backend" not in data:

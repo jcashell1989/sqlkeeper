@@ -15,10 +15,12 @@ from sqlkeeper.knowledge.backend import (
     KnowledgeBackend,
     KnowledgeScope,
     LocalMarkdownBackend,
+    RemoteReadPolicy,
     SyncableKnowledgeBackend,
     SyncItem,
     SyncReport,
     create_knowledge_backend,
+    remote_policy_from_config,
 )
 from sqlkeeper.knowledge.store import KnowledgeEntry, KnowledgeStore
 
@@ -37,8 +39,10 @@ __all__ = [
     "LocalMarkdownBackend",
     "PublicDraftPublishError",
     "PublicPublishConfirmationRequired",
+    "RemoteReadPolicy",
     "SyncItem",
     "SyncReport",
     "SyncableKnowledgeBackend",
     "create_knowledge_backend",
+    "remote_policy_from_config",
 ]

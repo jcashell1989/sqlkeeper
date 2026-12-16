@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import re
 import sqlite3
 import threading
@@ -88,6 +89,47 @@ def _ensure_within(path: Path, base: Path) -> Path:
             f"Path '{path}' escapes allowed directory '{base}'"
         )
     return target_resolved
+
+
+def _assert_no_symlink_path(path: Path, *, label: str = "knowledge path") -> None:
+    """Reject symlinks on ``path`` or any un-collapsed non-system path component."""
+    raw = os.path.expanduser(str(path))
+    if not raw:
+        return
+    if os.path.isabs(raw):
+        p = Path(raw)
+        cur = Path(p.anchor)
+        segments = p.parts[1:]
+    else:
+        cur = Path.cwd()
+        for anc in reversed((cur, *cur.parents)):
+            if len(anc.parts) > 2 and anc.is_symlink():
+                raise ValueError(f"Refusing to access symlinked {label}: {anc}")
+        segments = Path(raw).parts
+
+    for idx, part in enumerate(segments):
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        is_final = idx == len(segments) - 1
+        if part != ".." and (len(cur.parts) > 2 or is_final) and cur.is_symlink():
+            raise ValueError(f"Refusing to access symlinked {label}: {cur}")
+
+
+def _assert_no_symlink_inside(path: Path, *, root: Path, label: str = "knowledge store") -> None:
+    """Reject symlinks on ``root`` or any component from ``root`` down to ``path``."""
+    if root.is_symlink():
+        raise ValueError(f"Refusing to access symlinked {label}: {root}")
+    base = root.resolve()
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        rel = path.relative_to(base)
+    current = base
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Refusing to follow symlink inside {label}: {current}")
 
 
 def _unique_filepath(directory: Path, stem: str, suffix: str = ".md") -> Path:
@@ -420,15 +462,61 @@ class KnowledgeEntry:
         return "_staging" in Path(self.filepath).parts
 
 
+@dataclass(frozen=True)
+class RemoteReadPolicy:
+    """Controls which cached entries under ``remotes/`` are visible on offline reads."""
+
+    enabled: bool = False
+    allowed_dids: frozenset[str] = frozenset()
+    space: str | None = None
+    collection: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "enabled", bool(self.enabled))
+        object.__setattr__(
+            self,
+            "allowed_dids",
+            frozenset(str(d).strip() for d in self.allowed_dids if str(d).strip()),
+        )
+        cleaned_space = self.space.strip() if isinstance(self.space, str) and self.space.strip() else None
+        object.__setattr__(self, "space", cleaned_space)
+        cleaned_col = (
+            self.collection.strip()
+            if isinstance(self.collection, str) and self.collection.strip()
+            else None
+        )
+        object.__setattr__(self, "collection", cleaned_col)
+
+
+def _parse_remote_at_uri(uri: str) -> tuple[str, str, str] | None:
+    if not isinstance(uri, str) or not uri.startswith("at://"):
+        return None
+    parts = uri[len("at://") :].split("/")
+    if len(parts) != 3 or not all(parts):
+        return None
+    return parts[0], parts[1], parts[2]
+
+
 class KnowledgeStore:
     """Manages the git-backed knowledge directory (default local markdown backend)."""
 
-    def __init__(self, knowledge_dir: str, *, scope: KnowledgeScope | None = None):
-        self.root = Path(knowledge_dir).resolve()
+    def __init__(
+        self,
+        knowledge_dir: str,
+        *,
+        scope: KnowledgeScope | None = None,
+        remote_policy: RemoteReadPolicy | None = None,
+        create_dirs: bool = True,
+    ):
+        self._raw_root = Path(knowledge_dir).expanduser()
+        _assert_no_symlink_path(self._raw_root, label="knowledge_dir")
+        self.root = self._raw_root.resolve()
         self._scope = scope or KnowledgeScope(
             authority="local", space=None, visibility="private"
         )
-        self._ensure_dirs()
+        self._remote_policy = remote_policy or RemoteReadPolicy(enabled=False)
+        if create_dirs:
+            self._ensure_dirs()
         self._fts_lock = threading.RLock()
         self._fts_conn: sqlite3.Connection | None = sqlite3.connect(
             ":memory:", check_same_thread=False
@@ -441,6 +529,44 @@ class KnowledgeStore:
     @property
     def scope(self) -> KnowledgeScope:
         return self._scope
+
+    @property
+    def remote_policy(self) -> RemoteReadPolicy:
+        return self._remote_policy
+
+    def _assert_safe_read_dirs(self) -> None:
+        """Reject symlinks on knowledge_dir, domains/, and active remotes/ before reading."""
+        _assert_no_symlink_path(self._raw_root, label="knowledge_dir")
+        if self.domains_dir.is_symlink():
+            raise ValueError(f"Refusing to access symlinked domains directory: {self.domains_dir}")
+        remotes_dir = self.root / "remotes"
+        if self._remote_policy.enabled and remotes_dir.is_symlink():
+            raise ValueError(f"Refusing to access symlinked remotes directory: {remotes_dir}")
+
+    def _is_remote_path(self, rel_parts: tuple[str, ...]) -> bool:
+        return len(rel_parts) >= 2 and rel_parts[0] == "remotes"
+
+    def _is_allowed_remote_entry(self, entry: KnowledgeEntry) -> bool:
+        """Return True if a cached entry under ``remotes/`` matches the active RemoteReadPolicy."""
+        if not self._remote_policy.enabled:
+            return False
+        if entry.status == "staged" or entry.is_staged:
+            return False
+        entry_did = entry.authority
+        if not entry_did or not entry_did.startswith("did:"):
+            return False
+        if entry.at_uri:
+            parsed = _parse_remote_at_uri(entry.at_uri)
+            if parsed is None:
+                return False
+            uri_did, uri_collection, _ = parsed
+            if uri_did != entry_did:
+                return False
+            if self._remote_policy.collection and uri_collection != self._remote_policy.collection:
+                return False
+        if self._remote_policy.allowed_dids and entry_did not in self._remote_policy.allowed_dids:
+            return False
+        return self._remote_policy.space is None or entry.space == self._remote_policy.space
 
     def _init_fts_schema(self) -> None:
         with self._fts_lock:
@@ -534,29 +660,38 @@ class KnowledgeStore:
     def _sync_fts_index(self) -> None:
         """Synchronize the in-memory FTS5 index with active markdown files on disk."""
         with self._fts_lock:
+            self._assert_safe_read_dirs()
             conn = self._ensure_fts_conn()
             disk_fingerprints: dict[str, tuple[int, int, int, int]] = {}
+            is_remote_by_path: dict[str, bool] = {}
 
-            for md_file in sorted(self.root.rglob("*.md")):
-                try:
-                    resolved = _ensure_within(md_file, self.root)
-                    rel_parts = resolved.relative_to(self.root).parts
-                except ValueError:
-                    continue
-                dir_names = rel_parts[:-1]
-                # Skip _staging/, _validation/, and any other reserved _-prefixed directories
-                if any(part.startswith("_") for part in dir_names):
-                    continue
-                try:
-                    st = resolved.stat()
-                except OSError:
-                    continue
-                disk_fingerprints[str(resolved)] = (
-                    st.st_mtime_ns,
-                    st.st_ctime_ns,
-                    st.st_size,
-                    st.st_ino,
-                )
+            if self.root.exists():
+                for md_file in sorted(self.root.rglob("*.md")):
+                    try:
+                        _assert_no_symlink_inside(md_file, root=self.root)
+                        resolved = _ensure_within(md_file, self.root)
+                        rel_parts = resolved.relative_to(self.root).parts
+                    except ValueError:
+                        continue
+                    dir_names = rel_parts[:-1]
+                    # Skip _staging/, _validation/, and any other reserved _-prefixed directories
+                    if any(part.startswith("_") for part in dir_names):
+                        continue
+                    is_remote = self._is_remote_path(rel_parts)
+                    if is_remote and not self._remote_policy.enabled:
+                        continue
+                    try:
+                        st = resolved.stat()
+                    except OSError:
+                        continue
+                    key = str(resolved)
+                    disk_fingerprints[key] = (
+                        st.st_mtime_ns,
+                        st.st_ctime_ns,
+                        st.st_size,
+                        st.st_ino,
+                    )
+                    is_remote_by_path[key] = is_remote
 
             dirty = False
             tracked_paths = (
@@ -584,7 +719,11 @@ class KnowledgeStore:
                     self._indexed_files.pop(path, None)
                     continue
 
-                if entry.status == "active" and not entry.is_staged:
+                allowed_entry = (
+                    not is_remote_by_path.get(path, False)
+                    or self._is_allowed_remote_entry(entry)
+                )
+                if allowed_entry and entry.status == "active" and not entry.is_staged:
                     cursor = conn.execute(
                         "INSERT INTO knowledge_fts "
                         "(filepath, tables, aliases, title, domain, columns, body) "
@@ -612,8 +751,12 @@ class KnowledgeStore:
                 conn.commit()
 
     def _ensure_dirs(self) -> None:
+        _assert_no_symlink_path(self._raw_root, label="knowledge_dir")
         for subdir in ("_staging", "_validation", "domains"):
-            (self.root / subdir).mkdir(parents=True, exist_ok=True)
+            sub_path = self.root / subdir
+            if sub_path.is_symlink():
+                raise ValueError(f"Refusing to access symlinked {subdir} directory: {sub_path}")
+            sub_path.mkdir(parents=True, exist_ok=True)
 
     @property
     def staging_dir(self) -> Path:
@@ -764,6 +907,9 @@ class KnowledgeStore:
         )
         timestamp = date.today().isoformat()
 
+        _assert_no_symlink_path(self._raw_root, label="knowledge_dir")
+        if self.domains_dir.is_symlink():
+            raise ValueError(f"Refusing to access symlinked domains directory: {self.domains_dir}")
         domain_dir = _ensure_within(self.domains_dir / safe_domain, self.domains_dir)
         domain_dir.mkdir(parents=True, exist_ok=True)
         filepath = _ensure_within(_unique_filepath(domain_dir, f"{timestamp}_{slug}"), domain_dir)
@@ -814,6 +960,9 @@ class KnowledgeStore:
         )
         timestamp = date.today().isoformat()
 
+        _assert_no_symlink_path(self._raw_root, label="knowledge_dir")
+        if self.staging_dir.is_symlink():
+            raise ValueError(f"Refusing to access symlinked _staging directory: {self.staging_dir}")
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         filepath = _ensure_within(
             _unique_filepath(self.staging_dir, f"{timestamp}_{slug}"),
@@ -860,6 +1009,9 @@ class KnowledgeStore:
         safe_domain = _sanitize_domain(entry.domain or "general")
         valid_type = _validate_entry_type(entry.entry_type or "term_mapping")
 
+        _assert_no_symlink_path(self._raw_root, label="knowledge_dir")
+        if self.domains_dir.is_symlink():
+            raise ValueError(f"Refusing to access symlinked domains directory: {self.domains_dir}")
         domain_dir = _ensure_within(self.domains_dir / safe_domain, self.domains_dir)
         domain_dir.mkdir(parents=True, exist_ok=True)
         dest = _ensure_within(_unique_filepath(domain_dir, path.stem, path.suffix), domain_dir)
@@ -950,11 +1102,15 @@ class KnowledgeStore:
 
     def list_staged(self) -> list[KnowledgeEntry]:
         """List all entries in _staging/."""
+        _assert_no_symlink_path(self._raw_root, label="knowledge_dir")
+        if self.staging_dir.is_symlink():
+            raise ValueError(f"Refusing to access symlinked _staging directory: {self.staging_dir}")
         entries = []
         if not self.staging_dir.exists():
             return entries
         for f in sorted(self.staging_dir.glob("*.md")):
             try:
+                _assert_no_symlink_inside(f, root=self.root)
                 _ensure_within(f, self.staging_dir)
                 entries.append(_parse_md(str(f)))
             except Exception:
@@ -971,9 +1127,13 @@ class KnowledgeStore:
 
     def _all_entries(self) -> list[KnowledgeEntry]:
         """Load all knowledge entries inside self.root (skipping _validation/ etc.)."""
+        self._assert_safe_read_dirs()
+        if not self.root.exists():
+            return []
         entries = []
         for md_file in sorted(self.root.rglob("*.md")):
             try:
+                _assert_no_symlink_inside(md_file, root=self.root)
                 resolved = _ensure_within(md_file, self.root)
                 rel_parts = resolved.relative_to(self.root).parts
             except ValueError:
@@ -981,10 +1141,16 @@ class KnowledgeStore:
             dir_names = rel_parts[:-1]
             if any(part.startswith("_") and part != "_staging" for part in dir_names):
                 continue
+            is_remote = self._is_remote_path(rel_parts)
+            if is_remote and not self._remote_policy.enabled:
+                continue
             try:
-                entries.append(_parse_md(str(resolved)))
+                entry = _parse_md(str(resolved), strict_frontmatter=is_remote)
             except Exception:
                 continue
+            if is_remote and not self._is_allowed_remote_entry(entry):
+                continue
+            entries.append(entry)
         return entries
 
 

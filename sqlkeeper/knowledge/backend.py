@@ -11,6 +11,7 @@ from sqlkeeper.knowledge.store import (
     KnowledgeScope,
     KnowledgeStore,
     LocalMarkdownBackend,
+    RemoteReadPolicy,
 )
 
 if TYPE_CHECKING:
@@ -201,21 +202,39 @@ class SyncableKnowledgeBackend(KnowledgeBackend, Protocol):
     ) -> SyncReport: ...
 
 
+def remote_policy_from_config(config: Config) -> RemoteReadPolicy:
+    """Derive the offline ``RemoteReadPolicy`` for ``.sqlkeeper/remotes/`` from ``Config``."""
+    if not config.atproto.enabled:
+        return RemoteReadPolicy(enabled=False)
+    return RemoteReadPolicy(
+        enabled=True,
+        allowed_dids=frozenset(config.atproto.allowed_dids),
+        space=config.atproto.space or None,
+        collection=config.atproto.collection or None,
+    )
+
+
 def create_knowledge_backend(
     config: Config,
     *,
     transport: Any | None = None,
+    create_dirs: bool = True,
 ) -> KnowledgeBackend:
     """Instantiate the configured knowledge backend (default: LocalMarkdownBackend)."""
-    if config.effective_knowledge_backend == "atproto":
+    if config.effective_knowledge_backend == "atproto" and config.atproto.enabled:
         from sqlkeeper.knowledge.atproto import AtprotoKnowledgeBackend
 
         return AtprotoKnowledgeBackend(
             config.knowledge_dir,
             config.atproto,
             transport=transport,
+            create_dirs=create_dirs,
         )
-    return LocalMarkdownBackend(config.knowledge_dir)
+    return LocalMarkdownBackend(
+        config.knowledge_dir,
+        remote_policy=RemoteReadPolicy(enabled=False),
+        create_dirs=create_dirs,
+    )
 
 
 __all__ = [
@@ -224,9 +243,11 @@ __all__ = [
     "KnowledgeScope",
     "KnowledgeStore",
     "LocalMarkdownBackend",
+    "RemoteReadPolicy",
     "SyncAction",
     "SyncItem",
     "SyncReport",
     "SyncableKnowledgeBackend",
     "create_knowledge_backend",
+    "remote_policy_from_config",
 ]
