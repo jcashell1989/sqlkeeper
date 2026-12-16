@@ -4684,3 +4684,178 @@ class TestRound9ReviewRegressions:
         assert not cached_fp.exists()
         assert b2.get_table_rules() == []
         b2.close()
+
+
+class TestRound10ReviewRegressions:
+    """Regression tests for round-10 review finding on PR #48."""
+
+    def test_corrupted_manifest_filepath_cannot_delete_rule_in_another_space(self, tmp_path):
+        """Corrupting Alpha's manifest filepath to Beta's cached file must not delete Beta."""
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--alpha-rule",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Alpha Rule",
+                "tables": ["sales.alpha_orders"],
+                "partition_by": ["alpha_date"],
+                "space": "alpha",
+                "status": "active",
+                "body": "Alpha partition rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds.seed_record(
+            bob,
+            "sales--beta-rule",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Beta Rule",
+                "tables": ["sales.beta_orders"],
+                "partition_by": ["beta_date"],
+                "space": "beta",
+                "status": "active",
+                "body": "Beta partition rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+
+        kdir = tmp_path / "k_r10_cross_space"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull()
+        assert len(rep1.pulled) == 2
+        by_rkey = {item.rkey: item.filepath for item in rep1.pulled}
+        alpha_rel = by_rkey["sales--alpha-rule"]
+        beta_rel = by_rkey["sales--beta-rule"]
+        alpha_fp = b1.root / alpha_rel
+        beta_fp = b1.root / beta_rel
+        assert alpha_fp.exists() and beta_fp.exists()
+        b1.close()
+
+        # Corrupt Alpha's manifest entry to point both filepath and stale_filepaths at Beta
+        state_path = kdir / "_sync" / "atproto_state.json"
+        raw_state = json.loads(state_path.read_text())
+        for meta in raw_state["pulled"].values():
+            if meta.get("rkey") == "sales--alpha-rule":
+                meta["filepath"] = beta_rel
+                meta["stale_filepaths"] = [beta_rel]
+        state_path.write_text(json.dumps(raw_state))
+
+        # Delete Alpha remotely and run scoped pull for space="alpha" twice
+        pds.repos[(bob, LEXICON_ID)].pop("sales--alpha-rule")
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep2 = b2.pull(space="alpha")
+        assert rep2.errors == []
+        assert any("Refusing to unlink out-of-scope" in w for w in rep2.warnings)
+        # Beta's cached file and rule MUST remain intact; Alpha's real orphan MUST be cleaned
+        assert beta_fp.exists()
+        assert not alpha_fp.exists()
+        assert all(item.filepath != beta_rel for item in rep2.deleted)
+        assert any(item.filepath == alpha_rel for item in rep2.deleted)
+        rules = b2.get_table_rules()
+        assert len(rules) == 1
+        assert rules[0].table == "sales.beta_orders"
+        assert rules[0].partition_by == ["beta_date"]
+
+        # Second scoped pull stays clean and still preserves Beta
+        rep3 = b2.pull(space="alpha")
+        assert rep3.errors == []
+        assert rep3.deleted == []
+        assert beta_fp.exists()
+        assert len(b2.get_table_rules()) == 1
+        b2.close()
+
+    def test_corrupted_manifest_on_live_record_or_same_space_cannot_delete_sibling(self, tmp_path):
+        """Corrupted filepath/stale_filepaths on a live or sibling record preserves unrelated files."""
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--alpha-1",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Alpha One",
+                "tables": ["sales.a1"],
+                "partition_by": ["d1"],
+                "space": "alpha",
+                "status": "active",
+                "body": "Alpha 1 rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds.seed_record(
+            bob,
+            "sales--alpha-2",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Alpha Two",
+                "tables": ["sales.a2"],
+                "partition_by": ["d2"],
+                "space": "alpha",
+                "status": "active",
+                "body": "Alpha 2 rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+
+        kdir = tmp_path / "k_r10_sibling"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull(space="alpha")
+        by_rkey = {item.rkey: item.filepath for item in rep1.pulled}
+        a1_rel = by_rkey["sales--alpha-1"]
+        a2_rel = by_rkey["sales--alpha-2"]
+        a1_fp = b1.root / a1_rel
+        a2_fp = b1.root / a2_rel
+        b1.close()
+
+        # 1. Live record with corrupted filepath + stale_filepaths pointing to sibling in same space
+        state_path = kdir / "_sync" / "atproto_state.json"
+        raw_state = json.loads(state_path.read_text())
+        for meta in raw_state["pulled"].values():
+            if meta.get("rkey") == "sales--alpha-1":
+                meta["filepath"] = a2_rel
+                meta["stale_filepaths"] = [a2_rel]
+        state_path.write_text(json.dumps(raw_state))
+
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep2 = b2.pull(space="alpha")
+        assert rep2.errors == []
+        assert any("Refusing to unlink out-of-scope" in w for w in rep2.warnings)
+        assert a1_fp.exists() and a2_fp.exists()
+        assert len(b2.get_table_rules()) == 2
+        b2.close()
+
+        # 2. Tampered identity fields (key/metadata mismatch) pointing to alpha-2 while alpha-1 deleted
+        raw_state = json.loads(state_path.read_text())
+        for meta in raw_state["pulled"].values():
+            if meta.get("rkey") == "sales--alpha-1":
+                meta["rkey"] = "sales--alpha-2"
+                meta["filepath"] = a2_rel
+        state_path.write_text(json.dumps(raw_state))
+        pds.repos[(bob, LEXICON_ID)].pop("sales--alpha-1")
+
+        b3 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep3 = b3.pull(space="alpha")
+        assert rep3.errors == []
+        assert a2_fp.exists()
+        assert not a1_fp.exists()
+        rules = b3.get_table_rules()
+        assert len(rules) == 1
+        assert rules[0].table == "sales.a2"
+        b3.close()

@@ -2316,6 +2316,99 @@ class AtprotoKnowledgeBackend:
             )
         return session, session.did
 
+    def _is_valid_pulled_state_entry(self, key: str, pmeta: Any) -> bool:
+        """Return True iff ``pmeta`` has complete identity fields matching its manifest ``key``."""
+        if not isinstance(pmeta, dict):
+            return False
+        p_url = pmeta.get("pds_url")
+        p_auth = pmeta.get("authority")
+        p_col = pmeta.get("collection")
+        p_rkey = pmeta.get("rkey")
+        p_space = pmeta.get("space")
+        if not (
+            isinstance(p_url, str)
+            and p_url
+            and isinstance(p_auth, str)
+            and p_auth
+            and isinstance(p_col, str)
+            and p_col
+            and isinstance(p_rkey, str)
+            and p_rkey
+        ):
+            return False
+        if p_space is not None and not isinstance(p_space, str):
+            return False
+        expected_key = _state_key(
+            pds_url=p_url,
+            did=p_auth,
+            collection=p_col,
+            space=(p_space or None),
+            rkey=p_rkey,
+        )
+        return key == expected_key
+
+    def _validate_cached_path_for_record(
+        self,
+        rel_path: str,
+        *,
+        pds_url: str,
+        repo_did: str,
+        collection: str,
+        rkey: str,
+        space: str | None = None,
+    ) -> Path:
+        """Validate that ``rel_path`` belongs strictly to ``(pds_url, repo_did, collection, space, rkey)``.
+
+        Prevents a corrupted manifest ``filepath`` or ``stale_filepaths`` value from
+        referencing or unlinking a cached file belonging to another space, DID,
+        collection, PDS, or record key.
+        """
+        if (
+            not isinstance(rel_path, str)
+            or not rel_path
+            or Path(rel_path).is_absolute()
+            or ".." in Path(rel_path).parts
+        ):
+            raise ValueError(f"Invalid cached remote path '{rel_path}': must be a relative path.")
+        if (
+            not isinstance(pds_url, str)
+            or not pds_url
+            or not isinstance(repo_did, str)
+            or not repo_did
+            or not isinstance(collection, str)
+            or not collection
+            or not isinstance(rkey, str)
+            or not rkey
+        ):
+            raise ValueError("Cached remote entry is missing required record identity fields.")
+        if space is not None and not isinstance(space, str):
+            raise ValueError(
+                f"Invalid space metadata for cached remote entry: {type(space).__name__}."
+            )
+
+        normalized_space = space if space else None
+        expected_scope_dir = self._remote_cache_scope_dir(
+            pds_url=pds_url,
+            repo_did=repo_did,
+            collection=collection,
+            space=normalized_space,
+        )
+        expected_filename = f"{_safe_fs_slug(rkey, max_len=80, prefix='rec')}.md"
+
+        candidate = self.root / rel_path
+        _assert_no_symlink_components(candidate, stop_at=self.root)
+        resolved = _ensure_within(candidate, expected_scope_dir)
+        # Every valid cached record lives at <expected_scope_dir>/<domain>/<safe_rkey>.md
+        # (exact depth 2). Checking depth == 2 also guarantees an unscoped entry
+        # (space=None) cannot target files under <expected_scope_dir>/spaces/<space>/...
+        rel_to_scope = resolved.relative_to(expected_scope_dir.resolve())
+        if len(rel_to_scope.parts) != 2 or rel_to_scope.parts[1] != expected_filename:
+            raise ValueError(
+                f"Cached remote path '{rel_path}' does not match record identity "
+                f"({repo_did}/{collection}/{rkey}, space={normalized_space!r})."
+            )
+        return resolved
+
     def _unlink_pulled_state_entry(
         self,
         pmeta: dict[str, Any],
@@ -2323,31 +2416,61 @@ class AtprotoKnowledgeBackend:
         skip_rel: str = "",
         report: SyncReport | None = None,
         handled_paths: set[Path] | None = None,
-    ) -> bool:
+    ) -> tuple[bool, bool]:
         """Unlink both the primary cached file and any pending ``stale_filepaths`` for ``pmeta``.
 
-        Returns ``True`` only when every tracked file for this entry has been removed (or
-        skipped via ``skip_rel``). Any file whose unlink fails stays tracked on ``pmeta``
-        so a later pull/sync cleans it up once permissions recover.
+        Every manifest path is validated against ``pmeta``'s ``(pds_url, authority,
+        collection, space, rkey)`` identity before unlinking so a corrupted manifest can
+        never delete a cached file belonging to another space or record.
+
+        Returns ``(all_ok, primary_valid)`` where ``all_ok`` is ``True`` only when every
+        valid tracked file for this entry has been removed (or skipped via ``skip_rel``),
+        and ``primary_valid`` is ``True`` iff the primary ``filepath`` passed identity
+        validation. Files whose ``unlink()`` fails with ``OSError`` stay tracked on
+        ``pmeta`` so a later pull/sync cleans them up once permissions recover.
         """
+        p_url = pmeta.get("pds_url")
+        p_auth = pmeta.get("authority")
+        p_col = pmeta.get("collection")
+        p_rkey = pmeta.get("rkey")
+        p_space = pmeta.get("space")
+
         primary_rel = str(pmeta.get("filepath", ""))
         primary_ok = True
+        primary_valid = False
         if primary_rel and primary_rel != skip_rel:
-            cached_path = self.root / primary_rel
-            if handled_paths is not None:
-                handled_paths.add(cached_path)
             try:
-                _assert_no_symlink_components(cached_path, stop_at=self.root)
-                resolved_cached = _ensure_within(cached_path, self.remotes_dir)
-                if resolved_cached.exists():
-                    resolved_cached.unlink()
-                    self._store._invalidate_path(resolved_cached)
-            except (ValueError, OSError) as exc:
-                primary_ok = False
-                err_msg = f"Failed to remove cached remote file '{primary_rel}': {exc}"
+                resolved_cached = self._validate_cached_path_for_record(
+                    primary_rel,
+                    pds_url=p_url,  # type: ignore[arg-type]
+                    repo_did=p_auth,  # type: ignore[arg-type]
+                    collection=p_col,  # type: ignore[arg-type]
+                    rkey=p_rkey,  # type: ignore[arg-type]
+                    space=p_space,  # type: ignore[arg-type]
+                )
+            except ValueError as exc:
+                warn_msg = (
+                    f"Refusing to unlink out-of-scope or mismatched cached path "
+                    f"'{primary_rel}': {exc}"
+                )
                 if report is not None:
-                    report.errors.append(err_msg)
-                logger.warning("{}", err_msg)
+                    report.warnings.append(warn_msg)
+                logger.warning("{}", warn_msg)
+            else:
+                primary_valid = True
+                if handled_paths is not None:
+                    handled_paths.add(self.root / primary_rel)
+                    handled_paths.add(resolved_cached)
+                try:
+                    if resolved_cached.exists():
+                        resolved_cached.unlink()
+                        self._store._invalidate_path(resolved_cached)
+                except OSError as exc:
+                    primary_ok = False
+                    err_msg = f"Failed to remove cached remote file '{primary_rel}': {exc}"
+                    if report is not None:
+                        report.errors.append(err_msg)
+                    logger.warning("{}", err_msg)
 
         prior_stale = (
             list(pmeta.get("stale_filepaths", []))
@@ -2359,16 +2482,32 @@ class AtprotoKnowledgeBackend:
             stale_str = str(stale_rel)
             if not stale_str or stale_str == skip_rel or stale_str == primary_rel:
                 continue
-            stale_path = self.root / stale_str
-            if handled_paths is not None:
-                handled_paths.add(stale_path)
             try:
-                _assert_no_symlink_components(stale_path, stop_at=self.root)
-                stale_resolved = _ensure_within(stale_path, self.remotes_dir)
+                stale_resolved = self._validate_cached_path_for_record(
+                    stale_str,
+                    pds_url=p_url,  # type: ignore[arg-type]
+                    repo_did=p_auth,  # type: ignore[arg-type]
+                    collection=p_col,  # type: ignore[arg-type]
+                    rkey=p_rkey,  # type: ignore[arg-type]
+                    space=p_space,  # type: ignore[arg-type]
+                )
+            except ValueError as exc:
+                warn_msg = (
+                    f"Refusing to unlink out-of-scope or mismatched superseded cached path "
+                    f"'{stale_str}': {exc}"
+                )
+                if report is not None:
+                    report.warnings.append(warn_msg)
+                logger.warning("{}", warn_msg)
+                continue
+            if handled_paths is not None:
+                handled_paths.add(self.root / stale_str)
+                handled_paths.add(stale_resolved)
+            try:
                 if stale_resolved.exists():
                     stale_resolved.unlink()
                     self._store._invalidate_path(stale_resolved)
-            except (ValueError, OSError) as exc:
+            except OSError as exc:
                 remaining_stale.append(stale_str)
                 err_msg = f"Failed to remove superseded cached file '{stale_str}': {exc}"
                 if report is not None:
@@ -2382,7 +2521,7 @@ class AtprotoKnowledgeBackend:
         else:
             pmeta.pop("stale_filepaths", None)
 
-        return primary_ok and not remaining_stale
+        return (primary_ok and not remaining_stale), primary_valid
 
     def _remove_cached_remote_record(
         self,
@@ -2406,7 +2545,7 @@ class AtprotoKnowledgeBackend:
         handled_paths: set[Path] = set()
 
         for pkey, pmeta in list(pulled_state.items()):
-            if not isinstance(pmeta, dict):
+            if not self._is_valid_pulled_state_entry(pkey, pmeta):
                 continue
             if (
                 pmeta.get("pds_url") == pds_url
@@ -2414,7 +2553,7 @@ class AtprotoKnowledgeBackend:
                 and pmeta.get("collection") == collection
                 and str(pmeta.get("rkey", "")) == rkey
             ):
-                removed_ok = self._unlink_pulled_state_entry(
+                removed_ok, _ = self._unlink_pulled_state_entry(
                     pmeta,
                     report=report,
                     handled_paths=handled_paths,
@@ -4022,14 +4161,28 @@ class AtprotoKnowledgeBackend:
                         stale_str = str(stale_rel)
                         if not stale_str or stale_str == rel_dest:
                             continue
-                        stale_path = self.root / stale_str
                         try:
-                            _assert_no_symlink_components(stale_path, stop_at=self.root)
-                            stale_resolved = _ensure_within(stale_path, self.remotes_dir)
+                            stale_resolved = self._validate_cached_path_for_record(
+                                stale_str,
+                                pds_url=pds_url,
+                                repo_did=uri_did,
+                                collection=collection,
+                                rkey=rkey,
+                                space=record_space,
+                            )
+                        except ValueError as exc:
+                            warn_msg = (
+                                f"Refusing to unlink out-of-scope or mismatched superseded "
+                                f"cached path '{stale_str}': {exc}"
+                            )
+                            report.warnings.append(warn_msg)
+                            logger.warning("{}", warn_msg)
+                            continue
+                        try:
                             if stale_resolved.exists():
                                 stale_resolved.unlink()
                                 self._store._invalidate_path(stale_resolved)
-                        except (ValueError, OSError) as exc:
+                        except OSError as exc:
                             remaining_stale_paths.append(stale_str)
                             err_msg = (
                                 f"Failed to remove superseded cached file '{stale_str}': {exc}"
@@ -4046,7 +4199,9 @@ class AtprotoKnowledgeBackend:
                     # (pds_url, did, collection, rkey) in a different space (even on retry!),
                     # including any pending stale_filepaths recorded on that entry.
                     for old_pkey, old_pmeta in list(pulled_state.items()):
-                        if old_pkey == skey or not isinstance(old_pmeta, dict):
+                        if old_pkey == skey or not self._is_valid_pulled_state_entry(
+                            old_pkey, old_pmeta
+                        ):
                             continue
                         if (
                             old_pmeta.get("pds_url") == pds_url
@@ -4054,7 +4209,7 @@ class AtprotoKnowledgeBackend:
                             and old_pmeta.get("collection") == collection
                             and str(old_pmeta.get("rkey", "")) == rkey
                         ):
-                            removed_ok = self._unlink_pulled_state_entry(
+                            removed_ok, _ = self._unlink_pulled_state_entry(
                                 old_pmeta,
                                 skip_rel=rel_dest,
                                 report=report,
@@ -4108,19 +4263,33 @@ class AtprotoKnowledgeBackend:
                     and prev_pulled["filepath"] != rel_dest
                 ):
                     old_rel = str(prev_pulled["filepath"])
-                    old_path = self.root / old_rel
                     try:
-                        _assert_no_symlink_components(old_path, stop_at=self.root)
-                        old_resolved = _ensure_within(old_path, self.remotes_dir)
-                        if old_resolved.exists():
-                            old_resolved.unlink()
-                            self._store._invalidate_path(old_resolved)
-                    except (ValueError, OSError) as exc:
-                        if old_rel not in remaining_stale_paths:
-                            remaining_stale_paths.append(old_rel)
-                        err_msg = f"Failed to remove superseded cached file '{old_rel}': {exc}"
-                        report.errors.append(err_msg)
-                        logger.warning("{}", err_msg)
+                        old_resolved = self._validate_cached_path_for_record(
+                            old_rel,
+                            pds_url=pds_url,
+                            repo_did=uri_did,
+                            collection=collection,
+                            rkey=rkey,
+                            space=record_space,
+                        )
+                    except ValueError as exc:
+                        warn_msg = (
+                            f"Refusing to unlink out-of-scope or mismatched superseded "
+                            f"cached path '{old_rel}': {exc}"
+                        )
+                        report.warnings.append(warn_msg)
+                        logger.warning("{}", warn_msg)
+                    else:
+                        try:
+                            if old_resolved.exists():
+                                old_resolved.unlink()
+                                self._store._invalidate_path(old_resolved)
+                        except OSError as exc:
+                            if old_rel not in remaining_stale_paths:
+                                remaining_stale_paths.append(old_rel)
+                            err_msg = f"Failed to remove superseded cached file '{old_rel}': {exc}"
+                            report.errors.append(err_msg)
+                            logger.warning("{}", err_msg)
 
                 new_pulled_entry: dict[str, Any] = {
                     "uri": raw_uri,
@@ -4196,7 +4365,15 @@ class AtprotoKnowledgeBackend:
             complete_listing_dids.add(target_did)
 
             for cached_key, meta in list(pulled_state.items()):
-                if not isinstance(meta, dict):
+                if not self._is_valid_pulled_state_entry(cached_key, meta):
+                    if not dry_run:
+                        warn_msg = (
+                            f"Dropping corrupted pulled manifest entry '{cached_key}' "
+                            "with missing or inconsistent record identity."
+                        )
+                        report.warnings.append(warn_msg)
+                        logger.warning("{}", warn_msg)
+                        del pulled_state[cached_key]
                     continue
                 if (
                     meta.get("pds_url") != pds_url
@@ -4211,6 +4388,23 @@ class AtprotoKnowledgeBackend:
                 rel_cached = str(meta.get("filepath", ""))
                 cached_uri = str(meta.get("uri", ""))
                 if dry_run:
+                    try:
+                        self._validate_cached_path_for_record(
+                            rel_cached,
+                            pds_url=str(meta["pds_url"]),
+                            repo_did=str(meta["authority"]),
+                            collection=str(meta["collection"]),
+                            rkey=str(meta["rkey"]),
+                            space=meta.get("space"),
+                        )
+                    except ValueError as exc:
+                        warn_msg = (
+                            f"Skipping out-of-scope or mismatched cached path "
+                            f"'{rel_cached}' during dry-run pruning: {exc}"
+                        )
+                        report.warnings.append(warn_msg)
+                        logger.warning("{}", warn_msg)
+                        continue
                     report.deleted.append(
                         SyncItem(
                             rkey=str(meta.get("rkey", "")),
@@ -4224,22 +4418,23 @@ class AtprotoKnowledgeBackend:
                         )
                     )
                     continue
-                removed_ok = self._unlink_pulled_state_entry(meta, report=report)
+                removed_ok, primary_valid = self._unlink_pulled_state_entry(meta, report=report)
                 if not removed_ok:
                     continue
                 del pulled_state[cached_key]
-                report.deleted.append(
-                    SyncItem(
-                        rkey=str(meta.get("rkey", "")),
-                        uri=cached_uri,
-                        authority=target_did,
-                        space=meta.get("space"),
-                        domain=str(meta.get("domain", "")),
-                        title=str(meta.get("title", "")),
-                        filepath=rel_cached,
-                        action="deleted",
+                if primary_valid:
+                    report.deleted.append(
+                        SyncItem(
+                            rkey=str(meta.get("rkey", "")),
+                            uri=cached_uri,
+                            authority=target_did,
+                            space=meta.get("space"),
+                            domain=str(meta.get("domain", "")),
+                            title=str(meta.get("title", "")),
+                            filepath=rel_cached,
+                            action="deleted",
+                        )
                     )
-                )
 
             # Reconcile on-disk cache subtree for (pds_url, target_did, collection[, space])
             # so any orphaned `.md` files left behind by a previous crash or failed manifest
@@ -4254,42 +4449,56 @@ class AtprotoKnowledgeBackend:
                 if scope_cache_dir.exists() and not scope_cache_dir.is_symlink():
                     # Protect ONLY valid manifest entries belonging to this target scope
                     # (e.g. entries whose unlink failed this run); corrupted manifest
-                    # entries missing required identity fields must NOT shield orphans.
+                    # entries missing required identity fields or pointing out of scope
+                    # must NOT shield orphans.
                     tracked_pending_paths: set[Path] = set()
                     for pkey, pmeta in list(pulled_state.items()):
-                        if not isinstance(pmeta, dict):
+                        if not self._is_valid_pulled_state_entry(pkey, pmeta):
                             del pulled_state[pkey]
                             continue
-                        p_url = pmeta.get("pds_url")
-                        p_auth = pmeta.get("authority")
-                        p_col = pmeta.get("collection")
-                        p_rkey = pmeta.get("rkey")
-                        if not (
-                            isinstance(p_url, str)
-                            and p_url
-                            and isinstance(p_auth, str)
-                            and p_auth
-                            and isinstance(p_col, str)
-                            and p_col
-                            and isinstance(p_rkey, str)
-                            and p_rkey
-                        ):
-                            del pulled_state[pkey]
-                            continue
+                        p_url = pmeta["pds_url"]
+                        p_auth = pmeta["authority"]
+                        p_col = pmeta["collection"]
+                        p_rkey = pmeta["rkey"]
+                        p_space = pmeta.get("space")
                         if p_url != pds_url or p_auth != target_did or p_col != collection:
                             continue
-                        if effective_scope.space and (pmeta.get("space") or None) != effective_scope.space:
+                        if effective_scope.space and (p_space or None) != effective_scope.space:
                             continue
                         fp_rel = str(pmeta.get("filepath", ""))
                         if fp_rel:
-                            tracked_pending_paths.add((self.root / fp_rel).resolve())
+                            try:
+                                tracked_pending_paths.add(
+                                    self._validate_cached_path_for_record(
+                                        fp_rel,
+                                        pds_url=p_url,
+                                        repo_did=p_auth,
+                                        collection=p_col,
+                                        rkey=p_rkey,
+                                        space=p_space,
+                                    )
+                                )
+                            except ValueError:
+                                pass
                         for sp_rel in pmeta.get("stale_filepaths", []) or []:
                             if sp_rel:
-                                tracked_pending_paths.add((self.root / str(sp_rel)).resolve())
+                                try:
+                                    tracked_pending_paths.add(
+                                        self._validate_cached_path_for_record(
+                                            str(sp_rel),
+                                            pds_url=p_url,
+                                            repo_did=p_auth,
+                                            collection=p_col,
+                                            rkey=p_rkey,
+                                            space=p_space,
+                                        )
+                                    )
+                                except ValueError:
+                                    pass
                     for orphan_md in sorted(scope_cache_dir.rglob("*.md")):
                         try:
                             _assert_no_symlink_components(orphan_md, stop_at=self.root)
-                            resolved_orphan = _ensure_within(orphan_md, self.remotes_dir)
+                            resolved_orphan = _ensure_within(orphan_md, scope_cache_dir)
                         except ValueError:
                             continue
                         if (
