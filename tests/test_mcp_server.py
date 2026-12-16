@@ -1374,3 +1374,845 @@ class TestColdStartAndBroadExploration:
         )
         assert "Gross Order Volume" in after_out
         assert "Aliases: `GMV`, `gross merchandise value`" in after_out
+
+
+class TestMcpResourcesAndPrompts:
+    @staticmethod
+    def _resource_text(read_result) -> tuple[str, str | None]:
+        items = list(read_result)
+        assert len(items) == 1
+        return items[0].content, items[0].mime_type
+
+    @staticmethod
+    def _prompt_text(prompt_result) -> str:
+        return "\n".join(getattr(m.content, "text", str(m.content)) for m in prompt_result.messages)
+
+    @pytest.mark.asyncio
+    async def test_resources_listing_templates_and_reading_via_mcp_server_and_client_session(
+        self, tmp_path
+    ):
+        from contextlib import asynccontextmanager
+
+        import anyio
+        from mcp import ClientSession
+        from mcp.shared.memory import create_client_server_memory_streams
+
+        kdir = tmp_path / "k_res"
+        store = KnowledgeStore(str(kdir))
+        # Seeded-style domain catalog directly under domains/<domain>.md
+        (kdir / "domains" / "commerce.md").write_text(
+            "---\n"
+            "type: domain_catalog\n"
+            "domain: commerce\n"
+            "status: active\n"
+            "tables:\n"
+            "  - commerce.orders\n"
+            "  - commerce.customers\n"
+            "---\n"
+            "# Commerce Domain\n\n"
+            "### `commerce.orders`\n"
+            "Core order facts table.\n"
+        )
+        # Regular active entry under domains/<domain>/<file>.md
+        entry_path = store.save_active(
+            "gotcha",
+            "commerce",
+            "Orders Partitioning",
+            "Always filter `commerce.orders` by `order_date`.",
+            tables=["commerce.orders"],
+            aliases=["orders partition"],
+            partition_by=["order_date"],
+            required_filters=["tenant_id"],
+        )
+        entry_slug = entry_path.rsplit("/", 1)[-1].removesuffix(".md")
+
+        server = create_server(Config(knowledge_dir=str(kdir), dialect="postgres"))
+
+        # 1. Direct MCPServer API checks
+        templates = {t.uri_template: t for t in await server.list_resource_templates()}
+        assert "sqlkeeper://domains/{domain}" in templates
+        assert "sqlkeeper://domains/{domain}/{slug}" in templates
+        assert templates["sqlkeeper://domains/{domain}"].mime_type == "text/markdown"
+        assert templates["sqlkeeper://domains/{domain}/{slug}"].mime_type == "text/markdown"
+
+        resources = {str(r.uri): r for r in await server.list_resources()}
+        expected_entry_uri = f"sqlkeeper://domains/commerce/{entry_slug}"
+        assert "sqlkeeper://domains" in resources
+        assert "sqlkeeper://domains/commerce" in resources
+        assert "sqlkeeper://domains/commerce/~catalog" in resources
+        assert expected_entry_uri in resources
+        for uri in (
+            "sqlkeeper://domains",
+            "sqlkeeper://domains/commerce",
+            "sqlkeeper://domains/commerce/~catalog",
+            expected_entry_uri,
+        ):
+            assert resources[uri].mime_type == "text/markdown"
+
+        index_md, index_mime = self._resource_text(await server.read_resource("sqlkeeper://domains"))
+        assert index_mime == "text/markdown"
+        assert "# SQLKeeper Knowledge Domains" in index_md
+        assert "sqlkeeper://domains/commerce" in index_md
+        assert expected_entry_uri in index_md
+        assert "Commerce Domain" in index_md
+        assert "Orders Partitioning" in index_md
+
+        domain_md, domain_mime = self._resource_text(
+            await server.read_resource("sqlkeeper://domains/commerce")
+        )
+        assert domain_mime == "text/markdown"
+        assert "# Domain: `commerce`" in domain_md
+        assert "Core order facts table." in domain_md
+        assert "Always filter `commerce.orders` by `order_date`." in domain_md
+        assert expected_entry_uri in domain_md
+
+        entry_md, entry_mime = self._resource_text(await server.read_resource(expected_entry_uri))
+        assert entry_mime == "text/markdown"
+        assert "# Orders Partitioning" in entry_md
+        assert "`order_date`" in entry_md
+        assert "`tenant_id`" in entry_md
+        assert "`orders partition`" in entry_md
+        assert "Always filter `commerce.orders` by `order_date`." in entry_md
+
+        # 2. Full in-memory MCP ClientSession roundtrip
+        @asynccontextmanager
+        async def _connected_session():
+            async with (
+                create_client_server_memory_streams() as (client_streams, server_streams),
+                anyio.create_task_group() as tg,
+            ):
+                tg.start_soon(
+                    server._lowlevel_server.run,
+                    server_streams[0],
+                    server_streams[1],
+                    server._lowlevel_server.create_initialization_options(),
+                )
+                async with ClientSession(client_streams[0], client_streams[1]) as session:
+                    await session.initialize()
+                    yield session
+                tg.cancel_scope.cancel()
+
+        async with _connected_session() as session:
+            res_list = await session.list_resources()
+            session_uris = {str(r.uri) for r in res_list.resources}
+            assert {
+                "sqlkeeper://domains",
+                "sqlkeeper://domains/commerce",
+                "sqlkeeper://domains/commerce/~catalog",
+                expected_entry_uri,
+            } <= session_uris
+
+            tmpl_list = await session.list_resource_templates()
+            tmpl_uris = {t.uri_template for t in tmpl_list.resource_templates}
+            assert "sqlkeeper://domains/{domain}" in tmpl_uris
+            assert "sqlkeeper://domains/{domain}/{slug}" in tmpl_uris
+
+            read_res = await session.read_resource(expected_entry_uri)
+            assert len(read_res.contents) == 1
+            assert read_res.contents[0].mime_type == "text/markdown"
+            assert "Orders Partitioning" in read_res.contents[0].text
+
+    @pytest.mark.asyncio
+    async def test_resources_dynamically_reflect_save_update_approve_deprecate_and_delete(
+        self, tmp_path
+    ):
+        from mcp.server.mcpserver.exceptions import ResourceNotFoundError
+
+        kdir = tmp_path / "k_dyn"
+        # Create server BEFORE any entries exist
+        server = create_server(Config(knowledge_dir=str(kdir), require_approval=False))
+
+        # Initially only the static domains index exists
+        initial_uris = {str(r.uri) for r in await server.list_resources()}
+        assert initial_uris == {"sqlkeeper://domains"}
+        empty_md, _ = self._resource_text(await server.read_resource("sqlkeeper://domains"))
+        assert "No active knowledge entries found yet." in empty_md
+
+        # 1. Save a new entry via MCP tool -> immediately appears in list_resources and read_resource
+        await server.call_tool(
+            "save_learning",
+            {
+                "entry_type": "term_mapping",
+                "domain": "billing",
+                "title": "Active ARR",
+                "content": "Original ARR definition.",
+                "tables": ["billing.subscriptions"],
+            },
+        )
+        uris_after_save = {str(r.uri) for r in await server.list_resources()}
+        assert "sqlkeeper://domains/billing" in uris_after_save
+        billing_entries = [
+            u for u in uris_after_save if u.startswith("sqlkeeper://domains/billing/")
+        ]
+        assert len(billing_entries) == 1
+        arr_uri = billing_entries[0]
+
+        arr_md, _ = self._resource_text(await server.read_resource(arr_uri))
+        assert "Original ARR definition." in arr_md
+
+        # 2. Update entry via MCP tool -> updated body immediately returned on read_resource
+        await server.call_tool(
+            "update_learning",
+            {"title": "Active ARR", "new_content": "Updated ARR excluding trials."},
+        )
+        updated_md, _ = self._resource_text(await server.read_resource(arr_uri))
+        assert "Updated ARR excluding trials." in updated_md
+        assert "Original ARR definition." not in updated_md
+
+        # 3. Stage an entry in _staging/ -> MUST NOT appear until approved
+        store = KnowledgeStore(str(kdir))
+        staged_path = store.propose(
+            "gotcha",
+            "finance",
+            "Staged Tax Rule",
+            "Secret staged tax rule.",
+            tables=["finance.invoices"],
+        )
+        uris_while_staged = {str(r.uri) for r in await server.list_resources()}
+        assert not any("finance" in u or "tax" in u for u in uris_while_staged)
+
+        # Approve staged entry -> immediately appears in list_resources and read_resource
+        approved_path = store.approve(staged_path)
+        approved_slug = approved_path.rsplit("/", 1)[-1].removesuffix(".md")
+        approved_uri = f"sqlkeeper://domains/finance/{approved_slug}"
+
+        uris_after_approve = {str(r.uri) for r in await server.list_resources()}
+        assert "sqlkeeper://domains/finance" in uris_after_approve
+        assert approved_uri in uris_after_approve
+        tax_md, _ = self._resource_text(await server.read_resource(approved_uri))
+        assert "Secret staged tax rule." in tax_md
+
+        # 4. Deprecate entry via MCP tool -> immediately disappears from listing & direct reads
+        await server.call_tool("deprecate_learning", {"title": "Active ARR"})
+        uris_after_dep = {str(r.uri) for r in await server.list_resources()}
+        assert arr_uri not in uris_after_dep
+        assert "sqlkeeper://domains/billing" not in uris_after_dep
+        with pytest.raises(ResourceNotFoundError):
+            await server.read_resource(arr_uri)
+        with pytest.raises(ResourceNotFoundError):
+            await server.read_resource("sqlkeeper://domains/billing")
+
+        # 5. Delete approved file directly from disk -> disappears immediately
+        (tmp_path / "k_dyn" / "domains" / "finance" / f"{approved_slug}.md").unlink()
+        uris_after_delete = {str(r.uri) for r in await server.list_resources()}
+        assert approved_uri not in uris_after_delete
+        assert "sqlkeeper://domains/finance" not in uris_after_delete
+        with pytest.raises(ResourceNotFoundError):
+            await server.read_resource(approved_uri)
+
+    @pytest.mark.asyncio
+    async def test_resources_exclude_staging_deprecated_nonactive_and_reject_traversal(
+        self, tmp_path
+    ):
+        from contextlib import asynccontextmanager
+
+        import anyio
+        from mcp import ClientSession
+        from mcp.server.mcpserver.exceptions import ResourceNotFoundError
+        from mcp.shared.exceptions import MCPError
+        from mcp.shared.memory import create_client_server_memory_streams
+
+        kdir = tmp_path / "k_sec"
+        store = KnowledgeStore(str(kdir))
+        store.save_active(
+            "gotcha",
+            "sales",
+            "Public Orders Note",
+            "Visible active note.",
+            tables=["sales.orders"],
+        )
+        # Staged entry in _staging/
+        staged_path = store.propose(
+            "gotcha",
+            "sales",
+            "Staged Secret",
+            "TOP_SECRET_STAGED_CONTENT",
+            tables=["sales.orders"],
+        )
+        staged_slug = staged_path.rsplit("/", 1)[-1].removesuffix(".md")
+
+        # Staged file manually forced to status: active inside _staging/
+        (kdir / "_staging" / "active_in_staging.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Sneaky\n\nSTAGING_LEAK\n"
+        )
+
+        # Deprecated entry in domains/sales/
+        dep_path = store.save_active(
+            "gotcha",
+            "sales",
+            "Old Deprecated Rule",
+            "DEPRECATED_LEAK_CONTENT",
+            tables=["sales.orders"],
+        )
+        dep_slug = dep_path.rsplit("/", 1)[-1].removesuffix(".md")
+        store.deprecate("Old Deprecated Rule")
+
+        # Non-active (draft) entry in domains/sales/
+        (kdir / "domains" / "sales" / "draft_note.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: draft\n---\n# Draft\n\nDRAFT_LEAK_CONTENT\n"
+        )
+
+        # Reserved _validation/ report
+        (kdir / "_validation" / "report.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Report\n\nVALIDATION_LEAK\n"
+        )
+
+        # Symlink inside domains/sales/ pointing into _staging/ must also be excluded
+        symlink_to_staged = kdir / "domains" / "sales" / "linked_staged.md"
+        symlink_to_staged.symlink_to(kdir / "_staging" / "active_in_staging.md")
+
+        # Outside file for path-traversal probe
+        (tmp_path / "outside.md").write_text("# Outside\n\nOUTSIDE_SECRET\n")
+
+        server = create_server(Config(knowledge_dir=str(kdir)))
+
+        # Verify none of the excluded entries appear in list_resources() or sqlkeeper://domains
+        listed_uris = {str(r.uri) for r in await server.list_resources()}
+        for forbidden in (
+            "_staging",
+            "_validation",
+            staged_slug,
+            "active_in_staging",
+            "linked_staged",
+            dep_slug,
+            "draft_note",
+            "outside",
+        ):
+            assert not any(forbidden in u for u in listed_uris), f"Leaked {forbidden} in {listed_uris}"
+
+        index_md, _ = self._resource_text(await server.read_resource("sqlkeeper://domains"))
+        domain_md, _ = self._resource_text(await server.read_resource("sqlkeeper://domains/sales"))
+        for secret in (
+            "TOP_SECRET_STAGED_CONTENT",
+            "STAGING_LEAK",
+            "DEPRECATED_LEAK_CONTENT",
+            "DRAFT_LEAK_CONTENT",
+            "VALIDATION_LEAK",
+            "OUTSIDE_SECRET",
+        ):
+            assert secret not in index_md
+            assert secret not in domain_md
+
+        # Verify direct URI reads fail cleanly for staged, deprecated, draft, unknown, and traversal URIs
+        forbidden_uris = [
+            f"sqlkeeper://domains/_staging/{staged_slug}",
+            f"sqlkeeper://domains/sales/{staged_slug}",
+            "sqlkeeper://domains/_staging",
+            "sqlkeeper://domains/_staging/active_in_staging",
+            "sqlkeeper://domains/sales/active_in_staging",
+            "sqlkeeper://domains/sales/linked_staged",
+            f"sqlkeeper://domains/sales/{dep_slug}",
+            "sqlkeeper://domains/sales/draft_note",
+            "sqlkeeper://domains/_validation/report",
+            "sqlkeeper://domains/nonexistent_domain",
+            "sqlkeeper://domains/sales/nonexistent_slug",
+            "sqlkeeper://domains/..",
+            "sqlkeeper://domains/sales/..",
+            "sqlkeeper://domains/..%2F_staging/active_in_staging",
+            f"sqlkeeper://domains/sales/..%2F..%2F_staging%2F{staged_slug}",
+            "sqlkeeper://domains/sales/a%2F..%2F..%2Foutside",
+            "sqlkeeper://domains/sales/a%2F..%2Fb",
+            "sqlkeeper://domains/sales/..%5Coutside",
+            "sqlkeeper://domains/",
+            "sqlkeeper://domains/sales/",
+        ]
+        for bad_uri in forbidden_uris:
+            with pytest.raises(ResourceNotFoundError):
+                await server.read_resource(bad_uri)
+
+        # Verify the MCP protocol layer turns ResourceNotFoundError into clean MCPError without leaks
+        @asynccontextmanager
+        async def _connected_session():
+            async with (
+                create_client_server_memory_streams() as (client_streams, server_streams),
+                anyio.create_task_group() as tg,
+            ):
+                tg.start_soon(
+                    server._lowlevel_server.run,
+                    server_streams[0],
+                    server_streams[1],
+                    server._lowlevel_server.create_initialization_options(),
+                )
+                async with ClientSession(client_streams[0], client_streams[1]) as session:
+                    await session.initialize()
+                    yield session
+                tg.cancel_scope.cancel()
+
+        async with _connected_session() as session:
+            for bad_uri in (
+                f"sqlkeeper://domains/sales/{dep_slug}",
+                f"sqlkeeper://domains/_staging/{staged_slug}",
+                "sqlkeeper://domains/sales/..%2F..%2Foutside",
+            ):
+                with pytest.raises(MCPError) as exc_info:
+                    await session.read_resource(bad_uri)
+                assert "DEPRECATED_LEAK_CONTENT" not in str(exc_info.value)
+                assert "TOP_SECRET_STAGED_CONTENT" not in str(exc_info.value)
+                assert "OUTSIDE_SECRET" not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_resources_handle_special_characters_nested_paths_and_duplicate_titles(
+        self, tmp_path
+    ):
+        kdir = tmp_path / "k_special"
+        store = KnowledgeStore(str(kdir))
+
+        # Two entries with the exact same title in the same domain -> deterministic distinct URIs
+        p1 = store.save_active(
+            "gotcha", "sales", "Orders Rule", "First rule body.", tables=["sales.orders"]
+        )
+        p2 = store.save_active(
+            "gotcha", "sales", "Orders Rule", "Second rule body.", tables=["sales.orders"]
+        )
+        assert p1 != p2
+
+        # File with spaces and special characters
+        special_file = kdir / "domains" / "sales" / "Q1 Notes & Caveats (2026).md"
+        special_file.write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n"
+            "# Q1 Notes & Caveats\n\nSpecial filename body.\n"
+        )
+
+        # Nested file inside domain directory
+        nested_dir = kdir / "domains" / "sales" / "sub"
+        nested_dir.mkdir(parents=True, exist_ok=True)
+        (nested_dir / "nested_note.md").write_text(
+            "---\ntype: term_mapping\ndomain: sales\nstatus: active\n---\n"
+            "# Nested Metric\n\nNested directory body.\n"
+        )
+
+        # Colliding stem between domains/sales.md and domains/sales/sales.md
+        (kdir / "domains" / "sales.md").write_text(
+            "---\ntype: domain_catalog\ndomain: sales\nstatus: active\n---\n"
+            "# Sales Catalog\n\nRoot domain catalog body.\n"
+        )
+        (kdir / "domains" / "sales" / "sales.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n"
+            "# Sales Extra\n\nColliding stem body.\n"
+        )
+
+        server = create_server(Config(knowledge_dir=str(kdir)))
+        listed = await server.list_resources()
+        entry_uris = [
+            str(r.uri)
+            for r in listed
+            if str(r.uri).startswith("sqlkeeper://domains/sales/")
+        ]
+        # Every active file produces a unique URI (6 files total)
+        assert len(entry_uris) == 6
+        assert len(set(entry_uris)) == 6
+
+        # Reading every listed URI succeeds and returns its exact content
+        bodies: list[str] = []
+        for uri in entry_uris:
+            content, mime = self._resource_text(await server.read_resource(uri))
+            assert mime == "text/markdown"
+            bodies.append(content)
+
+        joined = "\n".join(bodies)
+        for expected in (
+            "First rule body.",
+            "Second rule body.",
+            "Special filename body.",
+            "Nested directory body.",
+            "Root domain catalog body.",
+            "Colliding stem body.",
+        ):
+            assert expected in joined
+
+        # Verify URL-encoded URI for special characters roundtrips cleanly
+        encoded_uri = "sqlkeeper://domains/sales/Q1%20Notes%20%26%20Caveats%20%282026%29"
+        assert encoded_uri in entry_uris
+        special_md, _ = self._resource_text(await server.read_resource(encoded_uri))
+        assert "Special filename body." in special_md
+
+        # Verify deterministic ordering across repeated calls
+        listed_again = [str(r.uri) for r in await server.list_resources()]
+        assert listed_again == [str(r.uri) for r in listed]
+
+    @pytest.mark.asyncio
+    async def test_prompts_list_and_render_for_both_approval_modes(self, tmp_path):
+        from contextlib import asynccontextmanager
+
+        import anyio
+        from mcp import ClientSession
+        from mcp.shared.memory import create_client_server_memory_streams
+
+        # 1. Default mode: require_approval=False, with dialect configured
+        cfg_direct = Config(
+            knowledge_dir=str(tmp_path / "k_p_direct"),
+            dialect="trino",
+            require_approval=False,
+        )
+        server_direct = create_server(cfg_direct)
+
+        prompts = {p.name: p for p in await server_direct.list_prompts()}
+        assert {"explore_domain", "review_sql", "capture_learning"} <= set(prompts)
+
+        # Check required vs optional arguments
+        explore_args = {a.name: a for a in prompts["explore_domain"].arguments or []}
+        assert explore_args["domain"].required is True
+        assert explore_args["question"].required is False
+
+        review_args = {a.name: a for a in prompts["review_sql"].arguments or []}
+        assert review_args["sql"].required is True
+        assert review_args["context"].required is False
+
+        capture_args = {a.name: a for a in prompts["capture_learning"].arguments or []}
+        assert capture_args["topic"].required is True
+        assert capture_args["domain"].required is False
+        assert capture_args["sql"].required is False
+
+        # Render explore_domain
+        explore_res = await server_direct.get_prompt(
+            "explore_domain",
+            {"domain": "commerce", "question": "How is net revenue calculated?"},
+        )
+        explore_text = self._prompt_text(explore_res)
+        assert "sqlkeeper://domains/commerce" in explore_text
+        assert "discover_tables" in explore_text
+        assert "get_table_schema" in explore_text
+        assert "get_knowledge" in explore_text
+        assert "trino" in explore_text
+        assert "How is net revenue calculated?" in explore_text
+
+        # Render review_sql
+        review_res = await server_direct.get_prompt(
+            "review_sql",
+            {
+                "sql": "SELECT customer_id, SUM(amount) FROM commerce.orders GROUP BY 1",
+                "context": "Monthly revenue by customer",
+            },
+        )
+        review_text = self._prompt_text(review_res)
+        assert "SELECT customer_id, SUM(amount) FROM commerce.orders GROUP BY 1" in review_text
+        assert "Monthly revenue by customer" in review_text
+        assert "get_knowledge" in review_text
+        assert "get_table_schema" in review_text
+        assert "run_query" in review_text
+        assert "trino" in review_text
+
+        # Render capture_learning with require_approval=False
+        capture_direct_res = await server_direct.get_prompt(
+            "capture_learning",
+            {
+                "topic": "Net Revenue",
+                "domain": "commerce",
+                "sql": "SELECT SUM(amount) FROM commerce.orders WHERE status != 'refunded'",
+            },
+        )
+        capture_direct_text = self._prompt_text(capture_direct_res)
+        assert "save_learning" in capture_direct_text
+        assert "update_learning" in capture_direct_text
+        assert "deprecate_learning" in capture_direct_text
+        assert "aliases" in capture_direct_text
+        assert "table_rules" in capture_direct_text
+        assert "propose_learning" not in capture_direct_text
+
+        # 2. Approval mode: require_approval=True (tested over real in-memory ClientSession)
+        cfg_approval = Config(
+            knowledge_dir=str(tmp_path / "k_p_approval"),
+            dialect="postgres",
+            require_approval=True,
+        )
+        server_approval = create_server(cfg_approval)
+
+        @asynccontextmanager
+        async def _connected_session():
+            async with (
+                create_client_server_memory_streams() as (client_streams, server_streams),
+                anyio.create_task_group() as tg,
+            ):
+                tg.start_soon(
+                    server_approval._lowlevel_server.run,
+                    server_streams[0],
+                    server_streams[1],
+                    server_approval._lowlevel_server.create_initialization_options(),
+                )
+                async with ClientSession(client_streams[0], client_streams[1]) as session:
+                    await session.initialize()
+                    yield session
+                tg.cancel_scope.cancel()
+
+        async with _connected_session() as session:
+            prompt_list = await session.list_prompts()
+            prompt_names = {p.name for p in prompt_list.prompts}
+            assert {"explore_domain", "review_sql", "capture_learning"} <= prompt_names
+
+            capture_appr_res = await session.get_prompt(
+                "capture_learning",
+                {"topic": "Orders Partitioning", "domain": "commerce"},
+            )
+            capture_appr_text = self._prompt_text(capture_appr_res)
+            assert "propose_learning" in capture_appr_text
+            assert "_staging/" in capture_appr_text
+            assert "human review" in capture_appr_text
+            assert "aliases" in capture_appr_text
+            assert "table_rules" in capture_appr_text
+            assert "save_learning" not in capture_appr_text
+
+            # Also verify optional arguments can be omitted over MCP protocol
+            explore_min = await session.get_prompt("explore_domain", {"domain": "commerce"})
+            assert "sqlkeeper://domains/commerce" in self._prompt_text(explore_min)
+
+            review_min = await session.get_prompt(
+                "review_sql", {"sql": "SELECT 1"}
+            )
+            assert "postgres" in self._prompt_text(review_min)
+
+    @pytest.mark.asyncio
+    async def test_resource_security_and_stability_regressions(self, tmp_path):
+        from contextlib import asynccontextmanager
+
+        import anyio
+        from mcp import ClientSession
+        from mcp.server.mcpserver.exceptions import ResourceNotFoundError
+        from mcp.shared.memory import create_client_server_memory_streams
+
+        kdir = tmp_path / "k_reg"
+        store = KnowledgeStore(str(kdir))
+        valid_path = store.save_active(
+            "gotcha",
+            "sales",
+            "Valid Active Rule",
+            "Always filter by tenant_id.",
+            tables=["sales.orders"],
+            columns=["tenant_id", "order_id"],
+        )
+
+        # 1. Malformed YAML on a deprecated entry and unterminated frontmatter on a draft
+        (kdir / "domains" / "sales" / "malformed_dep.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\ntables: [unclosed\nstatus: deprecated\n---\n"
+            "# Malformed Dep\n\nMALFORMED_DEP_SECRET\n"
+        )
+        (kdir / "domains" / "sales" / "unterminated_draft.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: draft\n# Unterminated\n\nUNTERMINATED_SECRET\n"
+        )
+
+        # 2. Symlink in _staging/ pointing to non-MD root file + symlink to active entry
+        (kdir / "scratch.txt").write_text("# Scratch\n\nROOT_SCRATCH_SECRET\n")
+        (kdir / "_staging" / "link_scratch.md").symlink_to(kdir / "scratch.txt")
+        (kdir / "domains" / "sales" / "dup_link.md").symlink_to(valid_path)
+
+        # 3. SDK-rejected absolute-path-like filenames/domains (X:ref.md, domain A:B)
+        (kdir / "domains" / "sales" / "X:ref.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Colon File\n\nBody.\n"
+        )
+        (kdir / "domains" / "sales" / "bad_dom.md").write_text(
+            "---\ntype: gotcha\ndomain: A:B\nstatus: active\n---\n# Colon Domain\n\nBody.\n"
+        )
+
+        # 4. Lone surrogate in YAML domain must not break listing/reading valid entries
+        (kdir / "domains" / "sales" / "bad_surrogate.md").write_text(
+            '---\ntype: gotcha\ndomain: "bad\\ud800dom"\nstatus: active\n---\n# Bad\n\nBody.\n'
+        )
+
+        # 5. Stable URIs across adding domains/sales.md and domains/sales/sales_2.md
+        (kdir / "domains" / "sales" / "sales.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Nested Sales\n\nNested body.\n"
+        )
+        server = create_server(Config(knowledge_dir=str(kdir)))
+        uris_before = {str(r.uri) for r in await server.list_resources()}
+        assert "sqlkeeper://domains/sales/sales" in uris_before
+
+        (kdir / "domains" / "sales.md").write_text(
+            "---\ntype: domain_catalog\ndomain: sales\nstatus: active\n---\n# Root Catalog\n\nRoot body.\n"
+        )
+        (kdir / "domains" / "sales" / "sales_2.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Sales Two\n\nTwo body.\n"
+        )
+
+        @asynccontextmanager
+        async def _connected_session():
+            async with (
+                create_client_server_memory_streams() as (client_streams, server_streams),
+                anyio.create_task_group() as tg,
+            ):
+                tg.start_soon(
+                    server._lowlevel_server.run,
+                    server_streams[0],
+                    server_streams[1],
+                    server._lowlevel_server.create_initialization_options(),
+                )
+                async with ClientSession(client_streams[0], client_streams[1]) as session:
+                    await session.initialize()
+                    yield session
+                tg.cancel_scope.cancel()
+
+        async with _connected_session() as session:
+            listed = (await session.list_resources()).resources
+            listed_uris = [str(r.uri) for r in listed]
+            # Every listed resource must be readable through ClientSession without -32602
+            assert len(listed_uris) == len(set(listed_uris))
+            assert "sqlkeeper://domains/sales/~catalog" in listed_uris
+            assert "sqlkeeper://domains/sales/sales" in listed_uris
+            assert "sqlkeeper://domains/sales/sales_2" in listed_uris
+            for forbidden in (
+                "malformed_dep",
+                "unterminated_draft",
+                "scratch",
+                "dup_link",
+                "X%3Aref",
+                "A%3AB",
+            ):
+                assert not any(forbidden in u for u in listed_uris), (
+                    f"Unexpected URI for {forbidden}: {listed_uris}"
+                )
+
+            for uri in listed_uris:
+                res = await session.read_resource(uri)
+                text = res.contents[0].text
+                for secret in (
+                    "MALFORMED_DEP_SECRET",
+                    "UNTERMINATED_SECRET",
+                    "ROOT_SCRATCH_SECRET",
+                ):
+                    assert secret not in text
+
+            # Verify nested sales.md kept its exact URI and body after adding domains/sales.md
+            nested_res = await session.read_resource("sqlkeeper://domains/sales/sales")
+            assert "Nested body." in nested_res.contents[0].text
+            root_res = await session.read_resource("sqlkeeper://domains/sales/~catalog")
+            assert "Root body." in root_res.contents[0].text
+
+            # Entry metadata includes columns, created, validated
+            valid_slug = valid_path.rsplit("/", 1)[-1].removesuffix(".md")
+            valid_res = await session.read_resource(f"sqlkeeper://domains/sales/{valid_slug}")
+            valid_text = valid_res.contents[0].text
+            assert "**Created:**" in valid_text
+            assert "**Validated:**" in valid_text
+            assert "**Columns:**" in valid_text
+            assert "`tenant_id`" in valid_text
+
+        for bad_uri in (
+            "sqlkeeper://domains/sales/malformed_dep",
+            "sqlkeeper://domains/sales/unterminated_draft",
+            "sqlkeeper://domains/general/scratch",
+            "sqlkeeper://domains/sales/dup_link",
+        ):
+            with pytest.raises(ResourceNotFoundError):
+                await server.read_resource(bad_uri)
+
+        # 6. review_sql prompt reflects effective partition/required filter enforcement accurately
+        cfg_mixed = Config(
+            knowledge_dir=str(kdir),
+            default_limit=8,
+            max_limit=500,
+            filter_enforcement="warn",
+            required_filter_enforcement="block",
+        )
+        srv_mixed = create_server(cfg_mixed)
+        review_text = self._prompt_text(
+            await srv_mixed.get_prompt(
+                "review_sql", {"sql": "SELECT * FROM sales.orders LIMIT 500"}
+            )
+        )
+        assert "partition_filter_enforcement=warn" in review_text
+        assert "required_filter_enforcement=block" in review_text
+        assert "preserved up to `max_limit`" in review_text
+
+    @pytest.mark.asyncio
+    async def test_resource_bom_case_extension_max_uri_length_and_scalar_columns(self, tmp_path):
+        from contextlib import asynccontextmanager
+
+        import anyio
+        from mcp import ClientSession
+        from mcp.server.mcpserver.exceptions import ResourceNotFoundError
+        from mcp.shared.memory import create_client_server_memory_streams
+
+        kdir = tmp_path / "k_reg2"
+        KnowledgeStore(str(kdir))
+
+        # 1. UTF-8 BOM before --- must still parse frontmatter so deprecated/draft stay hidden
+        (kdir / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+        (kdir / "domains" / "sales" / "bom_deprecated.md").write_bytes(
+            b"\xef\xbb\xbf---\ntype: gotcha\ndomain: sales\nstatus: deprecated\n---\n"
+            b"# BOM Deprecated\n\nBOM_DEPRECATED_SECRET\n"
+        )
+        (kdir / "domains" / "sales" / "bom_draft.md").write_bytes(
+            b"\xef\xbb\xbf---\ntype: gotcha\ndomain: sales\nstatus: draft\n---\n"
+            b"# BOM Draft\n\nBOM_DRAFT_SECRET\n"
+        )
+
+        # 2. Uppercase .MD extension must not shadow lowercase .md
+        (kdir / "domains" / "sales" / "sales.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Lowercase\n\nLOWERCASE_BODY\n"
+        )
+        (kdir / "domains" / "sales" / "sales.MD").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Uppercase\n\nUPPERCASE_BODY\n"
+        )
+
+        # 3. Oversized domain exceeding SDK 65536-char URI limit must be skipped
+        huge_domain = "d" * 65_520
+        (kdir / "domains" / "sales" / "huge_dom.md").write_text(
+            f"---\ntype: gotcha\ndomain: {huge_domain}\nstatus: active\n---\n# Huge\n\nHuge body.\n"
+        )
+
+        # 4. Scalar column values (dict mapping table -> scalar string, and top-level scalar)
+        (kdir / "domains" / "sales" / "scalar_cols.md").write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: sales\n"
+            "status: active\n"
+            "columns:\n"
+            "  orders: tenant_id\n"
+            "  users:\n"
+            "    - email\n"
+            "---\n"
+            "# Scalar Columns\n\nScalar column body.\n"
+        )
+
+        server = create_server(Config(knowledge_dir=str(kdir)))
+
+        @asynccontextmanager
+        async def _connected_session():
+            async with (
+                create_client_server_memory_streams() as (client_streams, server_streams),
+                anyio.create_task_group() as tg,
+            ):
+                tg.start_soon(
+                    server._lowlevel_server.run,
+                    server_streams[0],
+                    server_streams[1],
+                    server._lowlevel_server.create_initialization_options(),
+                )
+                async with ClientSession(client_streams[0], client_streams[1]) as session:
+                    await session.initialize()
+                    yield session
+                tg.cancel_scope.cancel()
+
+        async with _connected_session() as session:
+            listed = (await session.list_resources()).resources
+            listed_uris = [str(r.uri) for r in listed]
+            assert "sqlkeeper://domains/sales/sales" in listed_uris
+            assert "sqlkeeper://domains/sales/scalar_cols" in listed_uris
+            assert not any("bom_deprecated" in u or "bom_draft" in u for u in listed_uris)
+            assert not any(huge_domain in u for u in listed_uris)
+
+            # Every listed resource must read cleanly without -32602
+            for uri in listed_uris:
+                res = await session.read_resource(uri)
+                text = res.contents[0].text
+                assert "BOM_DEPRECATED_SECRET" not in text
+                assert "BOM_DRAFT_SECRET" not in text
+                assert "UPPERCASE_BODY" not in text
+
+            sales_text = (
+                await session.read_resource("sqlkeeper://domains/sales/sales")
+            ).contents[0].text
+            assert "LOWERCASE_BODY" in sales_text
+            assert "UPPERCASE_BODY" not in sales_text
+
+            scalar_text = (
+                await session.read_resource("sqlkeeper://domains/sales/scalar_cols")
+            ).contents[0].text
+            assert "**Columns:**" in scalar_text
+            assert "`orders` (`tenant_id`)" in scalar_text
+            assert "`users` (`email`)" in scalar_text
+
+        for bad_uri in (
+            "sqlkeeper://domains/sales/bom_deprecated",
+            "sqlkeeper://domains/sales/bom_draft",
+        ):
+            with pytest.raises(ResourceNotFoundError):
+                await server.read_resource(bad_uri)
