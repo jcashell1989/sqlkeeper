@@ -631,13 +631,27 @@ def inject_limit(
 
     if not has_outer_limit:
         stmt = stmt.limit(effective_limit)
-        return stmt.sql(dialect=norm_dialect)
+        return _emit_sql(stmt, norm_dialect)
 
     if max_limit is not None and (outer_val is None or outer_val > max_limit):
         stmt = stmt.limit(max_limit)
-        return stmt.sql(dialect=norm_dialect)
+        return _emit_sql(stmt, norm_dialect)
 
-    return stmt.sql(dialect=norm_dialect)
+    return _emit_sql(stmt, norm_dialect)
+
+
+def _emit_sql(stmt: exp.Expression, dialect: str | None) -> str:
+    """Render ``stmt`` in ``dialect`` while preserving SQLite CTE column alias lists."""
+    if dialect == "sqlite" and any(
+        isinstance(cte.args.get("alias"), exp.TableAlias) and cte.args["alias"].columns
+        for cte in stmt.find_all(exp.CTE)
+    ):
+        from sqlglot.dialects.sqlite import SQLite
+
+        gen = SQLite().generator()
+        gen.SUPPORTS_TABLE_ALIAS_COLUMNS = True
+        return gen.sql(stmt)
+    return stmt.sql(dialect=dialect)
 
 
 def _format_parse_error(error: str) -> str:

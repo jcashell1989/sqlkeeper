@@ -611,8 +611,11 @@ class PiiConfig:
                     f"both {seen[canonical]!r} and {raw_key!r} were specified"
                 )
             seen[canonical] = raw_key
-            if value is not None:
-                normalized[canonical] = value
+            if value is None:
+                raise ValueError(
+                    f"pii.{raw_key} cannot be null (omit the key to use the default)."
+                )
+            normalized[canonical] = value
         return normalized
 
     @classmethod

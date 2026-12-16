@@ -6,22 +6,29 @@ import hashlib
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import yaml
 from click.testing import CliRunner
+from loguru import logger
 
 from sqlkeeper.assumptions import TableRule, extract_assumptions
-from sqlkeeper.backends.base import BackendExecutionResult, ExecutionBackend
+from sqlkeeper.backends.base import (
+    BackendError,
+    BackendExecutionResult,
+    ExecutionBackend,
+)
 from sqlkeeper.backends.direct import DirectBackend
+from sqlkeeper.backends.mcp_proxy import _parse_execution_result
 from sqlkeeper.cli import cli
 from sqlkeeper.config import Config, PiiConfig, load_config
 from sqlkeeper.executor import check_query, execute_query
 from sqlkeeper.knowledge.store import KnowledgeStore
 from sqlkeeper.knowledge.validator import validate_all_async
 from sqlkeeper.mcp_server import create_server
-from sqlkeeper.pii import analyze_sql_pii
+from sqlkeeper.pii import analyze_sql_pii, apply_redaction
 
 
 def _make_pii_sqlite_db(tmp_path) -> str:
@@ -1169,5 +1176,658 @@ class TestPiiCliAndMcp:
                 restricted_columns=["phone"],
             )
             assert "Learning staged at" in prop_out
+        finally:
+            await backend.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Round-1 Review Regression Tests (Findings 1-12)
+# ---------------------------------------------------------------------------
+
+
+class _FailingBackend(ExecutionBackend):
+    """Minimal backend that raises a configured BackendError on execute."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    async def execute(self, sql: str, max_rows: int = 100) -> BackendExecutionResult:
+        raise self._error
+
+    async def list_tables(self, schema=None):
+        return []
+
+    async def discover_tables(self, keywords, limit: int = 20):
+        return []
+
+    async def get_table_schema(self, table_name: str):
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+class _StructuredResultBackend(ExecutionBackend):
+    """Minimal backend returning a caller-supplied BackendExecutionResult."""
+
+    def __init__(self, result: BackendExecutionResult) -> None:
+        self._result = result
+
+    async def execute(self, sql: str, max_rows: int = 100) -> BackendExecutionResult:
+        return self._result
+
+    async def list_tables(self, schema=None):
+        return []
+
+    async def discover_tables(self, keywords, limit: int = 20):
+        return []
+
+    async def get_table_schema(self, table_name: str):
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+class TestPiiReviewRegressions:
+    """Regression tests reproducing all 12 Codex round-1 review findings."""
+
+    @staticmethod
+    def _cfg(
+        restricted: dict[str, list[str]],
+        *,
+        enforcement: str = "warn",
+        redaction: str = "redact",
+    ) -> PiiConfig:
+        return PiiConfig(
+            enabled=True,
+            enforcement=enforcement,
+            redaction=redaction,
+            restricted_columns=restricted,
+        )
+
+    # Finding 1: Column resolution misses schema-qualified unaliased tables and correlated subqueries
+    @pytest.mark.asyncio
+    async def test_f1_schema_qualified_unaliased_table_and_correlated_subquery(self, tmp_path):
+        pii = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        # 1a: Schema-qualified column referencing unqualified table in FROM
+        a_qual = analyze_sql_pii(
+            "SELECT main.users.email AS contact FROM users",
+            pii_config=pii,
+            dialect="sqlite",
+        )
+        assert len(a_qual.violations) == 1
+        assert a_qual.violations[0].column == "email"
+        assert a_qual.violations[0].output_column == "contact"
+        assert a_qual.redacted_output_indices == {0}
+
+        # 1b: Unqualified column inside correlated scalar subquery resolves to outer `users`
+        a_corr = analyze_sql_pii(
+            "SELECT (SELECT email FROM public_tbl LIMIT 1) AS contact FROM users",
+            pii_config=pii,
+            dialect="sqlite",
+        )
+        assert len(a_corr.violations) == 1
+        assert a_corr.violations[0].table == "users"
+        assert a_corr.violations[0].column == "email"
+        assert a_corr.redacted_output_indices == {0}
+
+        # Non-shadowing CTE still catches outer restricted column; shadowing CTE stays clean
+        a_shadow = analyze_sql_pii(
+            "WITH a AS (SELECT id, other AS email FROM public_tbl) "
+            "SELECT (SELECT email FROM a LIMIT 1) AS contact FROM users",
+            pii_config=pii,
+        )
+        assert a_shadow.violations == []
+
+        # End-to-end execution on SQLite verifies redaction of both 1a and 1b
+        dsn = _make_pii_sqlite_db(tmp_path)
+        cfg = Config(dsn=dsn, dialect="sqlite", pii=pii)
+        backend = DirectBackend(dsn=dsn)
+        await backend.connect()
+        try:
+            res_qual = await execute_query(
+                backend, "SELECT main.users.email AS contact FROM users ORDER BY id", cfg
+            )
+            assert res_qual.error is None
+            assert res_qual.rows == [["[REDACTED]"], [None]]
+
+            res_corr = await execute_query(
+                backend,
+                "SELECT (SELECT email FROM public_tbl LIMIT 1) AS contact FROM users ORDER BY id",
+                cfg,
+            )
+            assert res_corr.error is None
+            assert res_corr.rows == [["[REDACTED]"], [None]]
+        finally:
+            await backend.close()
+
+    # Finding 2: Wildcard and explicit column aliases lose lineage
+    @pytest.mark.asyncio
+    async def test_f2_wildcard_partial_and_table_column_aliases(self, tmp_path):
+        pii = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        # 2a: CTE with explicit column alias list over wildcard `SELECT *`
+        a_wc_alias = analyze_sql_pii(
+            "WITH x(k, c) AS (SELECT * FROM users) SELECT c FROM x", pii_config=pii
+        )
+        assert len(a_wc_alias.violations) == 1
+        assert a_wc_alias.violations[0].column == "email"
+        assert a_wc_alias.redacted_output_indices == {0}
+
+        # 2b: Partial alias list on explicit CTE projection preserves positional mapping & remainder
+        a_partial_hit = analyze_sql_pii(
+            "WITH x(c) AS (SELECT email, id FROM users) SELECT c FROM x", pii_config=pii
+        )
+        assert len(a_partial_hit.violations) == 1
+        assert a_partial_hit.violations[0].column == "email"
+        assert a_partial_hit.redacted_output_indices == {0}
+
+        a_partial_clean = analyze_sql_pii(
+            "WITH x(c) AS (SELECT email, id FROM users) SELECT id FROM x", pii_config=pii
+        )
+        assert a_partial_clean.violations == []
+
+        # 2c: Base table explicit column alias list `users AS u(k, c)`
+        a_tbl_alias = analyze_sql_pii(
+            "SELECT c FROM users AS u(k, c)", pii_config=pii, dialect="postgres"
+        )
+        assert len(a_tbl_alias.violations) == 1
+        assert a_tbl_alias.violations[0].column == "email"
+        assert a_tbl_alias.redacted_output_indices == {0}
+
+        # Verify real SQLite redaction for CTE column alias list over `SELECT *`
+        db_path = tmp_path / "f2.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            "CREATE TABLE users (id INTEGER, email TEXT);"
+            "INSERT INTO users VALUES (1, 'alice@example.com');"
+        )
+        conn.commit()
+        conn.close()
+        dsn = f"sqlite:///{db_path}"
+        cfg = Config(dsn=dsn, pii=pii)
+        backend = DirectBackend(dsn=dsn)
+        await backend.connect()
+        try:
+            res = await execute_query(
+                backend, "WITH x(k, c) AS (SELECT * FROM users) SELECT c FROM x", cfg
+            )
+            assert res.error is None
+            assert res.rows == [["[REDACTED]"]]
+        finally:
+            await backend.close()
+
+    # Finding 3: Trailing wildcard expressions and duplicate runtime column names leak
+    @pytest.mark.asyncio
+    async def test_f3_wildcard_trailing_expression_and_duplicate_join_columns(self, tmp_path):
+        pii = self._cfg({"users": ["email", "ssn"]}, enforcement="warn", redaction="redact")
+
+        # 3a: `SELECT *, LOWER(email) FROM users` redacts BOTH `email` and trailing `LOWER(email)`
+        a_trail = analyze_sql_pii("SELECT *, LOWER(email) FROM users", pii_config=pii)
+        assert -1 in a_trail.redacted_from_end_offsets
+        assert "email" in a_trail.wildcard_restricted_names
+
+        dsn = _make_pii_sqlite_db(tmp_path)
+        cfg = Config(dsn=dsn, dialect="sqlite", pii=pii)
+        backend = DirectBackend(dsn=dsn)
+        await backend.connect()
+        try:
+            res_trail = await execute_query(
+                backend, "SELECT *, LOWER(email) FROM users ORDER BY id", cfg
+            )
+            assert res_trail.error is None
+            assert "alice@example.com" not in str(res_trail.rows)
+            # First row: id=1, name='Alice', email=REDACTED, ssn=REDACTED, phone='555-0100', LOWER(email)=REDACTED
+            assert res_trail.rows[0][0] == 1
+            assert res_trail.rows[0][1] == "Alice"
+            assert res_trail.rows[0][2] == "[REDACTED]"
+            assert res_trail.rows[0][3] == "[REDACTED]"
+            assert res_trail.rows[0][4] == "555-0100"
+            assert res_trail.rows[0][-1] == "[REDACTED]"
+
+            # 3b: Duplicate columns from self-join wildcard (`email`, `email:1` in SQLite)
+            res_dup = await execute_query(
+                backend,
+                "SELECT * FROM (SELECT * FROM users u JOIN users v USING(id)) x ORDER BY id",
+                cfg,
+            )
+            assert res_dup.error is None
+            assert "alice@example.com" not in str(res_dup.rows)
+            assert "123-45-6789" not in str(res_dup.rows)
+            assert res_dup.rows[0][0] == 1
+        finally:
+            await backend.close()
+
+        # Also verify DuckDB-style `_1`, `_2` deduplication suffixes under wildcard
+        a_dup_duck = analyze_sql_pii(
+            "SELECT * FROM (SELECT * FROM users u JOIN users v USING(id)) x",
+            pii_config=pii,
+            dialect="duckdb",
+        )
+        red_rows, _, red_cols = apply_redaction(
+            ["id", "email", "email_1", "ssn", "ssn_1", "name_1"],
+            [[1, "alice@example.com", "alice@example.com", "123-45-6789", "123-45-6789", "Alice"]],
+            None,
+            a_dup_duck,
+            pii,
+        )
+        assert red_rows == [[1, "[REDACTED]", "[REDACTED]", "[REDACTED]", "[REDACTED]", "Alice"]]
+        assert set(red_cols) == {"email", "email_1", "ssn", "ssn_1"}
+
+    # Finding 4: Set operations lose positional lineage when a branch contains a wildcard,
+    # and UNION BY NAME drops unaliased restricted expressions
+    @pytest.mark.asyncio
+    async def test_f4_set_operations_wildcard_taint_and_union_by_name(self, tmp_path):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        # 4a: Positional UNION ALL with wildcard branch flags and redacts all positional columns
+        sql_union = "SELECT id, other FROM public_tbl UNION ALL SELECT * FROM users"
+        a_u = analyze_sql_pii(sql_union, pii_config=pii_block)
+        assert len(a_u.violations) >= 1
+        assert {0, 1}.issubset(a_u.redacted_output_indices)
+
+        # 4b: CTE wrapping wildcard UNION ALL -> selecting `other` must block & redact
+        sql_cte_union = (
+            "WITH x AS (SELECT id, other FROM public_tbl UNION ALL SELECT * FROM users) "
+            "SELECT other FROM x"
+        )
+        a_cu = analyze_sql_pii(sql_cte_union, pii_config=pii_block)
+        assert len(a_cu.violations) >= 1
+        assert a_cu.redacted_output_indices == {0}
+        checked_cu = check_query(sql_cte_union, Config(dialect="sqlite", pii=pii_block))
+        assert checked_cu.error is not None
+        assert "Blocked by PII / restricted-column policy:" in checked_cu.error
+
+        # Real SQLite execution where users has 2 columns (id, email) matching public_tbl (id, other)
+        db_path = tmp_path / "f4.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            "CREATE TABLE public_tbl (id INTEGER, other TEXT);"
+            "INSERT INTO public_tbl VALUES (1, 'safe');"
+            "CREATE TABLE users (id INTEGER, email TEXT);"
+            "INSERT INTO users VALUES (2, 'alice@example.com');"
+        )
+        conn.commit()
+        conn.close()
+        dsn = f"sqlite:///{db_path}"
+        backend = DirectBackend(dsn=dsn)
+        await backend.connect()
+        try:
+            cfg_r = Config(dsn=dsn, dialect="sqlite", pii=pii_redact)
+            res_u = await execute_query(backend, sql_union, cfg_r)
+            assert res_u.error is None
+            assert "alice@example.com" not in str(res_u.rows)
+
+            res_cu = await execute_query(backend, sql_cte_union, cfg_r)
+            assert res_cu.error is None
+            assert "alice@example.com" not in str(res_cu.rows)
+            assert res_cu.rows == [["[REDACTED]"], ["[REDACTED]"]]
+        finally:
+            await backend.close()
+
+        # 4c: DuckDB UNION ALL BY NAME preserves unaliased restricted expression
+        sql_by_name = (
+            "SELECT id, LOWER(email) FROM users "
+            "UNION ALL BY NAME "
+            "SELECT id, other FROM public_tbl"
+        )
+        a_bn = analyze_sql_pii(sql_by_name, pii_config=pii_redact, dialect="duckdb")
+        assert len(a_bn.violations) == 1
+        assert a_bn.violations[0].column == "email"
+        assert a_bn.redacted_output_indices == {1}
+        red_bn, _, _ = apply_redaction(
+            ["id", "lower(email)", "other"],
+            [[1, "alice@example.com", None], [100, None, "public-note"]],
+            None,
+            a_bn,
+            pii_redact,
+        )
+        assert red_bn == [[1, "[REDACTED]", None], [100, None, "public-note"]]
+
+    # Finding 5: Whole-row expressions and dynamic COLUMNS(...) bypass detection
+    def test_f5_whole_row_expressions_and_dynamic_columns(self):
+        pii = self._cfg({"users": ["email", "ssn"]}, enforcement="block", redaction="redact")
+
+        for sql, dialect in [
+            ("SELECT u AS customer FROM users u", "duckdb"),
+            ("SELECT TO_JSON(u) AS profile FROM users u", "duckdb"),
+            ("SELECT row_to_json(u) FROM users u", "postgres"),
+            ("SELECT u::text FROM users u", "postgres"),
+            ("SELECT CAST(u AS VARCHAR) FROM users u", "duckdb"),
+            ("SELECT TO_JSON(x) FROM (SELECT email FROM users) x", "duckdb"),
+        ]:
+            a = analyze_sql_pii(sql, pii_config=pii, dialect=dialect)
+            assert len(a.violations) >= 1, f"Expected violation for: {sql}"
+            assert a.redacted_output_indices == {0}, f"Expected ordinal 0 redacted for: {sql}"
+
+        # DuckDB COLUMNS(...) dynamic column selector
+        a_cols = analyze_sql_pii(
+            "SELECT COLUMNS('email') AS contact FROM users",
+            pii_config=pii,
+            dialect="duckdb",
+        )
+        assert len(a_cols.violations) >= 1
+        red_rows, _, _ = apply_redaction(
+            ["contact"], [["alice@example.com"]], None, a_cols, pii
+        )
+        assert red_rows == [["[REDACTED]"]]
+
+        # Leading safe column before COLUMNS(...) is preserved while COLUMNS(...) output is redacted
+        a_cols2 = analyze_sql_pii(
+            "SELECT id, COLUMNS('email') AS contact FROM users",
+            pii_config=pii,
+            dialect="duckdb",
+        )
+        assert len(a_cols2.violations) >= 1
+        red_rows2, _, _ = apply_redaction(
+            ["id", "contact"], [[1, "alice@example.com"]], None, a_cols2, pii
+        )
+        assert red_rows2 == [[1, "[REDACTED]"]]
+
+        # Whole-row on unrestricted table stays clean
+        a_clean = analyze_sql_pii(
+            "SELECT TO_JSON(p) AS obj FROM public_tbl p", pii_config=pii, dialect="duckdb"
+        )
+        assert a_clean.violations == []
+
+    # Finding 6: Backend errors disclose restricted values in responses and logs
+    @pytest.mark.asyncio
+    async def test_f6_backend_errors_sanitized_in_response_and_logs(self):
+        secret_val = "alice@example.com"
+        raw_err = f"Conversion Error: Could not convert string '{secret_val}' to INT32"
+        backend = _FailingBackend(BackendError(raw_err))
+        cfg = Config(
+            dialect="duckdb",
+            pii=self._cfg({"users": ["email"]}, enforcement="warn", redaction="none"),
+        )
+
+        captured_logs: list[str] = []
+        sink_id = logger.add(lambda msg: captured_logs.append(str(msg)), level="WARNING")
+        try:
+            # Projected restricted column causing backend error
+            res1 = await execute_query(backend, "SELECT CAST(email AS INTEGER) FROM users", cfg)
+            assert res1.error is not None
+            assert secret_val not in res1.error
+            assert "redacted" in res1.error.lower()
+
+            # WHERE-clause restricted column error side-channel also sanitized
+            res2 = await execute_query(
+                backend, "SELECT id FROM users WHERE CAST(email AS INTEGER) = 1", cfg
+            )
+            assert res2.error is not None
+            assert secret_val not in res2.error
+            assert "redacted" in res2.error.lower()
+
+            assert all(secret_val not in entry for entry in captured_logs)
+
+            # Unrestricted table still surfaces normal error details
+            res_public = await execute_query(
+                backend, "SELECT CAST(other AS INTEGER) FROM public_tbl", cfg
+            )
+            assert res_public.error is not None
+            assert "Conversion Error" in res_public.error
+        finally:
+            logger.remove(sink_id)
+
+    # Finding 7: Structured MCP proxy dict rows and unaligned/dict cells cannot bypass redaction
+    @pytest.mark.asyncio
+    async def test_f7_mcp_proxy_dict_rows_and_apply_redaction_defense_in_depth(self):
+        # 7a: `_parse_execution_result` normalizes dict rows against explicit `columns`
+        payload = json.dumps(
+            {
+                "columns": ["id", "email"],
+                "rows": [{"id": 1, "email": "alice@example.com"}],
+            }
+        )
+        call_result = SimpleNamespace(
+            content=[SimpleNamespace(text=payload)],
+            structured_content=None,
+            is_error=False,
+        )
+        parsed = _parse_execution_result(call_result, max_rows=100, elapsed_ms=4)
+        assert parsed.columns == ["id", "email"]
+        assert parsed.rows == [[1, "alice@example.com"]]
+
+        pii = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+        cfg = Config(dialect="sqlite", pii=pii)
+        res = await execute_query(
+            _StructuredResultBackend(parsed), "SELECT id, email FROM users", cfg
+        )
+        assert res.error is None
+        assert res.rows == [[1, "[REDACTED]"]]
+
+        # 7b: Defense-in-depth in `apply_redaction` refuses to leak unaligned or dict rows
+        analysis = analyze_sql_pii("SELECT id, email FROM users", pii_config=pii)
+        unaligned_rows = [[{"id": 1, "email": "alice@example.com"}]]
+        red_unaligned, _, _ = apply_redaction(
+            ["id", "email"], unaligned_rows, None, analysis, pii
+        )
+        assert "alice@example.com" not in str(red_unaligned)
+        assert red_unaligned == [["[REDACTED]"]]
+
+        dict_cell_rows = [[{"email": "alice@example.com"}, "alice@example.com"]]
+        red_dict_cell, _, _ = apply_redaction(
+            ["meta", "email"], dict_cell_rows, None, analysis, pii
+        )
+        assert "alice@example.com" not in str(red_dict_cell)
+        assert red_dict_cell == [["[REDACTED]", "[REDACTED]"]]
+
+    # Finding 8: Qualified EXCLUDE / EXCEPT only excludes the matching source
+    def test_f8_qualified_exclude_scopes_to_matching_source_only(self):
+        pii = self._cfg({"users": ["email"]}, enforcement="block", redaction="redact")
+
+        # Excluding v.email leaves u.email exposed
+        a_one = analyze_sql_pii(
+            "SELECT * EXCLUDE (v.email) FROM users u JOIN users v USING(id)",
+            pii_config=pii,
+            dialect="duckdb",
+        )
+        assert len(a_one.violations) == 1
+        assert a_one.violations[0].alias == "u"
+        assert "email" in a_one.wildcard_restricted_names
+
+        # Excluding both u.email and v.email clears the violation
+        a_both = analyze_sql_pii(
+            "SELECT * EXCLUDE (u.email, v.email) FROM users u JOIN users v USING(id)",
+            pii_config=pii,
+            dialect="duckdb",
+        )
+        assert a_both.violations == []
+
+    # Finding 9: Recursive CTE fixed-point lineage across column transfers
+    @pytest.mark.asyncio
+    async def test_f9_recursive_cte_cross_column_transfer(self, tmp_path):
+        pii = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+        sql_rec = (
+            "WITH RECURSIVE x(i, c, d) AS ("
+            "  SELECT 1, email, '' FROM users "
+            "  UNION ALL "
+            "  SELECT i + 1, '', c FROM x WHERE i = 1"
+            ") SELECT d FROM x"
+        )
+        a_rec = analyze_sql_pii(sql_rec, pii_config=pii, dialect="sqlite")
+        assert len(a_rec.violations) == 1
+        assert a_rec.violations[0].column == "email"
+        assert a_rec.redacted_output_indices == {0}
+
+        # Multi-hop transfer across 3 columns (email -> a -> b -> c)
+        sql_multi = (
+            "WITH RECURSIVE x(i, a, b, c) AS ("
+            "  SELECT 1, email, '', '' FROM users "
+            "  UNION ALL "
+            "  SELECT i + 1, '', a, b FROM x WHERE i < 3"
+            ") SELECT c FROM x"
+        )
+        a_multi = analyze_sql_pii(sql_multi, pii_config=pii, dialect="sqlite")
+        assert len(a_multi.violations) == 1
+        assert a_multi.violations[0].column == "email"
+        assert a_multi.redacted_output_indices == {0}
+
+        # End-to-end SQLite execution confirms `d` (which receives `email` on step 2) is redacted
+        dsn = _make_pii_sqlite_db(tmp_path)
+        cfg = Config(dsn=dsn, pii=pii)
+        backend = DirectBackend(dsn=dsn)
+        await backend.connect()
+        try:
+            res = await execute_query(backend, sql_rec, cfg)
+            assert res.error is None
+            assert "alice@example.com" not in str(res.rows)
+            assert any(row == ["[REDACTED]"] for row in res.rows)
+        finally:
+            await backend.close()
+
+    # Finding 10: Explicit YAML nulls in PII config must be rejected rather than silently falling back
+    @pytest.mark.parametrize(
+        "yaml_content",
+        [
+            "pii:\n  enabled: null\n",
+            "pii:\n  enforcement: null\n",
+            "pii:\n  redaction: null\n",
+            "pii:\n  restricted_columns: null\n",
+            "pii:\n  pii_columns: null\n",
+            "pii:\n  redact_placeholder: null\n",
+            "pii:\n  enabled: true\n  redaction: null\n  restricted_columns: [email]\n",
+        ],
+    )
+    def test_f10_yaml_nulls_rejected(self, tmp_path, yaml_content):
+        cfg_file = tmp_path / "null_pii.yaml"
+        cfg_file.write_text(yaml_content)
+        with pytest.raises((ValueError, TypeError)):
+            load_config(str(cfg_file))
+
+    def test_f10_from_dict_rejects_explicit_none(self):
+        for key in (
+            "enabled",
+            "enforcement",
+            "redaction",
+            "restricted_columns",
+            "pii_columns",
+            "redact_placeholder",
+        ):
+            with pytest.raises((ValueError, TypeError)):
+                PiiConfig.from_dict({key: None})
+
+    # Finding 11: Knowledge approve() re-validates scoping & table-less entry-level guardrails rejected
+    def test_f11_knowledge_approval_scoping_and_tableless_guardrails_rejected(self, tmp_path):
+        store = KnowledgeStore(str(tmp_path / ".sqlkeeper"))
+
+        # Empty `tables` with entry-level restricted_columns / partition_by / required_filters rejected
+        with pytest.raises(ValueError, match="at least one table"):
+            store.save_active(
+                "gotcha",
+                "identity",
+                "Tableless PII",
+                "Should fail",
+                tables=[],
+                restricted_columns=["email"],
+            )
+        with pytest.raises(ValueError, match="at least one table"):
+            store.propose(
+                "gotcha",
+                "identity",
+                "Tableless Staged PII",
+                "Should fail",
+                tables=[],
+                restricted_columns=["email"],
+            )
+        with pytest.raises(ValueError, match="at least one table"):
+            store.save_active(
+                "gotcha",
+                "identity",
+                "Tableless Partition",
+                "Should fail",
+                tables=[],
+                partition_by=["dt"],
+            )
+        with pytest.raises(ValueError, match="at least one table"):
+            store.save_active(
+                "gotcha",
+                "identity",
+                "Tableless Filter",
+                "Should fail",
+                tables=[],
+                required_filters=["tenant_id"],
+            )
+
+        # Editing a staged file to add a second table with entry-level restricted_columns
+        # must be rejected on approve() and leave the staged file untouched.
+        staged_path = Path(
+            store.propose(
+                "gotcha",
+                "identity",
+                "Tampered Staged PII",
+                "Email is PII.",
+                tables=["users"],
+                restricted_columns=["email"],
+            )
+        )
+        tampered = staged_path.read_text().replace(
+            "tables:\n- users\n", "tables:\n- users\n- orders\n"
+        )
+        staged_path.write_text(tampered)
+        with pytest.raises(ValueError, match="multiple tables"):
+            store.approve(str(staged_path))
+        assert staged_path.exists()
+
+        # Editing a staged file to clear `tables: []` with `pii_columns` also rejected on approve()
+        staged_empty = store.staging_dir / "2026-01-01_tableless.md"
+        staged_empty.write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: identity\n"
+            "status: staged\n"
+            "tables: []\n"
+            "pii_columns:\n"
+            "- email\n"
+            "---\n"
+            "# Tableless Staged\n\nBody.\n"
+        )
+        with pytest.raises(ValueError, match="at least one table"):
+            store.approve(str(staged_empty))
+        assert staged_empty.exists()
+
+    # Finding 12: Duplicate output column aliases do not over-redact unrelated columns
+    @pytest.mark.asyncio
+    async def test_f12_duplicate_aliases_redact_only_restricted_ordinal(self, tmp_path):
+        pii = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+        sql = "SELECT public_tbl.id, u.email AS id FROM public_tbl JOIN users u ON public_tbl.id = u.id"
+
+        a = analyze_sql_pii(sql, pii_config=pii, dialect="sqlite")
+        assert len(a.violations) == 1
+        assert a.redacted_output_indices == {1}
+        assert a.unpositioned_redacted_names == set()
+        assert a.wildcard_restricted_names == set()
+
+        # Unit redaction check
+        red_rows, _, red_cols = apply_redaction(
+            ["id", "id"], [[1, "alice@example.com"]], None, a, pii
+        )
+        assert red_rows == [[1, "[REDACTED]"]]
+        assert red_cols == ["id"]
+
+        # Real SQLite execution check with USING(id)
+        db_path = tmp_path / "f12.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            "CREATE TABLE a (id INTEGER);"
+            "INSERT INTO a VALUES (1);"
+            "CREATE TABLE users (id INTEGER, email TEXT);"
+            "INSERT INTO users VALUES (1, 'alice@example.com');"
+        )
+        conn.commit()
+        conn.close()
+        dsn = f"sqlite:///{db_path}"
+        cfg = Config(dsn=dsn, dialect="sqlite", pii=pii)
+        backend = DirectBackend(dsn=dsn)
+        await backend.connect()
+        try:
+            res = await execute_query(
+                backend, "SELECT a.id, u.email AS id FROM a JOIN users u USING(id)", cfg
+            )
+            assert res.error is None
+            assert res.rows == [[1, "[REDACTED]"]]
         finally:
             await backend.close()

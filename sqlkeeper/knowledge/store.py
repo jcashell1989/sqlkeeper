@@ -326,12 +326,18 @@ def _validate_guardrail_scoping(
     *,
     restricted_columns: list[str] | None = None,
 ) -> None:
-    """Reject ambiguous entry-level or unqualified per-table guardrails on multi-table entries."""
+    """Reject table-less, ambiguous entry-level, or unqualified per-table guardrails."""
     has_entry_guardrails = bool(
         _as_str_list(partition_by)
         or _as_str_list(required_filters)
         or _as_str_list(restricted_columns)
     )
+    if has_entry_guardrails and len(tables) == 0:
+        raise ValueError(
+            "Entry-level partition_by/required_filters/restricted_columns require at least one "
+            "table in `tables`; otherwise the guardrail rule would have no target table. "
+            'Specify `tables=["<table_name>"]` or use `table_rules`.'
+        )
     if has_entry_guardrails and len(tables) > 1:
         raise ValueError(
             "Entry-level partition_by/required_filters/restricted_columns cannot be applied when "
@@ -856,9 +862,31 @@ class KnowledgeStore:
         if not path.exists():
             raise FileNotFoundError(f"Staging file not found: {staging_file}")
 
-        entry = _parse_md(str(path))
+        entry = _parse_md(str(path), strict_frontmatter=True)
         safe_domain = _sanitize_domain(entry.domain or "general")
         valid_type = _validate_entry_type(entry.entry_type or "term_mapping")
+        norm_aliases = _normalize_aliases(entry.metadata.get("aliases"), strict=True)
+        norm_restricted = _dedup_str_list(
+            _normalize_entry_col_list(
+                entry.metadata.get("restricted_columns"),
+                field_name="restricted_columns",
+            ),
+            _normalize_entry_col_list(
+                entry.metadata.get("pii_columns"),
+                field_name="pii_columns",
+            ),
+        )
+        norm_table_rules = _normalize_table_rules(
+            entry.metadata.get("table_rules"), strict=True
+        )
+        effective_tables = _merge_tables(entry.tables, norm_table_rules)
+        _validate_guardrail_scoping(
+            effective_tables,
+            entry.partition_by,
+            entry.required_filters,
+            norm_table_rules,
+            restricted_columns=norm_restricted,
+        )
 
         domain_dir = _ensure_within(self.domains_dir / safe_domain, self.domains_dir)
         domain_dir.mkdir(parents=True, exist_ok=True)
@@ -871,14 +899,14 @@ class KnowledgeStore:
         frontmatter["status"] = "active"
         frontmatter["validated"] = date.today().isoformat()
         frontmatter["confidence"] = entry.metadata.get("confidence", "medium")
-        frontmatter["tables"] = entry.tables
-        if entry.aliases:
-            frontmatter["aliases"] = entry.aliases
-        if entry.restricted_columns:
+        frontmatter["tables"] = effective_tables
+        if norm_aliases:
+            frontmatter["aliases"] = norm_aliases
+        if norm_restricted:
             frontmatter.pop("pii_columns", None)
-            frontmatter["restricted_columns"] = entry.restricted_columns
-        if entry.table_rules:
-            frontmatter["table_rules"] = entry.table_rules
+            frontmatter["restricted_columns"] = norm_restricted
+        if norm_table_rules:
+            frontmatter["table_rules"] = norm_table_rules
 
         dest.write_text(_render_md(frontmatter, entry.title, entry.body))
         path.unlink()
@@ -923,6 +951,27 @@ class KnowledgeStore:
 
         entry = matches[0]
         target = _ensure_within(Path(entry.filepath), self.root)
+        norm_restricted = _dedup_str_list(
+            _normalize_entry_col_list(
+                entry.metadata.get("restricted_columns"),
+                field_name="restricted_columns",
+            ),
+            _normalize_entry_col_list(
+                entry.metadata.get("pii_columns"),
+                field_name="pii_columns",
+            ),
+        )
+        norm_table_rules = _normalize_table_rules(
+            entry.metadata.get("table_rules"), strict=True
+        )
+        effective_tables = _merge_tables(entry.tables, norm_table_rules)
+        _validate_guardrail_scoping(
+            effective_tables,
+            entry.partition_by,
+            entry.required_filters,
+            norm_table_rules,
+            restricted_columns=norm_restricted,
+        )
         entry.metadata["validated"] = date.today().isoformat()
 
         target.write_text(_render_md(dict(entry.metadata), entry.title, new_content))

@@ -181,11 +181,23 @@ async def run_preflight_check(
     except BackendAuthError:
         raise
     except Exception as exc:
-        logger.warning("Pre-flight estimation failed and was skipped: {}", exc)
+        if config.pii.enabled and checked.pii_violations:
+            exc_type = type(exc).__name__
+            logger.warning(
+                "Pre-flight estimation failed ({}; error detail redacted for PII safety) and was skipped",
+                exc_type,
+            )
+            diag = (
+                f"Pre-flight estimation failed ({exc_type}; error detail redacted "
+                "because the query references restricted/PII columns) and was skipped."
+            )
+        else:
+            logger.warning("Pre-flight estimation failed and was skipped: {}", exc)
+            diag = f"Pre-flight estimation failed and was skipped: {exc}"
         estimate = PreflightEstimate(
             supported=False,
             engine=type(backend).__name__,
-            diagnostic=f"Pre-flight estimation failed and was skipped: {exc}",
+            diagnostic=diag,
         )
 
     warnings, block_reason = evaluate_preflight_estimate(estimate, config)
@@ -320,6 +332,22 @@ async def execute_query(
     else:
         fetch_max = effective_limit
 
+    pii_analysis = (
+        analyze_sql_pii(
+            checked.sql_executed,
+            pii_config=config.pii,
+            table_rules=table_rules,
+            dialect=config.dialect or None,
+        )
+        if config.pii.enabled
+        else None
+    )
+    redact_backend_errors = bool(
+        config.pii.enabled
+        and pii_analysis is not None
+        and (pii_analysis.violations or pii_analysis.referenced_restricted_columns)
+    )
+
     start = time.monotonic()
     try:
         backend_res = await backend.execute(checked.sql_executed, max_rows=fetch_max)
@@ -327,7 +355,20 @@ async def execute_query(
         raise
     except BackendError as exc:
         elapsed_ms = int((time.monotonic() - start) * 1000)
-        logger.error("Query execution failed after {}ms: {}", elapsed_ms, exc)
+        if redact_backend_errors:
+            exc_type = type(exc).__name__
+            logger.error(
+                "Query execution failed after {}ms ({}; error detail redacted for PII safety)",
+                elapsed_ms,
+                exc_type,
+            )
+            error_text = (
+                f"Query execution failed on backend ({exc_type}; error detail redacted "
+                "because the query references restricted/PII columns)."
+            )
+        else:
+            logger.error("Query execution failed after {}ms: {}", elapsed_ms, exc)
+            error_text = _format_db_error(str(exc))
         return QueryResult(
             sql_executed=checked.sql_executed,
             execution_time_ms=elapsed_ms,
@@ -337,11 +378,24 @@ async def execute_query(
             preflight=checked.preflight,
             preflight_warnings=checked.preflight_warnings,
             pii_violations=checked.pii_violations,
-            error=_format_db_error(str(exc)),
+            error=error_text,
         )
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - start) * 1000)
-        logger.error("Query execution failed after {}ms: {}", elapsed_ms, exc)
+        if redact_backend_errors:
+            exc_type = type(exc).__name__
+            logger.error(
+                "Query execution failed after {}ms ({}; error detail redacted for PII safety)",
+                elapsed_ms,
+                exc_type,
+            )
+            error_text = (
+                f"Query execution failed on backend ({exc_type}; error detail redacted "
+                "because the query references restricted/PII columns)."
+            )
+        else:
+            logger.error("Query execution failed after {}ms: {}", elapsed_ms, exc)
+            error_text = _format_db_error(str(exc))
         return QueryResult(
             sql_executed=checked.sql_executed,
             execution_time_ms=elapsed_ms,
@@ -351,7 +405,7 @@ async def execute_query(
             preflight=checked.preflight,
             preflight_warnings=checked.preflight_warnings,
             pii_violations=checked.pii_violations,
-            error=_format_db_error(str(exc)),
+            error=error_text,
         )
 
     elapsed_ms = backend_res.execution_time_ms or int((time.monotonic() - start) * 1000)
@@ -364,13 +418,11 @@ async def execute_query(
     rows = backend_res.rows
     raw_text = backend_res.raw_text
     redacted_columns: list[str] = []
-    if config.pii.enabled and config.pii.redaction in ("redact", "hash"):
-        pii_analysis = analyze_sql_pii(
-            checked.sql_executed,
-            pii_config=config.pii,
-            table_rules=table_rules,
-            dialect=config.dialect or None,
-        )
+    if (
+        config.pii.enabled
+        and config.pii.redaction in ("redact", "hash")
+        and pii_analysis is not None
+    ):
         rows, raw_text, redacted_columns = apply_redaction(
             backend_res.columns,
             backend_res.rows,

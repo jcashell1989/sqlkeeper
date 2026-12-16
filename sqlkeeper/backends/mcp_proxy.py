@@ -729,6 +729,22 @@ def _try_parse_json(text: str, call_result: Any) -> Any:
         return None
 
 
+def _normalize_structured_row(row: Any, columns: list[str]) -> list[Any]:
+    """Normalize a structured MCP row (list, tuple, or column-keyed dict) into positional cells."""
+    if isinstance(row, (list, tuple)):
+        return list(row)
+    if isinstance(row, dict):
+        lower_map = {str(k).lower(): v for k, v in row.items()}
+        col_lowers = {c.lower() for c in columns}
+        if len(columns) > 1 or bool(col_lowers & set(lower_map.keys())):
+            return [
+                row[c] if c in row else lower_map.get(c.lower())
+                for c in columns
+            ]
+        return [row]
+    return [row]
+
+
 def _parse_execution_result(
     call_result: Any, *, max_rows: int, elapsed_ms: int
 ) -> BackendExecutionResult:
@@ -743,7 +759,7 @@ def _parse_execution_result(
             columns = [str(c) for c in raw_cols]
             truncated = len(raw_rows) > max_rows
             rows = [
-                list(r) if isinstance(r, (list, tuple)) else [r]
+                _normalize_structured_row(r, columns)
                 for r in raw_rows[:max_rows]
             ]
             return BackendExecutionResult(
