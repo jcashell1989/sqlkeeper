@@ -1872,15 +1872,8 @@ def _has_infix_not_like(
     not_node: exp.Not,
     source_sql: str | None,
     dialect: str | None,
-) -> bool:
-    """Return True when ``NOT`` appeared infix between the subject and pattern of ``LIKE/ILIKE ESCAPE``.
-
-    Distinguishes:
-    - ``name NOT ILIKE 's%' ESCAPE '#'`` -> True (DuckDB ``main.not_ilike_escape(...)``)
-    - ``NOT (name NOT ILIKE 's%' ESCAPE '#')`` -> inner True, outer False (DuckDB ``(NOT main.not_ilike_escape(...))``)
-    - ``NOT name ILIKE 's%' ESCAPE '#'`` -> False (DuckDB ``(NOT main.ilike_escape(...))``)
-    - ``NOT (name ILIKE 's%' ESCAPE '#')`` -> False (DuckDB ``(NOT main.ilike_escape(...))``)
-    """
+) -> bool | None:
+    """Return True for infix ``x NOT LIKE/ILIKE ... ESCAPE ...``, False for prefix ``NOT ...``, or None if ambiguous."""
     if not isinstance(not_node.this, exp.Escape):
         return False
     like_node = not_node.this.this
@@ -1888,19 +1881,25 @@ def _has_infix_not_like(
         return False
     if not source_sql:
         return True
-    if like_node.this is None or like_node.expression is None:
-        return True
+    if like_node.this is None:
+        return None
     _, subj_end = _node_source_span(like_node.this)
-    pat_start, _ = _node_source_span(like_node.expression)
-    if (
-        subj_end is None
-        or pat_start is None
-        or subj_end < 0
-        or pat_start <= subj_end
-        or pat_start > len(source_sql)
-    ):
-        return True
-    between = source_sql[subj_end + 1 : pat_start]
+    if subj_end is None or subj_end < 0 or subj_end >= len(source_sql):
+        return None
+    pat_start, _ = (
+        _node_source_span(like_node.expression)
+        if like_node.expression is not None
+        else (None, None)
+    )
+    esc_start, _ = (
+        _node_source_span(not_node.this.expression)
+        if not_node.this.expression is not None
+        else (None, None)
+    )
+    bound = pat_start if (pat_start is not None and pat_start > subj_end) else esc_start
+    if bound is None or bound <= subj_end or bound > len(source_sql):
+        return None
+    between = source_sql[subj_end + 1 : bound]
     if "not" not in between.lower():
         return False
     try:
@@ -1908,9 +1907,18 @@ def _has_infix_not_like(
         from sqlglot.tokens import TokenType
 
         tokens = Dialect.get_or_raise(dialect).tokenize(between)
-        return any(t.token_type == TokenType.NOT for t in tokens)
+        # Find the LAST `LIKE` / `ILIKE` token before the pattern/escape literal and check
+        # whether the token IMMEDIATELY before it is `NOT` (ignoring any `IS NOT NULL` inside
+        # the subject expression).
+        like_idx: int | None = None
+        for idx, tok in enumerate(tokens):
+            if tok.token_type in (TokenType.LIKE, TokenType.ILIKE):
+                like_idx = idx
+        if like_idx is None:
+            return None
+        return like_idx > 0 and tokens[like_idx - 1].token_type == TokenType.NOT
     except Exception:
-        return True
+        return None
 
 
 def _next_token_is_lparen(suffix: str, dialect: str | None) -> bool:
@@ -1936,153 +1944,124 @@ def _projection_source_tokens(
     source_sql: str | None,
     dialect: str | None,
 ) -> list[Any] | None:
-    """Return the exact SQLGlot tokens for ``select_expr.expressions[proj_idx]`` via sibling/FROM bounds."""
+    """Return the exact SQLGlot tokens for ``select_expr.expressions[proj_idx]``.
+
+    Locates the enclosing ``SELECT`` keyword via any anchored sibling projection or ``FROM``
+    clause, then splits the projection list forward at top-level commas (``paren_depth == 0``
+    and ``bracket_depth == 0``) so nested commas inside arrays or calls never confuse boundaries.
+    """
     if not source_sql:
         return None
     exprs = select_expr.expressions
     if proj_idx < 0 or proj_idx >= len(exprs):
         return None
+
+    # Find an anchor offset inside this SELECT (any sibling projection or FROM clause that
+    # does not contain a nested SELECT whose inner SELECT keyword would mislead the scan).
+    anchor_offset: int | None = None
+    for sib in exprs:
+        if sib.find(exp.Select) is not None:
+            continue
+        s, _ = _node_source_span(sib)
+        if s is not None:
+            anchor_offset = s
+            break
+    if anchor_offset is None and select_expr.args.get("from_") is not None:
+        from_node = select_expr.args["from_"]
+        if from_node.find(exp.Select) is None:
+            s, _ = _node_source_span(from_node)
+            if s is not None:
+                anchor_offset = s
+    if anchor_offset is None or anchor_offset <= 0 or anchor_offset > len(source_sql):
+        return None
+
     try:
         from sqlglot.dialects.dialect import Dialect
         from sqlglot.tokens import TokenType
 
         d_inst = Dialect.get_or_raise(dialect)
-        # 1. Bounded on the right by the next projection sibling
-        if proj_idx + 1 < len(exprs):
-            next_start, _ = _node_source_span(exprs[proj_idx + 1])
-            if next_start is not None and 0 < next_start <= len(source_sql):
-                toks = d_inst.tokenize(source_sql[:next_start])
-                idx = len(toks) - 1
-                while idx >= 0 and toks[idx].token_type != TokenType.COMMA:
-                    idx -= 1
-                if idx > 0:
-                    idx -= 1
-                    collected: list[Any] = []
-                    p_depth = 0
-                    b_depth = 0
-                    stop_types = {
-                        TokenType.COMMA,
-                        TokenType.SELECT,
-                        TokenType.DISTINCT,
-                        TokenType.ALL,
-                    }
-                    while idx >= 0:
-                        tt = toks[idx].token_type
-                        if tt == TokenType.R_PAREN:
-                            p_depth += 1
-                        elif tt == TokenType.L_PAREN:
-                            if p_depth == 0:
-                                break
-                            p_depth -= 1
-                        elif tt == TokenType.R_BRACKET:
-                            b_depth += 1
-                        elif tt == TokenType.L_BRACKET:
-                            if b_depth == 0:
-                                break
-                            b_depth -= 1
-                        elif p_depth == 0 and b_depth == 0 and tt in stop_types:
-                            break
-                        collected.append(toks[idx])
-                        idx -= 1
-                    if collected:
-                        collected.reverse()
-                        return collected
+        # Walk backward from the anchor offset to find the enclosing SELECT keyword.
+        prefix_toks = d_inst.tokenize(source_sql[:anchor_offset])
+        p_depth = 0
+        b_depth = 0
+        sel_start_char: int | None = None
+        for idx in range(len(prefix_toks) - 1, -1, -1):
+            tt = prefix_toks[idx].token_type
+            if tt == TokenType.R_PAREN:
+                p_depth += 1
+            elif tt == TokenType.L_PAREN:
+                if p_depth > 0:
+                    p_depth -= 1
+            elif tt == TokenType.R_BRACKET:
+                b_depth += 1
+            elif tt == TokenType.L_BRACKET:
+                if b_depth > 0:
+                    b_depth -= 1
+            elif tt == TokenType.SELECT and p_depth == 0 and b_depth == 0:
+                sel_start_char = prefix_toks[idx].end + 1
+                break
+        if sel_start_char is None or sel_start_char >= len(source_sql):
+            return None
 
-        # 2. Bounded on the left by the previous projection sibling
-        if proj_idx > 0:
-            _, prev_end = _node_source_span(exprs[proj_idx - 1])
-            if prev_end is not None and 0 <= prev_end < len(source_sql):
-                toks = d_inst.tokenize(source_sql[prev_end + 1 :])
-                idx = 0
-                p_depth = 0
-                b_depth = 0
-                while idx < len(toks):
-                    tt = toks[idx].token_type
-                    if tt == TokenType.L_PAREN:
-                        p_depth += 1
-                    elif tt == TokenType.R_PAREN and p_depth > 0:
-                        p_depth -= 1
-                    elif tt == TokenType.L_BRACKET:
-                        b_depth += 1
-                    elif tt == TokenType.R_BRACKET and b_depth > 0:
-                        b_depth -= 1
-                    elif p_depth == 0 and b_depth == 0 and tt == TokenType.COMMA:
-                        idx += 1
-                        break
-                    idx += 1
-                collected = []
-                p_depth = 0
-                b_depth = 0
-                stop_after = {
-                    TokenType.COMMA,
-                    TokenType.FROM,
-                    TokenType.WHERE,
-                    TokenType.UNION,
-                    TokenType.INTERSECT,
-                    TokenType.EXCEPT,
-                    TokenType.ORDER_BY,
-                    TokenType.LIMIT,
-                    TokenType.SEMICOLON,
-                }
-                while idx < len(toks):
-                    tt = toks[idx].token_type
-                    if tt == TokenType.L_PAREN:
-                        p_depth += 1
-                    elif tt == TokenType.R_PAREN:
-                        if p_depth == 0:
-                            break
-                        p_depth -= 1
-                    elif tt == TokenType.L_BRACKET:
-                        b_depth += 1
-                    elif tt == TokenType.R_BRACKET:
-                        if b_depth == 0:
-                            break
-                        b_depth -= 1
-                    elif p_depth == 0 and b_depth == 0 and tt in stop_after:
-                        break
-                    collected.append(toks[idx])
-                    idx += 1
-                if collected:
-                    return collected
-
-        # 3. Single projection bounded by FROM clause
-        if len(exprs) == 1 and select_expr.args.get("from_") is not None:
-            from_start, _ = _node_source_span(select_expr.args["from_"])
-            if from_start is not None and 0 < from_start <= len(source_sql):
-                toks = d_inst.tokenize(source_sql[:from_start])
-                idx = len(toks) - 1
-                while idx >= 0 and toks[idx].token_type != TokenType.FROM:
-                    idx -= 1
-                if idx > 0:
-                    idx -= 1
-                    collected = []
-                    p_depth = 0
-                    b_depth = 0
-                    stop_types = {TokenType.SELECT, TokenType.DISTINCT, TokenType.ALL}
-                    while idx >= 0:
-                        tt = toks[idx].token_type
-                        if tt == TokenType.R_PAREN:
-                            p_depth += 1
-                        elif tt == TokenType.L_PAREN:
-                            if p_depth == 0:
-                                break
-                            p_depth -= 1
-                        elif tt == TokenType.R_BRACKET:
-                            b_depth += 1
-                        elif tt == TokenType.L_BRACKET:
-                            if b_depth == 0:
-                                break
-                            b_depth -= 1
-                        elif p_depth == 0 and b_depth == 0 and tt in stop_types:
-                            break
-                        collected.append(toks[idx])
-                        idx -= 1
-                    if collected:
-                        collected.reverse()
-                        return collected
+        # Tokenize forward from immediately after SELECT and split top-level projections.
+        after_toks = d_inst.tokenize(source_sql[sel_start_char:])
+        i = 0
+        n = len(after_toks)
+        # Skip optional DISTINCT / ALL modifiers immediately after SELECT.
+        while i < n and after_toks[i].token_type in (TokenType.DISTINCT, TokenType.ALL):
+            i += 1
+        stop_after = {
+            TokenType.FROM,
+            TokenType.WHERE,
+            TokenType.GROUP_BY,
+            TokenType.HAVING,
+            TokenType.QUALIFY,
+            TokenType.WINDOW,
+            TokenType.UNION,
+            TokenType.INTERSECT,
+            TokenType.EXCEPT,
+            TokenType.ORDER_BY,
+            TokenType.LIMIT,
+            TokenType.OFFSET,
+            TokenType.SEMICOLON,
+        }
+        cur_idx = 0
+        cur_tokens: list[Any] = []
+        p_depth = 0
+        b_depth = 0
+        while i < n:
+            tok = after_toks[i]
+            tt = tok.token_type
+            if tt == TokenType.L_PAREN:
+                p_depth += 1
+            elif tt == TokenType.R_PAREN:
+                if p_depth == 0:
+                    break
+                p_depth -= 1
+            elif tt == TokenType.L_BRACKET:
+                b_depth += 1
+            elif tt == TokenType.R_BRACKET:
+                if b_depth == 0:
+                    break
+                b_depth -= 1
+            elif p_depth == 0 and b_depth == 0:
+                if tt == TokenType.COMMA:
+                    if cur_idx == proj_idx:
+                        return cur_tokens or None
+                    cur_idx += 1
+                    cur_tokens = []
+                    i += 1
+                    continue
+                if tt in stop_after:
+                    break
+            if cur_idx == proj_idx:
+                cur_tokens.append(tok)
+            i += 1
+        if cur_idx == proj_idx and cur_tokens:
+            return cur_tokens
+        return None
     except Exception:
         return None
-    return None
 
 
 def _canonicalize_duckdb_ast(
@@ -2111,7 +2090,7 @@ def _canonicalize_duckdb_ast(
         nonlocal case_copied_nodes
         # Record before child recursion whether `NOT` was infix `name NOT ILIKE ... ESCAPE ...`
         # (not parenthesized `NOT (name ...)` and not prefix `NOT name ILIKE ... ESCAPE ...`).
-        direct_not_escape = _has_infix_not_like(cur, source_sql, dialect)
+        direct_not_escape = _has_infix_not_like(cur, source_sql, dialect) is True
         for arg_key, arg_val in list(cur.args.items()):
             child_in_window = (isinstance(cur, exp.Window) and arg_key == "this") or (
                 in_window_target and isinstance(cur, exp.Filter) and arg_key == "this"
