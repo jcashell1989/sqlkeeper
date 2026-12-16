@@ -413,20 +413,25 @@ def load_config(config_path: str | None = None) -> Config:
             data = _load_yaml_dict(resolved_config_file)
             data.setdefault("repo_root", str(resolved_config_file.parent))
 
-    # Join relative knowledge_dir from YAML against the config file's directory
+    # Join relative repo_root and knowledge_dir from YAML against the config file's directory
     # without collapsing `..` or following symlinks so downstream symlink guards see every segment.
-    if (
-        resolved_config_file is not None
-        and isinstance(data.get("knowledge_dir"), str)
-        and data["knowledge_dir"].strip()
-    ):
-        yaml_kdir = Path(data["knowledge_dir"].strip()).expanduser()
-        if not yaml_kdir.is_absolute():
-            data["knowledge_dir"] = os.path.join(
-                str(resolved_config_file.parent), str(yaml_kdir)
-            )
-        else:
-            data["knowledge_dir"] = str(yaml_kdir)
+    if resolved_config_file is not None:
+        if isinstance(data.get("repo_root"), str) and data["repo_root"].strip():
+            yaml_rr = Path(data["repo_root"].strip()).expanduser()
+            if not yaml_rr.is_absolute():
+                data["repo_root"] = os.path.join(
+                    str(resolved_config_file.parent), str(yaml_rr)
+                )
+            else:
+                data["repo_root"] = str(yaml_rr)
+        if isinstance(data.get("knowledge_dir"), str) and data["knowledge_dir"].strip():
+            yaml_kdir = Path(data["knowledge_dir"].strip()).expanduser()
+            if not yaml_kdir.is_absolute():
+                data["knowledge_dir"] = os.path.join(
+                    str(resolved_config_file.parent), str(yaml_kdir)
+                )
+            else:
+                data["knowledge_dir"] = str(yaml_kdir)
 
     # Normalize optional top-level mcp_proxy alias into backend
     backend_data: dict[str, Any] = {}

@@ -769,3 +769,84 @@ class TestSqlkeeperInitExistingProject:
             (proj_h2 / ".sqlkeeper" / "domains" / "finance.md").read_text().split("---", 2)[1]
         )
         assert "finance.metrics" not in (fin_fm2.get("columns") or {})
+
+    def test_round5_regressions_relative_repo_root_filtered_from_db_and_latin1_dbt(
+        self, tmp_path, monkeypatch
+    ):
+        import sqlite3
+
+        runner = CliRunner()
+        outside = tmp_path / "outside_r5"
+        outside.mkdir()
+
+        # 1. Relative repo_root in YAML resolves against project dir (not caller cwd symlink)
+        caller = tmp_path / "caller_r5"
+        caller.mkdir()
+        (caller / "data").symlink_to(outside)
+        proj_rr = tmp_path / "proj_rel_rr"
+        (proj_rr / "schema" / "sales").mkdir(parents=True)
+        (proj_rr / "schema" / "sales" / "orders.sql").write_text(
+            "CREATE TABLE sales.orders (id INT);"
+        )
+        (proj_rr / "sqlkeeper.yaml").write_text("repo_root: data\n")
+        monkeypatch.chdir(caller)
+        res_rr = runner.invoke(cli, ["init", str(proj_rr)])
+        assert res_rr.exit_code == 0, res_rr.output
+        assert list(outside.iterdir()) == []
+        assert (proj_rr / "data" / ".sqlkeeper" / "domains" / "sales.md").is_file()
+
+        # 2. Filtered --from-db reseeding emits a single metadata comment and drops renamed/removed cols
+        db_path = tmp_path / "filtered_seed.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            "CREATE TABLE a (id INTEGER, old_a TEXT); CREATE TABLE b (id INTEGER, col_b TEXT);"
+        )
+        conn.close()
+        dsn = f"sqlite:///{db_path}"
+        proj_db = tmp_path / "proj_db_filter"
+        proj_db.mkdir()
+        assert runner.invoke(cli, ["init", str(proj_db), "--no-seed"]).exit_code == 0
+        cfg_file = str(proj_db / "sqlkeeper.yaml")
+        assert (
+            runner.invoke(cli, ["--config", cfg_file, "--dsn", dsn, "knowledge", "seed", "--from-db"]).exit_code
+            == 0
+        )
+
+        # Rename column in `a` and run filtered reseed for `a` only
+        conn = sqlite3.connect(db_path)
+        conn.executescript("DROP TABLE a; CREATE TABLE a (id INTEGER, new_a TEXT);")
+        conn.close()
+        assert (
+            runner.invoke(
+                cli,
+                ["--config", cfg_file, "--dsn", dsn, "knowledge", "seed", "--from-db", "--include", "a"],
+            ).exit_code
+            == 0
+        )
+
+        # Drop `new_a` from `a` and reseed `a` again -> `new_a` must not linger, only 1 meta comment
+        conn = sqlite3.connect(db_path)
+        conn.executescript("DROP TABLE a; CREATE TABLE a (id INTEGER);")
+        conn.close()
+        assert (
+            runner.invoke(
+                cli,
+                ["--config", cfg_file, "--dsn", dsn, "knowledge", "seed", "--from-db", "--include", "a"],
+            ).exit_code
+            == 0
+        )
+        cat_text = (proj_db / ".sqlkeeper" / "domains" / "default.md").read_text()
+        assert cat_text.count("sqlkeeper:seeded_columns:") == 1
+        cat_fm = yaml.safe_load(cat_text.split("---", 2)[1])
+        assert cat_fm["columns"]["a"] == ["id"]
+        assert cat_fm["columns"]["b"] == ["id", "col_b"]
+
+        # 3. Non-UTF8 (Latin-1) dbt YAML degrades cleanly without aborting init
+        proj_l1 = tmp_path / "proj_latin1_dbt"
+        (proj_l1 / "dbt" / "models").mkdir(parents=True)
+        (proj_l1 / "dbt" / "dbt_project.yml").write_text("name: demo\n")
+        (proj_l1 / "dbt" / "models" / "latin1.yml").write_bytes(
+            b"models:\n  - name: caf\xe9_orders\n"
+        )
+        res_l1 = runner.invoke(cli, ["init", str(proj_l1)])
+        assert res_l1.exit_code == 0, res_l1.output

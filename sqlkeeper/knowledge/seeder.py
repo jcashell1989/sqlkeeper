@@ -734,9 +734,9 @@ def _parse_dbt_yaml(
 ) -> list[tuple[str, dict[str, Any]]]:
     """Parse a dbt schema YAML file (models: / sources:) into (domain, model_dict) pairs."""
     try:
-        raw_text = yml_file.read_text()
-    except OSError as exc:
-        logger.warning("Failed to read dbt YAML {}: {}", yml_file, exc)
+        raw_text = yml_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Failed to read dbt YAML {} ({})", yml_file, type(exc).__name__)
         return []
     try:
         data = yaml.safe_load(raw_text)
@@ -994,14 +994,6 @@ def _upsert_domain_catalog(
     _ensure_within(filepath, knowledge_path)
     start_marker = _SECTION_START_TMPL.format(name=section_name)
     end_marker = _SECTION_END_TMPL.format(name=section_name)
-    seeded_cols_payload = {
-        tbl: list(dict.fromkeys(columns_by_table.get(tbl) or []))
-        for tbl in dict.fromkeys([*tables, *columns_by_table.keys()])
-    }
-    meta_comment = (
-        f"<!-- sqlkeeper:seeded_columns:{json.dumps(seeded_cols_payload, sort_keys=True, separators=(',', ':'))} -->"
-    )
-    wrapped_section = f"{start_marker}\n{section_markdown.strip()}\n{meta_comment}\n{end_marker}"
 
     if filepath.exists():
         existing_text = filepath.read_text()
@@ -1033,6 +1025,23 @@ def _upsert_domain_catalog(
             merged_cols[tbl] = combined
         elif prev_generated:
             merged_cols.pop(tbl, None)
+
+    # Preserve tracked seeded-column metadata for tables not updated in a filtered run,
+    # and emit exactly one metadata comment at the end of the managed section.
+    seeded_cols_payload: dict[str, list[str]] = {
+        tbl: sorted(cols) for tbl, cols in previously_seeded_cols.items() if cols
+    }
+    for tbl in affected_tables:
+        new_cols = list(dict.fromkeys(columns_by_table.get(tbl) or []))
+        if new_cols:
+            seeded_cols_payload[tbl] = new_cols
+        else:
+            seeded_cols_payload.pop(tbl, None)
+    clean_section_markdown = _SEEDED_COLS_META_RE.sub("", section_markdown).strip()
+    meta_comment = (
+        f"<!-- sqlkeeper:seeded_columns:{json.dumps(seeded_cols_payload, sort_keys=True, separators=(',', ':'))} -->"
+    )
+    wrapped_section = f"{start_marker}\n{clean_section_markdown}\n{meta_comment}\n{end_marker}"
 
     existing_rules = existing_fm.get("table_rules")
     merged_rules: dict[str, dict[str, list[str]]] = {}
@@ -1126,6 +1135,8 @@ def _read_existing_database_subsections(filepath: Path) -> dict[str, str]:
     current_lines: list[str] = []
 
     for line in section.splitlines():
+        if _SEEDED_COLS_META_RE.match(line.strip()):
+            continue
         heading = _DB_SUBSECTION_HEADING_RE.match(line.strip())
         if heading:
             if current_table is not None:
