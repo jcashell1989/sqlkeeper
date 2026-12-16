@@ -53,7 +53,23 @@ SUPPORTED_SQL_CLIS: frozenset[str] = frozenset(
 _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHELL_SEPARATORS: frozenset[str] = frozenset({"&&", "||", "|", ";", "&", "\n", "(", ")"})
 _SHELL_REDIRECTS: frozenset[str] = frozenset(
-    {">", ">>", "<", "<<", "<<<", "2>", "2>>", "&>", "&>>", "1>", "1>>"}
+    {
+        ">",
+        ">>",
+        "<",
+        "<<",
+        "<<<",
+        ">&",
+        "<&",
+        "2>",
+        "2>>",
+        "2>&",
+        "&>",
+        "&>>",
+        "1>",
+        "1>>",
+        "1>&",
+    }
 )
 _SQL_CLI_MENTION_RE = re.compile(
     r"(?:^|[\s;|&(`$])(?:\S*/)?(psql|sqlite3|duckdb|mysql|mariadb|trino|snowsql|bq)(?:$|[\s;|&)`])"
@@ -62,7 +78,8 @@ _ENV_VALUE_FLAGS: frozenset[str] = frozenset({"-u", "--unset", "-C", "--chdir", 
 _PSQL_VALUE_SHORT_FLAGS: frozenset[str] = frozenset(
     {"d", "f", "F", "h", "L", "o", "p", "P", "R", "T", "U", "v"}
 )
-_MYSQL_VALUE_SHORT_FLAGS: frozenset[str] = frozenset({"u", "p", "h", "P", "D", "S", "I"})
+_MYSQL_VALUE_SHORT_FLAGS: frozenset[str] = frozenset({"u", "h", "P", "D", "S", "I"})
+_MYSQL_OPTIONAL_VALUE_SHORT_FLAGS: frozenset[str] = frozenset({"p"})
 _SNOWSQL_VALUE_SHORT_FLAGS: frozenset[str] = frozenset(
     {"a", "u", "d", "s", "r", "w", "c", "f", "o", "D", "h", "p"}
 )
@@ -358,11 +375,17 @@ def extract_sql_from_mcp(
     return ExtractionResult(queries=(), source="none")
 
 
-def _scan_dollar_subshell(command: str, start_idx: int) -> tuple[str, int]:
-    """Scan ``$(...)`` starting at ``$`` and return ``(inner_text, next_idx)``."""
+def _scan_dollar_subshell(command: str, start_idx: int, *, _depth: int = 0) -> tuple[str, int]:
+    """Scan ``$(...)`` starting at ``$`` and return ``(inner_text, next_idx)``.
+
+    Recursively scans nested ``$(...)`` substitutions so each substitution has
+    its own independent POSIX quoting state (e.g. ``echo "$(echo "$(psql -c 'SELECT 1')")"``).
+    """
+    if _depth > 16:
+        raise ValueError("Nested command substitution depth limit exceeded")
     n = len(command)
     i = start_idx + 2  # skip "$("
-    depth = 1
+    paren_depth = 1
     in_single = False
     in_double = False
     inner_start = i
@@ -379,9 +402,13 @@ def _scan_dollar_subshell(command: str, start_idx: int) -> tuple[str, int]:
                 continue
             if ch == '"':
                 in_double = False
-            elif ch == "$" and i + 1 < n and command[i + 1] == "(":
-                depth += 1
-                i += 2
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                _, i = _scan_dollar_subshell(command, i, _depth=_depth + 1)
+                continue
+            if ch == "`":
+                _, i = _scan_backtick_subshell(command, i)
                 continue
             i += 1
             continue
@@ -397,16 +424,18 @@ def _scan_dollar_subshell(command: str, start_idx: int) -> tuple[str, int]:
             i += 1
             continue
         if ch == "$" and i + 1 < n and command[i + 1] == "(":
-            depth += 1
-            i += 2
+            _, i = _scan_dollar_subshell(command, i, _depth=_depth + 1)
+            continue
+        if ch == "`":
+            _, i = _scan_backtick_subshell(command, i)
             continue
         if ch == "(":
-            depth += 1
+            paren_depth += 1
             i += 1
             continue
         if ch == ")":
-            depth -= 1
-            if depth == 0:
+            paren_depth -= 1
+            if paren_depth == 0:
                 return command[inner_start:i], i + 1
             i += 1
             continue
@@ -482,22 +511,18 @@ def _tokenize_shell_typed(command: str) -> tuple[list[tuple[str, str]], list[str
         # Multi-character and single-character unquoted shell operators/redirects
         if ch in (";", "|", "&", "(", ")", "<", ">"):
             _flush()
-            if command.startswith("<<<", i):
-                tokens.append(("op", "<<<"))
+            if command.startswith(("<<<", "&>>"), i):
+                tokens.append(("op", command[i : i + 3]))
                 i += 3
-            elif command.startswith(("&&", "||", "<<", ">>", "&>"), i):
-                if command.startswith("&>>", i):
-                    tokens.append(("op", "&>>"))
-                    i += 3
-                else:
-                    tokens.append(("op", command[i : i + 2]))
-                    i += 2
+            elif command.startswith(("&&", "||", "<<", ">>", "&>", ">&", "<&"), i):
+                tokens.append(("op", command[i : i + 2]))
+                i += 2
             else:
                 tokens.append(("op", ch))
                 i += 1
             continue
 
-        # File-descriptor redirects like 2>, 2>>, 1>
+        # File-descriptor redirects like 2>, 2>>, 2>&1, 1>, 0<&3
         if (
             ch.isdigit()
             and not has_word
@@ -510,8 +535,11 @@ def _tokenize_shell_typed(command: str) -> tuple[list[tuple[str, str]], list[str
                 j += 1
             if j < n and command[j] in ("<", ">"):
                 op_end = j + 1
-                while op_end < n and command[op_end] == command[j] and op_end - j < 3:
+                if op_end < n and command[op_end] == "&":
                     op_end += 1
+                else:
+                    while op_end < n and command[op_end] == command[j] and op_end - j < 3:
+                        op_end += 1
                 tokens.append(("op", command[i:op_end]))
                 i = op_end
                 continue
@@ -611,7 +639,7 @@ def _split_shell_segments(tokens: list[tuple[str, str]]) -> list[list[str]]:
                     current = []
                 skip_redirect_target = False
                 continue
-            if tok in _SHELL_REDIRECTS or re.match(r"^\d*[<>]+$", tok):
+            if tok in _SHELL_REDIRECTS or re.match(r"^\d*(?:[<>]+|[<>]&)$", tok):
                 skip_redirect_target = True
                 continue
         if skip_redirect_target:
@@ -690,6 +718,7 @@ def _extract_flag_queries(
     long_flags: tuple[str, ...],
     *,
     value_short_flags: frozenset[str] = frozenset(),
+    optional_value_short_flags: frozenset[str] = frozenset(),
 ) -> list[str]:
     queries: list[str] = []
     short_letters = {flag[1] for flag in short_flags if len(flag) == 2 and flag.startswith("-")}
@@ -729,6 +758,12 @@ def _extract_flag_queries(
                         i += 2
                     else:
                         raise ValueError(f"Missing SQL argument after -{ch}")
+                    consumed = True
+                    break
+                if ch in optional_value_short_flags:
+                    # Optional-value short flags (e.g. mysql -p / -pSECRET) only consume
+                    # an attached suffix in the same token, never the next argv element.
+                    i += 1
                     consumed = True
                     break
                 if ch in value_short_flags:
@@ -871,7 +906,11 @@ def _extract_segment_queries(segment: list[str]) -> list[str]:
         )
     if cli_name in {"mysql", "mariadb"}:
         return _extract_flag_queries(
-            args, ("-e",), ("--execute",), value_short_flags=_MYSQL_VALUE_SHORT_FLAGS
+            args,
+            ("-e",),
+            ("--execute",),
+            value_short_flags=_MYSQL_VALUE_SHORT_FLAGS,
+            optional_value_short_flags=_MYSQL_OPTIONAL_VALUE_SHORT_FLAGS,
         )
     if cli_name == "trino":
         return _extract_flag_queries(args, (), ("--execute",))

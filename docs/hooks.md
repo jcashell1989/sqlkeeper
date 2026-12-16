@@ -119,7 +119,7 @@ Pass flags such as `--strict` or `--dialect postgres` inside `command` if needed
 | Outcome | JSON emitted to `stdout` | Effect in Cursor |
 | :--- | :--- | :--- |
 | Blocked SQL, strict warning, or checker failure | `{"permission": "deny", "user_message": "...", "agent_message": "..."}` | Blocks the action and shows the reason to both user and agent. |
-| Allowed SQL with warnings (non-strict) | `beforeMCPExecution` / `beforeShellExecution`: `{"permission": "allow", "user_message": "...", "agent_message": "..."}`; `preToolUse`: `{"permission": "allow", "additional_context": "..."}` | Allows the action. **Client limitation:** Cursor's `beforeMCPExecution` and `beforeShellExecution` execution paths do not currently forward messages on allowed calls; use `--strict` (or `filter_enforcement: block`) to guarantee guardrail enforcement, or `preToolUse` where `additional_context` is supported. |
+| Allowed SQL with warnings (non-strict) | `beforeMCPExecution` / `beforeShellExecution`: `{"permission": "allow", "user_message": "...", "agent_message": "..."}`; `preToolUse`: `{"permission": "allow", "additional_context": "..."}` | Allows the action. **Client limitation:** Cursor's `beforeMCPExecution` and `beforeShellExecution` execution hooks do not forward messages on allowed calls, and Cursor's current hook docs only document `additional_context` on post-tool events. The adapter emits these JSON fields for compatibility, but verified client warning delivery on allowed Cursor calls is not guaranteed; use `--strict` (or `filter_enforcement: block`) to enforce guardrails reliably in Cursor. |
 | Allowed clean SQL or non-SQL tool | `{"permission": "allow"}` | Allows the action. |
 
 ### Smoke-test Cursor locally
@@ -193,7 +193,7 @@ You have two ways to block queries that omit `partition_by` or `required_filters
 1. **Per-hook strict mode**: Pass `--strict` to the hook script or set `SQLKEEPER_HOOK_STRICT=1`. The hook forwards `--strict` to `sqlkeeper check`, which exits `1` (`ok: false`) whenever any guardrail warning fires.
 2. **Project-wide filter enforcement**: Configure `filter_enforcement: block` (or selectively `partition_filter_enforcement: block` / `required_filter_enforcement: block`) in `sqlkeeper.yaml`. In blocking mode, both `sqlkeeper check` (even without `--strict`) and `run_query` reject queries missing required filters.
 
-Leave both unset to run in default **warn** mode: destructive/mutating SQL is still blocked, while missing-filter warnings are surfaced to the agent without blocking execution.
+Leave both unset to run in default **warn** mode: destructive/mutating SQL is still blocked, while missing-filter warnings are emitted in hook JSON without blocking execution (verified to reach the agent in Claude Code via `additionalContext`; in Cursor, warning display on allowed calls is not guaranteed—see Limitations below).
 
 ---
 
@@ -232,7 +232,7 @@ CLI flags override the corresponding environment variables.
 
 ### Limitations
 
-- **Cursor warning delivery on allowed execution hooks**: Cursor's `beforeShellExecution` and `beforeMCPExecution` hooks ignore message fields when `"permission": "allow"` is returned. To ensure missing-filter guardrails are never silently missed in Cursor, pass `--strict` or set `filter_enforcement: block` in `sqlkeeper.yaml`.
+- **Cursor warning delivery on allowed calls**: Cursor's `beforeShellExecution` and `beforeMCPExecution` hooks ignore message fields when `"permission": "allow"` is returned, and Cursor's current hook reference only documents `additional_context` on post-tool events. Although `cursor_sql_check.py` includes warning text in its emitted JSON, do not rely on non-blocking warnings being shown in Cursor; pass `--strict` or set `filter_enforcement: block` in `sqlkeeper.yaml` for guaranteed enforcement.
 - **Claude Code startup failure handling**: `"onFailure": "block"` requires Claude Code 2.1.295+. On older Claude Code versions, if `python3` is missing or the hook crashes before emitting JSON, the client may fail open.
 
 - **Non-inline SQL in shell commands**: Shell extraction inspects inline CLI arguments only. It does **not** read SQL from interactive shells (`psql mydb`), script files (`psql -f migration.sql`), stdin redirection (`sqlite3 demo.db < dump.sql`), heredocs (`psql <<'EOF'`), piped stdin (`echo "..." | psql`), or general-purpose languages (`python -c "..."`, `node -e "..."`).

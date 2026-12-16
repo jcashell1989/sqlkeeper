@@ -582,6 +582,9 @@ class TestHookReviewRegressions:
             "sqlite3 -separator '|' demo.db 'DELETE FROM sales.orders'",
             'echo "$(psql -c \'DELETE FROM sales.orders\')"',
             "echo `psql -c 'DELETE FROM sales.orders'`",
+            "mysql -p -e 'DELETE FROM sales.orders'",
+            "mysql -psecret_e -e 'DELETE FROM sales.orders'",
+            "psql 2>&1 -c 'DELETE FROM sales.orders'",
         ],
     )
     def test_both_adapters_deny_tricky_shell_sql_invocations(
@@ -622,6 +625,30 @@ class TestHookReviewRegressions:
             },
         )
         assert claude_out == {}
+
+    def test_nested_double_quoted_command_substitution_allows_valid_sql(
+        self, sqlkeeper_project: Path
+    ):
+        nested_cmd = 'echo "$(echo "$(psql -c \'SELECT 1\')")"'
+        _, claude_out = _run_hook(
+            CLAUDE_HOOK,
+            {
+                "tool_name": "Bash",
+                "tool_input": {"command": nested_cmd},
+                "cwd": str(sqlkeeper_project),
+            },
+        )
+        assert claude_out == {}
+
+        _, cursor_out = _run_hook(
+            CURSOR_HOOK,
+            {
+                "hook_event_name": "beforeShellExecution",
+                "command": nested_cmd,
+                "workspace_roots": [str(sqlkeeper_project)],
+            },
+        )
+        assert cursor_out == {"permission": "allow"}
 
     def test_claude_settings_matcher_dispatches_documented_mcp_tools_and_sets_on_failure(
         self, sqlkeeper_project: Path
