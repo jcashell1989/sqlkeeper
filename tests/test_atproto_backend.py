@@ -4453,3 +4453,115 @@ class TestRound7ReviewRegressions:
             else:
                 client.delete_record(alice, LEXICON_ID, "r1", access_jwt=direct_jwt)
         assert direct_jwt not in str(exc_info.value)
+
+
+class TestRound8ReviewRegressions:
+    """Targeted regression tests for both Codex round-8 review findings on PR #48."""
+
+    def test_r8_finding1_partial_write_is_atomic_and_leaves_no_partial_md_or_tmp(
+        self, tmp_path, monkeypatch
+    ):
+        import sqlkeeper.knowledge.atproto as atproto_mod
+
+        dest = tmp_path / "remotes" / "sales" / "rule.md"
+        orig_ntf = atproto_mod.tempfile.NamedTemporaryFile
+
+        class _FailingAfterPartialWrite:
+            def __init__(self, real_cm):
+                self._real_cm = real_cm
+                self._fh = None
+
+            def __enter__(self):
+                self._fh = self._real_cm.__enter__()
+                return self
+
+            @property
+            def name(self):
+                return self._fh.name
+
+            def write(self, data: str):
+                # Write a parseable frontmatter prefix then crash mid-write
+                self._fh.write(data[: min(len(data), 120)])
+                self._fh.flush()
+                raise OSError("simulated disk full mid-write")
+
+            def flush(self):
+                self._fh.flush()
+
+            def __exit__(self, exc_type, exc, tb):
+                return self._real_cm.__exit__(exc_type, exc, tb)
+
+        monkeypatch.setattr(
+            atproto_mod.tempfile,
+            "NamedTemporaryFile",
+            lambda *a, **kw: _FailingAfterPartialWrite(orig_ntf(*a, **kw)),
+        )
+        content = (
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n"
+            "tables:\n  - sales.orders\npartition_by:\n  - order_date\n---\n"
+            "# Partial\n\n" + ("x" * 5000) + "\n"
+        )
+        with pytest.raises(OSError, match="disk full"):
+            atproto_mod._safe_write_text(dest, content, base_dir=tmp_path / "remotes", root_dir=tmp_path)
+
+        # Destination .md must NOT exist and temp file must have been cleaned up
+        assert not dest.exists()
+        assert list(dest.parent.glob("*.md")) == []
+        assert list(dest.parent.glob("*.tmp")) == []
+
+    def test_r8_finding2_readonly_sync_dir_and_orphan_cache_reconciliation(self, tmp_path):
+        import os
+
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        for idx, tbl, col in ((1, "sales.orders", "order_date"), (2, "sales.items", "item_date")):
+            pds.seed_record(
+                bob,
+                f"sales--rule-{idx}",
+                {
+                    "$type": LEXICON_ID,
+                    "type": "gotcha",
+                    "domain": "sales",
+                    "title": f"Rule {idx}",
+                    "tables": [tbl],
+                    "partition_by": [col],
+                    "status": "active",
+                    "body": f"Body {idx}.",
+                    "updatedAt": "2026-03-01T00:00:00Z",
+                },
+            )
+
+        # 2a. Read-only _sync prevents manifest write BEFORE publishing active cache files
+        k1 = tmp_path / "k_r8_readonly"
+        sync_dir = k1 / "_sync"
+        sync_dir.mkdir(parents=True, exist_ok=True)
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(k1), cfg, transport=pds.transport)
+        os.chmod(sync_dir, 0o500)
+        try:
+            with pytest.raises(PermissionError):
+                b1.pull()
+            assert b1.get_table_rules() == []
+        finally:
+            os.chmod(sync_dir, 0o700)
+        b1.close()
+
+        # 2b. Even if manifest was lost/corrupted leaving orphaned cached files on disk,
+        # the next complete pull against an empty remote reconciles and prunes them!
+        k2 = tmp_path / "k_r8_reconcile"
+        b2 = AtprotoKnowledgeBackend(str(k2), cfg, transport=pds.transport)
+        rep = b2.pull()
+        assert len(rep.pulled) == 2
+        assert len(b2.get_table_rules()) == 2
+
+        # Simulate lost manifest while cached files remain on disk and remote is emptied
+        (k2 / "_sync" / "atproto_state.json").unlink()
+        pds.repos[(bob, LEXICON_ID)].clear()
+
+        rep_reconcile = b2.pull()
+        assert rep_reconcile.errors == []
+        assert len(rep_reconcile.deleted) == 2
+        assert b2.get_table_rules() == []
+        b2.close()

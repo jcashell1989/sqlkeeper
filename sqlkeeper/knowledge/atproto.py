@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1789,7 +1791,7 @@ def _assert_no_symlink_components(path: Path, *, stop_at: Path) -> None:
 
 
 def _safe_write_text(dest: Path, text: str, *, base_dir: Path, root_dir: Path | None = None) -> None:
-    """Write ``text`` to ``dest`` after rejecting symlinks and verifying containment."""
+    """Atomically write ``text`` to ``dest`` after rejecting symlinks and verifying containment."""
     anchor = root_dir or base_dir
     _assert_no_symlink_components(dest, stop_at=anchor)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1797,7 +1799,28 @@ def _safe_write_text(dest: Path, text: str, *, base_dir: Path, root_dir: Path | 
     resolved = _ensure_within(dest, base_dir)
     if resolved.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink: {resolved}")
-    resolved.write_text(text, encoding="utf-8")
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=resolved.parent,
+            prefix=".sqlkeeper_tmp_",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, resolved)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 class AtprotoKnowledgeBackend:
@@ -2177,6 +2200,22 @@ class AtprotoKnowledgeBackend:
         """Return ``(relative_posix_path, entry)`` for local entries under ``domains/`` only."""
         entries, _ = self._discover_local_authored_entries()
         return entries
+
+    def _remote_cache_scope_dir(
+        self,
+        *,
+        pds_url: str,
+        repo_did: str,
+        collection: str,
+        space: str | None = None,
+    ) -> Path:
+        safe_pds = pds_cache_key(pds_url)
+        safe_did = _safe_fs_slug(repo_did, max_len=48, prefix="did")
+        safe_col = _safe_fs_slug(collection, max_len=48, prefix="col")
+        if space:
+            safe_space = _safe_fs_slug(space, max_len=48, prefix="space")
+            return self.remotes_dir / safe_pds / safe_did / safe_col / "spaces" / safe_space
+        return self.remotes_dir / safe_pds / safe_did / safe_col
 
     def _remote_cache_path(
         self,
@@ -3254,6 +3293,7 @@ class AtprotoKnowledgeBackend:
                     batch_rkeys.add(triple)
 
             seen_pulled_keys_for_did: set[str] = set()
+            seen_dest_paths_for_did: set[Path] = set()
             malformed_items = 0
             for item in raw_items:
                 raw_uri = item.get("uri")
@@ -3964,6 +4004,7 @@ class AtprotoKnowledgeBackend:
                     rkey=rkey,
                     space=record_space,
                 )
+                seen_dest_paths_for_did.add(dest.resolve())
                 rel_dest = dest.relative_to(self.root).as_posix()
                 prev_pulled = pulled_state.get(skey)
 
@@ -4080,13 +4121,6 @@ class AtprotoKnowledgeBackend:
                         report.errors.append(err_msg)
                         logger.warning("{}", err_msg)
 
-                _safe_write_text(
-                    dest,
-                    _render_md(frontmatter, title, body),
-                    base_dir=self.remotes_dir,
-                    root_dir=self.root,
-                )
-                self._store._invalidate_path(dest)
                 new_pulled_entry: dict[str, Any] = {
                     "uri": raw_uri,
                     "pds_url": pds_url,
@@ -4102,7 +4136,27 @@ class AtprotoKnowledgeBackend:
                 }
                 if remaining_stale_paths:
                     new_pulled_entry["stale_filepaths"] = remaining_stale_paths
+                # Persist manifest intent BEFORE publishing the new cache file so a
+                # read-only/unwritable `_sync` directory fails before creating untracked
+                # active rules on disk.
+                prev_entry_backup = pulled_state.get(skey)
                 pulled_state[skey] = new_pulled_entry
+                try:
+                    self._save_sync_state(state)
+                except Exception:
+                    if prev_entry_backup is None:
+                        pulled_state.pop(skey, None)
+                    else:
+                        pulled_state[skey] = prev_entry_backup
+                    raise
+
+                _safe_write_text(
+                    dest,
+                    _render_md(frontmatter, title, body),
+                    base_dir=self.remotes_dir,
+                    root_dir=self.root,
+                )
+                self._store._invalidate_path(dest)
                 report.pulled.append(
                     SyncItem(
                         rkey=rkey,
@@ -4182,6 +4236,63 @@ class AtprotoKnowledgeBackend:
                         action="deleted",
                     )
                 )
+
+            # Reconcile on-disk cache subtree for (pds_url, target_did, collection[, space])
+            # so any orphaned `.md` files left behind by a previous crash or failed manifest
+            # write are cleaned up once a complete remote listing succeeds.
+            if not dry_run:
+                scope_cache_dir = self._remote_cache_scope_dir(
+                    pds_url=pds_url,
+                    repo_did=target_did,
+                    collection=collection,
+                    space=effective_scope.space,
+                )
+                if scope_cache_dir.exists() and not scope_cache_dir.is_symlink():
+                    tracked_pending_paths: set[Path] = set()
+                    for pmeta in pulled_state.values():
+                        if not isinstance(pmeta, dict):
+                            continue
+                        fp_rel = str(pmeta.get("filepath", ""))
+                        if fp_rel:
+                            tracked_pending_paths.add((self.root / fp_rel).resolve())
+                        for sp_rel in pmeta.get("stale_filepaths", []) or []:
+                            if sp_rel:
+                                tracked_pending_paths.add((self.root / str(sp_rel)).resolve())
+                    for orphan_md in sorted(scope_cache_dir.rglob("*.md")):
+                        try:
+                            _assert_no_symlink_components(orphan_md, stop_at=self.root)
+                            resolved_orphan = _ensure_within(orphan_md, self.remotes_dir)
+                        except ValueError:
+                            continue
+                        if (
+                            resolved_orphan in seen_dest_paths_for_did
+                            or resolved_orphan in tracked_pending_paths
+                        ):
+                            continue
+                        rel_orphan = resolved_orphan.relative_to(self.root).as_posix()
+                        try:
+                            resolved_orphan.unlink()
+                            self._store._invalidate_path(resolved_orphan)
+                        except OSError as exc:
+                            err_msg = (
+                                f"Failed to remove orphaned cached file '{rel_orphan}': {exc}"
+                            )
+                            report.errors.append(err_msg)
+                            logger.warning("{}", err_msg)
+                        else:
+                            report.deleted.append(
+                                SyncItem(
+                                    rkey=resolved_orphan.stem,
+                                    uri="",
+                                    authority=target_did,
+                                    space=effective_scope.space,
+                                    domain=resolved_orphan.parent.name,
+                                    title=resolved_orphan.stem,
+                                    filepath=rel_orphan,
+                                    action="deleted",
+                                    reason="orphaned cache file reconciled",
+                                )
+                            )
 
         return report, conflict_paths, conflict_rkeys, remote_cids_by_did, complete_listing_dids
 
