@@ -52,9 +52,19 @@ SUPPORTED_SQL_CLIS: frozenset[str] = frozenset(
 
 _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHELL_SEPARATORS: frozenset[str] = frozenset({"&&", "||", "|", ";", "&", "\n", "(", ")"})
-_SHELL_REDIRECTS: frozenset[str] = frozenset({">", ">>", "<", "<<", "<<<", "2>", "2>>", "&>", "1>"})
+_SHELL_REDIRECTS: frozenset[str] = frozenset(
+    {">", ">>", "<", "<<", "<<<", "2>", "2>>", "&>", "&>>", "1>", "1>>"}
+)
 _SQL_CLI_MENTION_RE = re.compile(
-    r"(?:^|[\s;|&(])(?:\S*/)?(psql|sqlite3|duckdb|mysql|mariadb|trino|snowsql|bq)(?:$|[\s;|&)])"
+    r"(?:^|[\s;|&(`$])(?:\S*/)?(psql|sqlite3|duckdb|mysql|mariadb|trino|snowsql|bq)(?:$|[\s;|&)`])"
+)
+_ENV_VALUE_FLAGS: frozenset[str] = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"})
+_PSQL_VALUE_SHORT_FLAGS: frozenset[str] = frozenset(
+    {"d", "f", "F", "h", "L", "o", "p", "P", "R", "T", "U", "v"}
+)
+_MYSQL_VALUE_SHORT_FLAGS: frozenset[str] = frozenset({"u", "p", "h", "P", "D", "S", "I"})
+_SNOWSQL_VALUE_SHORT_FLAGS: frozenset[str] = frozenset(
+    {"a", "u", "d", "s", "r", "w", "c", "f", "o", "D", "h", "p"}
 )
 
 _TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -235,7 +245,9 @@ def parse_config(argv: list[str] | None, *, description: str) -> HookConfig:
 def _normalize_mcp_basename(tool_name: str) -> str:
     lower = tool_name.strip().lower()
     if "__" in lower:
-        return lower.split("__")[-1]
+        lower = lower.split("__")[-1]
+    if ":" in lower:
+        lower = lower.split(":")[-1]
     return lower
 
 
@@ -326,46 +338,284 @@ def extract_sql_from_mcp(
     if not is_sql:
         return ExtractionResult(queries=(), source="none")
 
+    found_queries: list[str] = []
     for key in config.sql_args:
         if key in parsed_input:
             val = parsed_input[key]
             if isinstance(val, str):
-                return ExtractionResult(queries=(val,), source="mcp")
-            return ExtractionResult(
-                error=(
-                    f"MCP tool '{tool_name}' supplied non-string SQL argument "
-                    f"'{key}' ({type(val).__name__})."
-                ),
-                source="mcp",
-            )
+                found_queries.append(val)
+            else:
+                return ExtractionResult(
+                    error=(
+                        f"MCP tool '{tool_name}' supplied non-string SQL argument "
+                        f"'{key}' ({type(val).__name__})."
+                    ),
+                    source="mcp",
+                )
 
+    if found_queries:
+        return ExtractionResult(queries=tuple(found_queries), source="mcp")
     return ExtractionResult(queries=(), source="none")
 
 
-def _tokenize_shell(command: str) -> list[str]:
-    lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    lex.commenters = ""
-    return list(lex)
+def _scan_dollar_subshell(command: str, start_idx: int) -> tuple[str, int]:
+    """Scan ``$(...)`` starting at ``$`` and return ``(inner_text, next_idx)``."""
+    n = len(command)
+    i = start_idx + 2  # skip "$("
+    depth = 1
+    in_single = False
+    in_double = False
+    inner_start = i
+    while i < n:
+        ch = command[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            elif ch == "$" and i + 1 < n and command[i + 1] == "(":
+                depth += 1
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            depth += 1
+            i += 2
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth == 0:
+                return command[inner_start:i], i + 1
+            i += 1
+            continue
+        i += 1
+    raise ValueError("Unclosed command substitution '$('")
 
 
-def _split_shell_segments(tokens: list[str]) -> list[list[str]]:
+def _scan_backtick_subshell(command: str, start_idx: int) -> tuple[str, int]:
+    """Scan `` `...` `` starting at the opening backtick and return ``(inner_text, next_idx)``."""
+    n = len(command)
+    i = start_idx + 1
+    buf: list[str] = []
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = command[i + 1]
+            if nxt in ("`", "$", "\\"):
+                buf.append(nxt)
+            else:
+                buf.append("\\")
+                buf.append(nxt)
+            i += 2
+            continue
+        if ch == "`":
+            return "".join(buf), i + 1
+        buf.append(ch)
+        i += 1
+    raise ValueError("Unclosed backtick command substitution")
+
+
+def _tokenize_shell_typed(command: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Tokenize a POSIX shell string while preserving quote vs operator boundaries.
+
+    Returns ``(tokens, subcommands)`` where each token is ``("op", text)`` for
+    unquoted shell operators/redirects or ``("word", text)`` for command words
+    and quoted arguments. Any ``$(...)`` or backtick command substitutions
+    (outside single quotes) are collected in ``subcommands`` for recursive inspection.
+    """
+    tokens: list[tuple[str, str]] = []
+    subcommands: list[str] = []
+    buf: list[str] = []
+    has_word = False
+    n = len(command)
+    i = 0
+
+    def _flush() -> None:
+        nonlocal has_word
+        if has_word or buf:
+            tokens.append(("word", "".join(buf)))
+            buf.clear()
+            has_word = False
+
+    while i < n:
+        ch = command[i]
+
+        if ch in (" ", "\t", "\r"):
+            _flush()
+            i += 1
+            continue
+
+        if ch == "\n":
+            _flush()
+            tokens.append(("op", "\n"))
+            i += 1
+            continue
+
+        # Unquoted shell comment starting at a token boundary
+        if ch == "#" and not has_word and not buf:
+            while i < n and command[i] != "\n":
+                i += 1
+            continue
+
+        # Multi-character and single-character unquoted shell operators/redirects
+        if ch in (";", "|", "&", "(", ")", "<", ">"):
+            _flush()
+            if command.startswith("<<<", i):
+                tokens.append(("op", "<<<"))
+                i += 3
+            elif command.startswith(("&&", "||", "<<", ">>", "&>"), i):
+                if command.startswith("&>>", i):
+                    tokens.append(("op", "&>>"))
+                    i += 3
+                else:
+                    tokens.append(("op", command[i : i + 2]))
+                    i += 2
+            else:
+                tokens.append(("op", ch))
+                i += 1
+            continue
+
+        # File-descriptor redirects like 2>, 2>>, 1>
+        if (
+            ch.isdigit()
+            and not has_word
+            and not buf
+            and i + 1 < n
+            and command[i + 1] in ("<", ">")
+        ):
+            j = i
+            while j < n and command[j].isdigit():
+                j += 1
+            if j < n and command[j] in ("<", ">"):
+                op_end = j + 1
+                while op_end < n and command[op_end] == command[j] and op_end - j < 3:
+                    op_end += 1
+                tokens.append(("op", command[i:op_end]))
+                i = op_end
+                continue
+
+        if ch == "'":
+            has_word = True
+            i += 1
+            end = command.find("'", i)
+            if end == -1:
+                raise ValueError("No closing quotation")
+            buf.append(command[i:end])
+            i = end + 1
+            continue
+
+        if ch == '"':
+            has_word = True
+            i += 1
+            closed = False
+            while i < n:
+                dc = command[i]
+                if dc == "\\" and i + 1 < n:
+                    nxt = command[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    if nxt in ('"', "\\", "$", "`"):
+                        buf.append(nxt)
+                    else:
+                        buf.append("\\")
+                        buf.append(nxt)
+                    i += 2
+                    continue
+                if dc == '"':
+                    i += 1
+                    closed = True
+                    break
+                if dc == "$" and i + 1 < n and command[i + 1] == "(":
+                    inner, next_i = _scan_dollar_subshell(command, i)
+                    subcommands.append(inner)
+                    buf.append(command[i:next_i])
+                    i = next_i
+                    continue
+                if dc == "`":
+                    inner, next_i = _scan_backtick_subshell(command, i)
+                    subcommands.append(inner)
+                    buf.append(command[i:next_i])
+                    i = next_i
+                    continue
+                buf.append(dc)
+                i += 1
+            if not closed:
+                raise ValueError("No closing quotation")
+            continue
+
+        if ch == "\\" and i + 1 < n:
+            if command[i + 1] == "\n":
+                i += 2
+                continue
+            has_word = True
+            buf.append(command[i + 1])
+            i += 2
+            continue
+
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            has_word = True
+            inner, next_i = _scan_dollar_subshell(command, i)
+            subcommands.append(inner)
+            buf.append(command[i:next_i])
+            i = next_i
+            continue
+
+        if ch == "`":
+            has_word = True
+            inner, next_i = _scan_backtick_subshell(command, i)
+            subcommands.append(inner)
+            buf.append(command[i:next_i])
+            i = next_i
+            continue
+
+        has_word = True
+        buf.append(ch)
+        i += 1
+
+    _flush()
+    return tokens, subcommands
+
+
+def _split_shell_segments(tokens: list[tuple[str, str]]) -> list[list[str]]:
     segments: list[list[str]] = []
     current: list[str] = []
     skip_redirect_target = False
-    for tok in tokens:
-        if tok in _SHELL_SEPARATORS:
-            if current:
-                segments.append(current)
-                current = []
-            skip_redirect_target = False
-            continue
+    for kind, tok in tokens:
+        if kind == "op":
+            if tok in _SHELL_SEPARATORS:
+                if current:
+                    segments.append(current)
+                    current = []
+                skip_redirect_target = False
+                continue
+            if tok in _SHELL_REDIRECTS or re.match(r"^\d*[<>]+$", tok):
+                skip_redirect_target = True
+                continue
         if skip_redirect_target:
             skip_redirect_target = False
-            continue
-        if tok in _SHELL_REDIRECTS or re.match(r"^\d*[<>]+$", tok):
-            skip_redirect_target = True
             continue
         current.append(tok)
     if current:
@@ -377,17 +627,58 @@ def _strip_command_prefixes(segment: list[str]) -> list[str]:
     idx = 0
     while idx < len(segment):
         tok = segment[idx]
-        if tok.startswith("#"):
-            return []
         if _ENV_ASSIGNMENT_RE.match(tok):
             idx += 1
             continue
         if tok == "env":
             idx += 1
-            while idx < len(segment) and (
-                segment[idx].startswith("-") or _ENV_ASSIGNMENT_RE.match(segment[idx])
-            ):
+            while idx < len(segment):
+                arg = segment[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if _ENV_ASSIGNMENT_RE.match(arg):
+                    idx += 1
+                    continue
+                if arg in _ENV_VALUE_FLAGS:
+                    idx += 2
+                    continue
+                if any(arg.startswith(f"{flag}=") for flag in _ENV_VALUE_FLAGS if flag.startswith("--")):
+                    idx += 1
+                    continue
+                if arg.startswith(("-u", "-C", "-S", "-P")) and len(arg) > 2:
+                    idx += 1
+                    continue
+                if arg.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if tok == "command":
+            idx += 1
+            while idx < len(segment) and segment[idx] in {"-p", "-v", "-V", "--"}:
+                was_dd = segment[idx] == "--"
                 idx += 1
+                if was_dd:
+                    break
+            continue
+        if tok == "exec":
+            idx += 1
+            while idx < len(segment):
+                arg = segment[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg == "-a":
+                    idx += 2
+                    continue
+                if arg in {"-c", "-l"}:
+                    idx += 1
+                    continue
+                break
+            continue
+        if tok == "nohup":
+            idx += 1
             continue
         break
     return segment[idx:]
@@ -397,14 +688,15 @@ def _extract_flag_queries(
     args: list[str],
     short_flags: tuple[str, ...],
     long_flags: tuple[str, ...],
+    *,
+    value_short_flags: frozenset[str] = frozenset(),
 ) -> list[str]:
     queries: list[str] = []
+    short_letters = {flag[1] for flag in short_flags if len(flag) == 2 and flag.startswith("-")}
     i = 0
     while i < len(args):
         tok = args[i]
         if tok == "--":
-            break
-        if tok.startswith("#"):
             break
         matched = False
         for flag in long_flags:
@@ -414,27 +706,41 @@ def _extract_flag_queries(
                     i += 2
                     matched = True
                     break
-            elif tok.startswith(f"{flag}="):
+                raise ValueError(f"Missing SQL argument after {flag}")
+            if tok.startswith(f"{flag}="):
                 queries.append(tok.split("=", 1)[1])
                 i += 1
                 matched = True
                 break
         if matched:
             continue
-        for flag in short_flags:
-            if tok == flag:
-                if i + 1 < len(args):
-                    queries.append(args[i + 1])
-                    i += 2
-                    matched = True
+
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1 and short_letters:
+            cluster = tok[1:]
+            consumed = False
+            for pos, ch in enumerate(cluster):
+                if ch in short_letters:
+                    rest = cluster[pos + 1 :]
+                    if rest:
+                        queries.append(rest)
+                        i += 1
+                    elif i + 1 < len(args):
+                        queries.append(args[i + 1])
+                        i += 2
+                    else:
+                        raise ValueError(f"Missing SQL argument after -{ch}")
+                    consumed = True
                     break
-            elif len(flag) == 2 and tok.startswith(flag) and len(tok) > 2:
-                queries.append(tok[2:])
-                i += 1
-                matched = True
-                break
-        if not matched:
-            i += 1
+                if ch in value_short_flags:
+                    if pos == len(cluster) - 1:
+                        i += 2
+                    else:
+                        i += 1
+                    consumed = True
+                    break
+            if consumed:
+                continue
+        i += 1
     return queries
 
 
@@ -560,18 +866,37 @@ def _extract_segment_queries(segment: list[str]) -> list[str]:
     args = cleaned[1:]
 
     if cli_name == "psql":
-        return _extract_flag_queries(args, ("-c",), ("--command",))
+        return _extract_flag_queries(
+            args, ("-c",), ("--command",), value_short_flags=_PSQL_VALUE_SHORT_FLAGS
+        )
     if cli_name in {"mysql", "mariadb"}:
-        return _extract_flag_queries(args, ("-e",), ("--execute",))
+        return _extract_flag_queries(
+            args, ("-e",), ("--execute",), value_short_flags=_MYSQL_VALUE_SHORT_FLAGS
+        )
     if cli_name == "trino":
         return _extract_flag_queries(args, (), ("--execute",))
     if cli_name == "snowsql":
-        return _extract_flag_queries(args, ("-q",), ("--query",))
+        return _extract_flag_queries(
+            args, ("-q",), ("--query",), value_short_flags=_SNOWSQL_VALUE_SHORT_FLAGS
+        )
     if cli_name in {"sqlite3", "duckdb"}:
         return _extract_sqlite_or_duckdb_queries(cli_name, args)
     if cli_name == "bq":
         return _extract_bq_queries(args)
     return []
+
+
+def _extract_shell_queries_recursive(command: str, *, depth: int = 0) -> list[str]:
+    if depth > 8:
+        raise ValueError("Nested command substitution depth limit exceeded.")
+    tokens, subcommands = _tokenize_shell_typed(command)
+    queries: list[str] = []
+    for segment in _split_shell_segments(tokens):
+        queries.extend(_extract_segment_queries(segment))
+    for subcmd in subcommands:
+        if subcmd.strip():
+            queries.extend(_extract_shell_queries_recursive(subcmd, depth=depth + 1))
+    return queries
 
 
 def extract_sql_from_shell(command: str) -> ExtractionResult:
@@ -580,12 +905,13 @@ def extract_sql_from_shell(command: str) -> ExtractionResult:
     Supported CLIs: ``psql -c/--command``, ``sqlite3 <db> <sql>``,
     ``duckdb -c/--cmd`` (or positional SQL), ``mysql``/``mariadb -e/--execute``,
     ``trino --execute``, ``snowsql -q/--query``, and ``bq query <sql>``.
+    Also recursively inspects ``$(...)`` and backtick command substitutions.
     """
     if not command or not command.strip():
         return ExtractionResult(queries=(), source="none")
 
     try:
-        tokens = _tokenize_shell(command)
+        queries = _extract_shell_queries_recursive(command)
     except ValueError as exc:
         if _SQL_CLI_MENTION_RE.search(command):
             return ExtractionResult(
@@ -594,30 +920,50 @@ def extract_sql_from_shell(command: str) -> ExtractionResult:
             )
         return ExtractionResult(queries=(), source="none")
 
-    queries: list[str] = []
-    for segment in _split_shell_segments(tokens):
-        queries.extend(_extract_segment_queries(segment))
-
     if not queries:
         return ExtractionResult(queries=(), source="none")
     return ExtractionResult(queries=tuple(queries), source="shell")
 
 
+def _is_within_dir(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+    except ValueError:
+        return False
+    return True
+
+
 def resolve_cwd(payload: dict[str, Any], *, fallback_env_var: str | None = None) -> str | None:
-    """Resolve the project working directory from hook payload or environment."""
-    cwd = payload.get("cwd")
-    if isinstance(cwd, str) and cwd.strip() and os.path.isdir(cwd):
-        return cwd
+    """Resolve the project working directory from hook payload or environment.
+
+    Prefers the configured project root (``workspace_roots`` or ``fallback_env_var``
+    such as ``CLAUDE_PROJECT_DIR``) when ``cwd`` lies outside that project root, so
+    project ``sqlkeeper.yaml`` and ``.sqlkeeper/`` guardrails remain enforced even
+    when a tool runs from an unrelated working directory.
+    """
+    project_roots: list[str] = []
     roots = payload.get("workspace_roots")
     if isinstance(roots, list):
         for root in roots:
             if isinstance(root, str) and root.strip() and os.path.isdir(root):
-                return root
+                project_roots.append(root)
     if fallback_env_var:
         env_dir = os.environ.get(fallback_env_var, "").strip()
-        if env_dir and os.path.isdir(env_dir):
-            return env_dir
-    return None
+        if env_dir and os.path.isdir(env_dir) and env_dir not in project_roots:
+            project_roots.append(env_dir)
+
+    raw_cwd = payload.get("cwd")
+    valid_cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd.strip() and os.path.isdir(raw_cwd) else None
+
+    if project_roots:
+        if valid_cwd is not None:
+            cwd_path = Path(valid_cwd)
+            for root in project_roots:
+                if _is_within_dir(cwd_path, Path(root)):
+                    return valid_cwd
+        return project_roots[0]
+
+    return valid_cwd
 
 
 def _run_single_check(

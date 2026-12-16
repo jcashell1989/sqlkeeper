@@ -570,3 +570,169 @@ class TestCursorHook:
         _, out = _run_hook(CURSOR_HOOK, payload)
         assert out == {"permission": "allow"}
         assert not marker.exists()
+
+
+class TestHookReviewRegressions:
+    @pytest.mark.parametrize(
+        "shell_cmd",
+        [
+            "echo checking &&\npsql -c 'DELETE FROM sales.orders'",
+            "psql -Atc 'DELETE FROM sales.orders'",
+            "env -u PGHOST psql -c 'DELETE FROM sales.orders'",
+            "sqlite3 -separator '|' demo.db 'DELETE FROM sales.orders'",
+            'echo "$(psql -c \'DELETE FROM sales.orders\')"',
+            "echo `psql -c 'DELETE FROM sales.orders'`",
+        ],
+    )
+    def test_both_adapters_deny_tricky_shell_sql_invocations(
+        self, sqlkeeper_project: Path, shell_cmd: str
+    ):
+        _, claude_out = _run_hook(
+            CLAUDE_HOOK,
+            {
+                "tool_name": "Bash",
+                "tool_input": {"command": shell_cmd},
+                "cwd": str(sqlkeeper_project),
+            },
+        )
+        assert claude_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+        _, cursor_out = _run_hook(
+            CURSOR_HOOK,
+            {
+                "hook_event_name": "beforeShellExecution",
+                "command": shell_cmd,
+                "workspace_roots": [str(sqlkeeper_project)],
+            },
+        )
+        assert cursor_out["permission"] == "deny"
+
+    def test_psql_username_containing_c_does_not_false_positive(self, sqlkeeper_project: Path):
+        _, claude_out = _run_hook(
+            CLAUDE_HOOK,
+            {
+                "tool_name": "Bash",
+                "tool_input": {
+                    "command": (
+                        "psql -Ualice -c \"SELECT 1 FROM sales.orders "
+                        "WHERE order_date = '2026-03-01' AND tenant_id = 1\""
+                    )
+                },
+                "cwd": str(sqlkeeper_project),
+            },
+        )
+        assert claude_out == {}
+
+    def test_claude_settings_matcher_dispatches_documented_mcp_tools_and_sets_on_failure(
+        self, sqlkeeper_project: Path
+    ):
+        import re
+
+        settings_path = REPO_ROOT / "examples" / "hooks" / "claude_settings.json"
+        settings = json.loads(settings_path.read_text())
+        entry = settings["hooks"]["PreToolUse"][0]
+        matcher = entry["matcher"]
+        assert entry["hooks"][0]["onFailure"] == "block"
+
+        cases = [
+            ("mcp__db__custom_query", {"query": "DELETE FROM sales.orders"}),
+            ("mcp__db__raw_sql", {"query": "DROP TABLE sales.orders"}),
+            ("mcp__db__execute", {"sql": "DELETE FROM sales.orders"}),
+        ]
+        for tool_name, tool_input in cases:
+            assert re.fullmatch(matcher, tool_name), f"Matcher {matcher!r} missed {tool_name}"
+            _, out = _run_hook(
+                CLAUDE_HOOK,
+                {
+                    "tool_name": tool_name,
+                    "tool_input": tool_input,
+                    "cwd": str(sqlkeeper_project),
+                },
+            )
+            assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    def test_strict_enforcement_applies_when_cwd_is_outside_project_root(
+        self, sqlkeeper_project: Path, tmp_path: Path
+    ):
+        unrelated_cwd = tmp_path / "elsewhere"
+        unrelated_cwd.mkdir()
+        unfiltered = "SELECT * FROM sales.orders"
+
+        _, claude_out = _run_hook(
+            CLAUDE_HOOK,
+            {
+                "tool_name": "mcp__postgres__query",
+                "tool_input": {"sql": unfiltered},
+                "cwd": str(unrelated_cwd),
+            },
+            extra_args=["--strict"],
+            env_overrides={"CLAUDE_PROJECT_DIR": str(sqlkeeper_project)},
+        )
+        assert claude_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "tenant_id" in claude_out["hookSpecificOutput"]["permissionDecisionReason"]
+
+        _, cursor_out = _run_hook(
+            CURSOR_HOOK,
+            {
+                "hook_event_name": "beforeMCPExecution",
+                "tool_name": "query",
+                "tool_input": {"sql": unfiltered},
+                "cwd": str(unrelated_cwd),
+                "workspace_roots": [str(sqlkeeper_project)],
+            },
+            extra_args=["--strict"],
+        )
+        assert cursor_out["permission"] == "deny"
+        assert "tenant_id" in cursor_out["agent_message"]
+
+    def test_cursor_pre_tool_use_mcp_colon_prefix_and_additional_context(
+        self, sqlkeeper_project: Path
+    ):
+        _, deny_out = _run_hook(
+            CURSOR_HOOK,
+            {
+                "hook_event_name": "preToolUse",
+                "tool_name": "MCP:query",
+                "tool_input": {"query": "DELETE FROM sales.orders"},
+                "workspace_roots": [str(sqlkeeper_project)],
+            },
+        )
+        assert deny_out["permission"] == "deny"
+
+        _, warn_out = _run_hook(
+            CURSOR_HOOK,
+            {
+                "hook_event_name": "preToolUse",
+                "tool_name": "MCP:query",
+                "tool_input": {"query": "SELECT * FROM sales.orders"},
+                "workspace_roots": [str(sqlkeeper_project)],
+            },
+        )
+        assert warn_out["permission"] == "allow"
+        assert "order_date" in warn_out["additional_context"]
+
+    def test_multiple_sql_arguments_in_mcp_payload_are_all_validated(
+        self, sqlkeeper_project: Path
+    ):
+        multi_input = {"sql": "SELECT 1", "query": "DELETE FROM sales.orders"}
+
+        _, claude_out = _run_hook(
+            CLAUDE_HOOK,
+            {
+                "tool_name": "mcp__postgres__query",
+                "tool_input": multi_input,
+                "cwd": str(sqlkeeper_project),
+            },
+        )
+        assert claude_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+        _, cursor_out = _run_hook(
+            CURSOR_HOOK,
+            {
+                "hook_event_name": "beforeMCPExecution",
+                "tool_name": "query",
+                "tool_input": multi_input,
+                "workspace_roots": [str(sqlkeeper_project)],
+            },
+        )
+        assert cursor_out["permission"] == "deny"

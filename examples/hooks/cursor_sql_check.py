@@ -47,12 +47,15 @@ def _allow(
     *,
     user_message: str | None = None,
     agent_message: str | None = None,
+    additional_context: str | None = None,
 ) -> int:
     response: dict[str, Any] = {"permission": "allow"}
     if user_message:
         response["user_message"] = user_message
     if agent_message:
         response["agent_message"] = agent_message
+    if additional_context:
+        response["additional_context"] = additional_context
     _emit(response)
     return 0
 
@@ -104,7 +107,7 @@ def handle_event(payload: dict[str, Any], argv: list[str] | None = None) -> int:
     if not extracted.queries:
         return _allow()
 
-    cwd = resolve_cwd(payload)
+    cwd = resolve_cwd(payload, fallback_env_var="CURSOR_PROJECT_DIR")
     outcome = check_queries(extracted.queries, config, cwd=cwd)
     if not outcome.allowed:
         return _deny(
@@ -114,6 +117,14 @@ def handle_event(payload: dict[str, Any], argv: list[str] | None = None) -> int:
 
     if outcome.warnings:
         warning_text = format_warnings(outcome.warnings)
+        if event_name == "preToolUse":
+            return _allow(
+                additional_context=(
+                    f"{warning_text}\n"
+                    "Query was allowed because strict mode is disabled. "
+                    "Add the missing filter(s) or enable --strict to block."
+                ),
+            )
         return _allow(
             user_message=warning_text,
             agent_message=(

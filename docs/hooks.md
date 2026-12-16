@@ -31,11 +31,12 @@ Add the hook to your project's `.claude/settings.json` (see [`examples/hooks/cla
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|mcp__.*__(query|read_query|write_query|run_query|execute_query|execute_sql|run_sql|sql_query|select_query)",
+        "matcher": "Bash|mcp__.*",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/examples/hooks/claude_code_sql_check.py\""
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/examples/hooks/claude_code_sql_check.py\"",
+            "onFailure": "block"
           }
         ]
       }
@@ -43,6 +44,9 @@ Add the hook to your project's `.claude/settings.json` (see [`examples/hooks/cla
   }
 }
 ```
+
+- Matching `"Bash|mcp__.*"` lets the adapter inspect all MCP SQL tools (including custom names such as `mcp__db__custom_query`, `mcp__db__raw_sql`, or `mcp__db__execute` with a `sql` argument) while passing non-SQL MCP tools through untouched.
+- Setting `"onFailure": "block"` ensures Claude Code blocks the tool call if Python cannot start, an import fails, or the hook hits a client-side timeout (requires Claude Code **2.1.295+**; older versions fail open on startup crashes).
 
 To block queries on missing-filter warnings or pin a dialect, pass CLI flags directly in `command`:
 
@@ -109,13 +113,13 @@ Pass flags such as `--strict` or `--dialect postgres` inside `command` if needed
 ### How Cursor decisions work
 
 - **`failClosed: true`**: Cursor fails **open** by default if a hook process crashes before writing valid JSON. Setting `"failClosed": true` ensures Cursor still blocks the call if Python or the script cannot start.
-- **MCP payload compatibility**: Cursor's `beforeMCPExecution` may send `tool_input` as either a JSON-encoded string (`"{\"sql\": \"SELECT 1\"}"`) or a JSON object (`{"sql": "SELECT 1"}`). `cursor_sql_check.py` accepts both, and also supports Cursor's `preToolUse` event.
-- **Working directory**: The hook resolves the project root from `cwd` or the first entry in `workspace_roots` so `sqlkeeper` loads the right `sqlkeeper.yaml` and `.sqlkeeper/` rules.
+- **MCP payload compatibility**: Cursor's `beforeMCPExecution` may send `tool_input` as either a JSON-encoded string (`"{\"sql\": \"SELECT 1\"}"`) or a JSON object (`{"sql": "SELECT 1"}`). `cursor_sql_check.py` accepts both, and also supports Cursor's `preToolUse` event (including Cursor's `MCP:<tool>` naming format).
+- **Working directory**: The hook prefers the configured project root (`workspace_roots` or `CURSOR_PROJECT_DIR`) when `cwd` points outside the project, so `sqlkeeper.yaml` and `.sqlkeeper/` rules remain enforced.
 
 | Outcome | JSON emitted to `stdout` | Effect in Cursor |
 | :--- | :--- | :--- |
 | Blocked SQL, strict warning, or checker failure | `{"permission": "deny", "user_message": "...", "agent_message": "..."}` | Blocks the action and shows the reason to both user and agent. |
-| Allowed SQL with warnings (non-strict) | `{"permission": "allow", "user_message": "...", "agent_message": "..."}` | Allows the action and surfaces the guardrail warnings. |
+| Allowed SQL with warnings (non-strict) | `beforeMCPExecution` / `beforeShellExecution`: `{"permission": "allow", "user_message": "...", "agent_message": "..."}`; `preToolUse`: `{"permission": "allow", "additional_context": "..."}` | Allows the action. **Client limitation:** Cursor's `beforeMCPExecution` and `beforeShellExecution` execution paths do not currently forward messages on allowed calls; use `--strict` (or `filter_enforcement: block`) to guarantee guardrail enforcement, or `preToolUse` where `additional_context` is supported. |
 | Allowed clean SQL or non-SQL tool | `{"permission": "allow"}` | Allows the action. |
 
 ### Smoke-test Cursor locally
@@ -176,7 +180,7 @@ Putting `--` before `sql` ensures queries that start with a SQL line comment (su
 
 The hook adapters treat results as follows:
 
-- **Exit `0` and `ok: true`**: Allow the tool call. If `warnings` is non-empty, forward the warnings to the agent (`additionalContext` in Claude Code; `user_message` and `agent_message` in Cursor).
+- **Exit `0` and `ok: true`**: Allow the tool call. If `warnings` is non-empty, include the warnings in the hook output (`additionalContext` in Claude Code; `additional_context` on Cursor `preToolUse`, or `user_message`/`agent_message` on Cursor execution hooks—note the Cursor client limitation above).
 - **Exit `1` or `ok: false`**: Deny the tool call and report `error` and/or `warnings`.
 - **Checker failure (fail closed)**: If the `sqlkeeper` executable is missing, times out, returns empty or invalid JSON, omits boolean `ok`, or exits non-zero despite `ok: true`, the hook **denies** the tool call with a clear diagnostic message.
 
@@ -214,19 +218,22 @@ CLI flags override the corresponding environment variables.
 ### What the example hooks cover
 
 - **MCP SQL tools**:
-  - Default tool names (bare or Claude Code `mcp__<server>__<tool>`): `query`, `read_query`, `write_query`, `run_query`, `execute_query`, `execute_sql`, `run_sql`, `sql_query`, `select_query`, plus any tool name ending in `_query` or `_sql`, or any MCP tool whose input includes `sql`, `sql_query`, or `statement`.
+  - Default tool names (bare, Claude Code `mcp__<server>__<tool>`, or Cursor `MCP:<tool>`): `query`, `read_query`, `write_query`, `run_query`, `execute_query`, `execute_sql`, `run_sql`, `sql_query`, `select_query`, plus any tool name ending in `_query` or `_sql`, or any MCP tool whose input includes `sql`, `sql_query`, or `statement`. When multiple SQL keys are present in `tool_input` (for example, both `sql` and `query`), every present key is validated.
   - Non-SQL tools (such as `Read`, `Edit`, `Write`, `web_search`, or `sqlkeeper`'s own `get_knowledge` / `discover_tables` / `get_table_schema` tools) are ignored and allowed through cleanly.
 - **Shell SQL CLI commands** (`Bash` in Claude Code, `beforeShellExecution` in Cursor):
-  - `psql -c <sql>` / `psql --command <sql>` (including multiple `-c` flags in one command)
-  - `sqlite3 [flags] <db> <sql>` and `-cmd <sql>` (dot-commands like `.tables` are ignored)
+  - `psql -c <sql>` / `psql --command <sql>` (including multiple `-c` flags and combined short flags such as `psql -Atc <sql>`)
+  - `sqlite3 [flags] <db> <sql>` and `-cmd <sql>` (preserving quoted punctuation such as `-separator '|'`; dot-commands like `.tables` are ignored)
   - `duckdb -c <sql>` / `--cmd <sql>` and positional `duckdb <db> <sql>`
   - `mysql` / `mariadb -e <sql>` / `--execute <sql>`
   - `trino --execute <sql>`
   - `snowsql -q <sql>` / `--query <sql>`
   - `bq query [flags] <sql>`
-  - Compound shell commands separated by `&&`, `||`, `;`, `|`, or newlines (every segment is inspected) and leading `VAR=val` / `env` prefixes.
+  - Compound shell commands separated by `&&`, `||`, `;`, `|`, or newlines (including `&&\n`), leading `VAR=val` / `env [-u VAR]` / `command` / `exec` / `nohup` prefixes, and command substitutions (`$(...)` and backticks).
 
 ### Limitations
+
+- **Cursor warning delivery on allowed execution hooks**: Cursor's `beforeShellExecution` and `beforeMCPExecution` hooks ignore message fields when `"permission": "allow"` is returned. To ensure missing-filter guardrails are never silently missed in Cursor, pass `--strict` or set `filter_enforcement: block` in `sqlkeeper.yaml`.
+- **Claude Code startup failure handling**: `"onFailure": "block"` requires Claude Code 2.1.295+. On older Claude Code versions, if `python3` is missing or the hook crashes before emitting JSON, the client may fail open.
 
 - **Non-inline SQL in shell commands**: Shell extraction inspects inline CLI arguments only. It does **not** read SQL from interactive shells (`psql mydb`), script files (`psql -f migration.sql`), stdin redirection (`sqlite3 demo.db < dump.sql`), heredocs (`psql <<'EOF'`), piped stdin (`echo "..." | psql`), or general-purpose languages (`python -c "..."`, `node -e "..."`).
 - **Shell variables in CLI strings**: Commands like `psql -c "$QUERY"` are passed literally as `$QUERY` without shell expansion, so `sqlkeeper check` fails closed on unparseable SQL rather than expanding the variable.
