@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|mcp__.*__(query|read_query|write_query|run_query|execute_query|execute_sql|run_sql|sql_query|select_query)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/examples/hooks/claude_code_sql_check.py\""
+          }
+        ]
+      }
+    ]
+  }
+}

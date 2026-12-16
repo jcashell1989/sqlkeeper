@@ -56,7 +56,7 @@ The agent should answer **April** and explain why. You can read the entry it use
 
 [Connect a database or an existing SQL MCP server](docs/backends.md). SQLKeeper checks that queries are read-only, limits the number of rows returned, and warns when a query omits a filter specified in the knowledge base.
 
-See the [configuration and CLI guide](docs/quickstart.md) and [SQL checks and MCP tools](docs/guardrails.md).
+See the [configuration and CLI guide](docs/quickstart.md), [SQL checks and MCP tools](docs/guardrails.md), and [Claude Code and Cursor hook integrations](docs/hooks.md).
 
 ## License
 
