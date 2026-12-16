@@ -14,7 +14,7 @@ from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from sqlkeeper.config import Config, infer_dialect_from_dsn, load_config
-from sqlkeeper.knowledge.store import KnowledgeStore
+from sqlkeeper.knowledge.backend import create_knowledge_backend
 
 console = Console()
 
@@ -298,14 +298,17 @@ def check(ctx, sql, limit, strict, preflight, as_json):
     )
 
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-    result = check_query(
-        sql,
-        config,
-        limit=limit,
-        knowledge_tables=store.get_known_tables(),
-        table_rules=store.get_table_rules(),
-    )
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        result = check_query(
+            sql,
+            config,
+            limit=limit,
+            knowledge_tables=store.get_known_tables(),
+            table_rules=store.get_table_rules(),
+        )
+    finally:
+        store.close()
 
     should_preflight = (
         result.error is None
@@ -488,14 +491,16 @@ def knowledge():
 def knowledge_list(ctx, staged):
     """List knowledge entries."""
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-
-    if staged:
-        entries = store.list_staged()
-        title = "Staged Knowledge Entries"
-    else:
-        entries = store.get()
-        title = "Knowledge Entries"
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        if staged:
+            entries = store.list_staged()
+            title = "Staged Knowledge Entries"
+        else:
+            entries = store.get()
+            title = "Knowledge Entries"
+    finally:
+        store.close()
 
     if not entries:
         console.print(f"[dim]No {title.lower()} found.[/dim]")
@@ -522,28 +527,30 @@ def knowledge_list(ctx, staged):
 def knowledge_approve(ctx, file, approve_all):
     """Approve staged knowledge entries."""
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-
-    if approve_all:
-        destinations = store.approve_all()
-        if not destinations:
-            console.print("[dim]No staged entries to approve.[/dim]")
-            return
-        for dest in destinations:
-            console.print(f"[green]Approved![/green] {dest}")
-        console.print(f"\n[bold]{len(destinations)}[/bold] entries approved.")
-        return
-
-    if not file:
-        console.print("[red]Provide a filename or use --all[/red]")
-        raise SystemExit(1)
-
+    store = create_knowledge_backend(config)
     try:
-        dest = store.approve(file)
-        console.print(f"[green]Approved![/green] Moved to {dest}")
-    except (FileNotFoundError, ValueError) as exc:
-        console.print(f"[red]{exc}[/red]")
-        raise SystemExit(1)
+        if approve_all:
+            destinations = store.approve_all()
+            if not destinations:
+                console.print("[dim]No staged entries to approve.[/dim]")
+                return
+            for dest in destinations:
+                console.print(f"[green]Approved![/green] {dest}")
+            console.print(f"\n[bold]{len(destinations)}[/bold] entries approved.")
+            return
+
+        if not file:
+            console.print("[red]Provide a filename or use --all[/red]")
+            raise SystemExit(1)
+
+        try:
+            dest = store.approve(file)
+            console.print(f"[green]Approved![/green] Moved to {dest}")
+        except (FileNotFoundError, ValueError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise SystemExit(1)
+    finally:
+        store.close()
 
 
 @knowledge.command("reject")
@@ -552,12 +559,14 @@ def knowledge_approve(ctx, file, approve_all):
 def knowledge_reject(ctx, file):
     """Reject a staged knowledge entry."""
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
+    store = create_knowledge_backend(config)
     try:
         store.reject(file)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise SystemExit(1)
+    finally:
+        store.close()
     console.print("[yellow]Rejected and removed.[/yellow]")
 
 
@@ -582,7 +591,7 @@ def knowledge_validate(ctx, domain, offline, fail_on_issues):
     from sqlkeeper.knowledge.validator import validate_all_async, write_report
 
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
+    store = create_knowledge_backend(config)
     backend = None if offline else create_backend(config)
 
     async def _run():
@@ -601,7 +610,10 @@ def knowledge_validate(ctx, domain, offline, fail_on_issues):
             dialect=config.dialect or None,
         )
 
-    report = asyncio.run(_run())
+    try:
+        report = asyncio.run(_run())
+    finally:
+        store.close()
     report_path = write_report(report, config.knowledge_dir)
 
     mode = "offline" if backend is None else "live"
@@ -785,6 +797,308 @@ def knowledge_seed(
     console.print(f"\nKnowledge base: {config.knowledge_dir}")
 
 
+def _build_atproto_backend(config: Config, *, create_dirs: bool = False):
+    """Build an AtprotoKnowledgeBackend from CLI config or exit with guidance."""
+    from sqlkeeper.knowledge.atproto import AtprotoError, AtprotoKnowledgeBackend
+
+    if not config.atproto.is_configured:
+        console.print(
+            "[red]ATProto knowledge backend is not enabled/configured.[/red]\n"
+            "Configure an `atproto:` block in sqlkeeper.yaml or set "
+            "SQLKEEPER_ATPROTO_PDS_URL (and SQLKEEPER_ATPROTO_DID / "
+            "SQLKEEPER_ATPROTO_ALLOWED_DIDS) in your environment."
+        )
+        raise SystemExit(1)
+    try:
+        return AtprotoKnowledgeBackend(
+            config.knowledge_dir,
+            config.atproto,
+            create_dirs=create_dirs,
+        )
+    except (AtprotoError, ValueError) as exc:
+        console.print(f"[red]ATProto backend error:[/red] {rich_escape(str(exc))}", soft_wrap=True)
+        raise SystemExit(1) from exc
+
+
+def _has_sync_conflicts(report) -> bool:
+    return any(
+        "conflict" in item.reason.lower() or "invalidswap" in item.reason.lower()
+        for item in report.skipped
+    )
+
+
+def _render_sync_report(report, *, as_json: bool) -> None:
+    has_conflicts = _has_sync_conflicts(report)
+    if as_json:
+        click.echo(json.dumps(report.to_dict(), indent=2))
+        if report.errors or has_conflicts:
+            raise SystemExit(1)
+        return
+
+    for warning in report.warnings:
+        console.print(f"[bold yellow]{rich_escape(warning)}[/bold yellow]", soft_wrap=True)
+
+    prefix = "Dry run — " if report.dry_run else ""
+    console.print(
+        f"\n[bold]{prefix}ATProto {report.operation}[/bold] "
+        f"[dim]({rich_escape(report.pds_url)})[/dim]",
+        soft_wrap=True,
+    )
+    space_part = f", space={report.scope.space}" if report.scope.space else ""
+    console.print(
+        f"  Scope:   authority={rich_escape(report.scope.authority)}"
+        f"{rich_escape(space_part)}, visibility={rich_escape(report.scope.visibility)}",
+        soft_wrap=True,
+    )
+    console.print(f"  Pulled:  [green]{len(report.pulled)}[/green]")
+    console.print(f"  Pushed:  [green]{len(report.pushed)}[/green]")
+    console.print(f"  Deleted: [yellow]{len(report.deleted)}[/yellow]")
+    console.print(f"  Skipped: [dim]{len(report.skipped)}[/dim]")
+    if report.errors:
+        console.print(f"  Errors:  [bold red]{len(report.errors)}[/bold red]")
+
+    for item in [*report.pulled, *report.pushed, *report.deleted]:
+        console.print(
+            f"    - [{rich_escape(item.action)}] "
+            f"{rich_escape(item.domain)}: {rich_escape(item.title)}",
+            soft_wrap=True,
+        )
+
+    conflict_items = [
+        item
+        for item in report.skipped
+        if "conflict" in item.reason.lower() or "invalidswap" in item.reason.lower()
+    ]
+    if conflict_items:
+        console.print("\n[bold yellow]Conflicts:[/bold yellow]")
+        for item in conflict_items:
+            label = item.filepath or item.rkey or item.title
+            console.print(
+                f"    - [conflict] {rich_escape(label)}: {rich_escape(item.reason)}",
+                soft_wrap=True,
+            )
+
+    if report.errors:
+        console.print("\n[bold red]Errors:[/bold red]")
+        for error in report.errors:
+            console.print(f"    - {rich_escape(error)}", soft_wrap=True)
+
+    if report.errors or has_conflicts:
+        raise SystemExit(1)
+
+
+@knowledge.command("push")
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Preview records that would be pushed without authenticating or writing to the PDS",
+)
+@click.option(
+    "--yes",
+    "--allow-public",
+    "allow_public",
+    is_flag=True,
+    default=False,
+    help="Confirm publishing active local knowledge entries to a public ATProto PDS",
+)
+@click.option(
+    "--space",
+    default=None,
+    help="Optional ATProto Space identifier override",
+)
+@click.option(
+    "--prune",
+    "prune_remote",
+    is_flag=True,
+    default=False,
+    help="Delete previously pushed remote records whose local markdown files were removed",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit machine-readable JSON output",
+)
+@click.pass_context
+def knowledge_push(ctx, dry_run, allow_public, space, prune_remote, as_json):
+    """Push active local knowledge entries to the configured ATProto PDS."""
+    from sqlkeeper.knowledge.atproto import (
+        AtprotoError,
+        PublicPublishConfirmationRequired,
+    )
+
+    config: Config = ctx.obj["config"]
+    backend = _build_atproto_backend(config)
+    effective_allow_public = (allow_public is True) or (config.atproto.allow_public_push is True)
+
+    try:
+        report = backend.push(
+            dry_run=dry_run,
+            allow_public=effective_allow_public,
+            prune_remote=prune_remote,
+            space=space,
+        )
+    except PublicPublishConfirmationRequired as exc:
+        console.print(f"[bold yellow]{rich_escape(str(exc))}[/bold yellow]", soft_wrap=True)
+        raise SystemExit(1) from exc
+    except (AtprotoError, ValueError, TypeError) as exc:
+        console.print(f"[red]ATProto push failed:[/red] {rich_escape(str(exc))}", soft_wrap=True)
+        raise SystemExit(1) from exc
+    finally:
+        backend.close()
+
+    _render_sync_report(report, as_json=as_json)
+
+
+@knowledge.command("pull")
+@click.option(
+    "--did",
+    "dids",
+    multiple=True,
+    help="Specific ATProto DID(s) to pull from (enforced against allowed_dids when configured)",
+)
+@click.option(
+    "--space",
+    default=None,
+    help="Optional ATProto Space identifier filter",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Preview remote records that would be cached without modifying local files",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit machine-readable JSON output",
+)
+@click.pass_context
+def knowledge_pull(ctx, dids, space, dry_run, as_json):
+    """Pull ATProto knowledge records into the offline local .sqlkeeper/ cache."""
+    from sqlkeeper.knowledge.atproto import AtprotoError
+
+    config: Config = ctx.obj["config"]
+    backend = _build_atproto_backend(config)
+
+    try:
+        report = backend.pull(
+            dids=list(dids) if dids else None,
+            dry_run=dry_run,
+            space=space,
+        )
+    except (AtprotoError, ValueError) as exc:
+        console.print(f"[red]ATProto pull failed:[/red] {rich_escape(str(exc))}", soft_wrap=True)
+        raise SystemExit(1) from exc
+    finally:
+        backend.close()
+
+    _render_sync_report(report, as_json=as_json)
+
+
+@knowledge.command("sync")
+@click.option(
+    "--did",
+    "dids",
+    multiple=True,
+    help="Specific ATProto DID(s) to pull from (enforced against allowed_dids when configured)",
+)
+@click.option(
+    "--space",
+    default=None,
+    help="Optional ATProto Space identifier override",
+)
+@click.option(
+    "--pull-only",
+    is_flag=True,
+    default=False,
+    help="Only pull remote records into the local offline cache",
+)
+@click.option(
+    "--push-only",
+    is_flag=True,
+    default=False,
+    help="Only push local active records to the configured PDS",
+)
+@click.option(
+    "--prune",
+    "prune_remote",
+    is_flag=True,
+    default=False,
+    help="Delete previously pushed remote records whose local markdown files were removed",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Preview sync operations without modifying remote or local files",
+)
+@click.option(
+    "--yes",
+    "--allow-public",
+    "allow_public",
+    is_flag=True,
+    default=False,
+    help="Confirm publishing active local knowledge entries to a public ATProto PDS",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit machine-readable JSON output",
+)
+@click.pass_context
+def knowledge_sync(
+    ctx,
+    dids,
+    space,
+    pull_only,
+    push_only,
+    prune_remote,
+    dry_run,
+    allow_public,
+    as_json,
+):
+    """Synchronize local knowledge with the configured ATProto PDS (pull then push)."""
+    from sqlkeeper.knowledge.atproto import (
+        AtprotoError,
+        PublicPublishConfirmationRequired,
+    )
+
+    if pull_only and push_only:
+        raise click.UsageError("Cannot combine --pull-only and --push-only.")
+
+    config: Config = ctx.obj["config"]
+    backend = _build_atproto_backend(config)
+    effective_allow_public = (allow_public is True) or (config.atproto.allow_public_push is True)
+
+    try:
+        report = backend.sync(
+            dids=list(dids) if dids else None,
+            dry_run=dry_run,
+            allow_public=effective_allow_public,
+            pull_only=pull_only,
+            push_only=push_only,
+            prune_remote=prune_remote,
+            space=space,
+        )
+    except PublicPublishConfirmationRequired as exc:
+        console.print(f"[bold yellow]{rich_escape(str(exc))}[/bold yellow]", soft_wrap=True)
+        raise SystemExit(1) from exc
+    except (AtprotoError, ValueError, TypeError) as exc:
+        console.print(f"[red]ATProto sync failed:[/red] {rich_escape(str(exc))}", soft_wrap=True)
+        raise SystemExit(1) from exc
+    finally:
+        backend.close()
+
+    _render_sync_report(report, as_json=as_json)
+
+
 @cli.command()
 @click.pass_context
 def serve(ctx):
@@ -804,12 +1118,15 @@ def discover(ctx, question):
     from sqlkeeper.schema import discover_tables
 
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-    knowledge_hits = [
-        TableInfo(name=tbl)
-        for entry in store.search(question)[:5]
-        for tbl in entry.tables
-    ]
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        knowledge_hits = [
+            TableInfo(name=tbl)
+            for entry in store.search(question)[:5]
+            for tbl in entry.tables
+        ]
+    finally:
+        store.close()
 
     backend = create_backend(config)
     if backend is None:
@@ -863,7 +1180,12 @@ def query(ctx, sql, limit):
         )
         raise SystemExit(1)
 
-    store = KnowledgeStore(config.knowledge_dir)
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        known_tables = store.get_known_tables()
+        table_rules = store.get_table_rules()
+    finally:
+        store.close()
 
     async def _run():
         async with backend:
@@ -872,8 +1194,8 @@ def query(ctx, sql, limit):
                 sql,
                 config,
                 limit=limit,
-                knowledge_tables=store.get_known_tables(),
-                table_rules=store.get_table_rules(),
+                knowledge_tables=known_tables,
+                table_rules=table_rules,
             )
 
     try:
@@ -937,9 +1259,11 @@ def query(ctx, sql, limit):
 def get_knowledge(ctx, topic):
     """Search the knowledge base for a topic."""
     config: Config = ctx.obj["config"]
-    store = KnowledgeStore(config.knowledge_dir)
-
-    results = store.search(topic)
+    store = create_knowledge_backend(config, create_dirs=False)
+    try:
+        results = store.search(topic)
+    finally:
+        store.close()
     if not results:
         console.print(f"[dim]No knowledge found for topic: '{topic}'[/dim]")
         return

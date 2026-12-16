@@ -38,10 +38,10 @@ from sqlkeeper.backends.mcp_proxy import (
 )
 from sqlkeeper.config import Config, load_config
 from sqlkeeper.executor import check_query, execute_query
+from sqlkeeper.knowledge.backend import KnowledgeBackend, create_knowledge_backend
 from sqlkeeper.knowledge.store import (
     EntryType,
     KnowledgeEntry,
-    KnowledgeStore,
     _ensure_within,
     _parse_md,
 )
@@ -106,7 +106,7 @@ def create_server(
             list_tables_tool=cfg.backend.list_tables_tool,
             resolution_source="configured via backend.query_tool",
         )
-    store = KnowledgeStore(cfg.knowledge_dir)
+    store = create_knowledge_backend(cfg)
 
     state: dict[str, Any] = {
         "backend": backend,
@@ -1311,51 +1311,50 @@ def _derive_stable_entry_slug(rel_to_domains: Path, domain: str) -> str:
 
 
 def _load_active_knowledge_index(
-    store: KnowledgeStore,
+    store: KnowledgeBackend,
 ) -> dict[str, list[_IndexedKnowledgeEntry]]:
-    """Build a fresh, deterministic domain -> active entries index strictly from ``domains/``."""
+    """Build a fresh, deterministic domain -> active entries index offline.
+
+    Reads active entries from ``domains/``, and when ``store.remote_policy.enabled``
+    is True, also includes policy-allowed active cached entries from ``remotes/``
+    without performing any network calls or leaking entries across PDS/DID/space
+    boundaries.
+    """
     domains_resolved = store.domains_dir.resolve()
     by_domain: dict[str, list[_IndexedKnowledgeEntry]] = {}
     seen_uris: set[str] = set()
 
-    for resolved in _iter_safe_domain_markdown_files(store.domains_dir):
-        try:
-            entry = _parse_md(str(resolved), strict_frontmatter=True)
-        except Exception:
-            continue
+    def _index_entry(
+        resolved: Path,
+        entry: KnowledgeEntry,
+        *,
+        slug: str,
+        inferred_domain: str,
+    ) -> None:
         if entry.status != "active" or entry.is_staged:
-            continue
+            return
         if not _is_valid_utf8_text(entry.title) or not _is_valid_utf8_text(entry.body):
-            continue
+            return
 
-        try:
-            rel_to_domains = resolved.relative_to(domains_resolved)
-        except ValueError:
-            continue
-
-        inferred_domain = (
-            rel_to_domains.parts[0] if len(rel_to_domains.parts) >= 2 else rel_to_domains.stem
-        )
         raw_domain = entry.domain or inferred_domain or "general"
         if not isinstance(raw_domain, str) or not _is_valid_utf8_text(raw_domain):
-            continue
+            return
         domain = raw_domain.strip()
         if not _is_safe_resource_domain(domain):
-            continue
+            return
 
-        slug = _derive_stable_entry_slug(rel_to_domains, domain)
         if not _is_safe_resource_slug(slug):
-            continue
+            return
 
         try:
             domain_uri = _build_domain_uri(domain)
             uri = _build_entry_uri(domain, slug)
         except Exception:
-            continue
+            return
         if len(domain_uri) > DEFAULT_MAX_URI_LENGTH or len(uri) > DEFAULT_MAX_URI_LENGTH:
-            continue
+            return
         if uri in seen_uris:
-            continue
+            return
 
         item = _IndexedKnowledgeEntry(
             domain=domain,
@@ -1366,12 +1365,58 @@ def _load_active_knowledge_index(
         try:
             rendered_preview = _render_entry_markdown(item)
             if not _is_valid_utf8_text(rendered_preview):
-                continue
+                return
         except Exception:
-            continue
+            return
 
         seen_uris.add(uri)
         by_domain.setdefault(domain, []).append(item)
+
+    for resolved in _iter_safe_domain_markdown_files(store.domains_dir):
+        try:
+            entry = _parse_md(str(resolved), strict_frontmatter=True)
+        except Exception:
+            continue
+        try:
+            rel_to_domains = resolved.relative_to(domains_resolved)
+        except ValueError:
+            continue
+
+        inferred_domain = (
+            rel_to_domains.parts[0] if len(rel_to_domains.parts) >= 2 else rel_to_domains.stem
+        )
+        raw_domain = entry.domain or inferred_domain or "general"
+        domain_for_slug = raw_domain.strip() if isinstance(raw_domain, str) else "general"
+        slug = _derive_stable_entry_slug(rel_to_domains, domain_for_slug)
+        _index_entry(resolved, entry, slug=slug, inferred_domain=inferred_domain)
+
+    remote_policy = getattr(store, "remote_policy", None)
+    if remote_policy is not None and remote_policy.enabled:
+        root_resolved = store.root.resolve()
+        remotes_dir = store.root / "remotes"
+        remotes_resolved = remotes_dir.resolve()
+        for resolved in _iter_safe_domain_markdown_files(remotes_dir):
+            try:
+                rel_to_root = resolved.relative_to(root_resolved)
+                rel_to_remotes = resolved.relative_to(remotes_resolved)
+            except ValueError:
+                continue
+            if (
+                remote_policy.pds_key is not None
+                and (len(rel_to_root.parts) < 3 or rel_to_root.parts[1] != remote_policy.pds_key)
+            ):
+                continue
+            try:
+                entry = _parse_md(str(resolved), strict_frontmatter=True)
+            except Exception:
+                continue
+            if not store.is_allowed_remote_entry(entry, rel_parts=rel_to_root.parts):
+                continue
+            inferred_domain = (
+                rel_to_remotes.parts[-2] if len(rel_to_remotes.parts) >= 2 else rel_to_remotes.stem
+            )
+            slug = f"~remote/{rel_to_remotes.with_suffix('').as_posix()}"
+            _index_entry(resolved, entry, slug=slug, inferred_domain=inferred_domain)
 
     for domain_entries in by_domain.values():
         domain_entries.sort(
