@@ -1791,10 +1791,10 @@ class _PiiAnalyzer:
         next_ordinal: int,
         collapse_join_columns: bool = False,
         layout_choice: dict[int, int] | None = None,
-    ) -> tuple[list[_OutputSlot], bool, int, bool]:
+    ) -> tuple[list[_OutputSlot], bool, int, bool, list[_PiiOrigin]]:
         """Expand ``*`` or ``t.*`` across ``target_sources``, honoring EXCLUDE/EXCEPT/REPLACE/RENAME.
 
-        Returns ``(emitted_slots, has_unknown_wc, next_ordinal, taints_all)``.
+        Returns ``(emitted_slots, has_unknown_wc, next_ordinal, taints_all, opaque_origins)``.
         """
         (
             unqualified_except,
@@ -1809,6 +1809,7 @@ class _PiiAnalyzer:
         has_unknown_wc = saw_unknown_wildcard or collapse_join_columns
         ordinal = next_ordinal
         taints_all = False
+        propagated_opaque_origins: list[_PiiOrigin] = []
 
         if not target_sources:
             has_unknown_wc = True
@@ -1933,6 +1934,19 @@ class _PiiAnalyzer:
                     source_child_slots = child_summary.possible_layouts[layout_choice[id(src)]]
                 else:
                     source_child_slots = child_summary.slots
+                child_opaque_direct = _dedup_origins(
+                    [
+                        *child_summary.opaque_origins,
+                        *(
+                            orig
+                            for s in source_child_slots
+                            if s.is_wildcard
+                            for orig in s.direct_origins
+                        ),
+                    ]
+                )
+                if child_opaque_direct:
+                    propagated_opaque_origins.extend(child_opaque_direct)
                 if not child_summary.has_wildcard:
                     # Child scope has fully known explicit slots -> expand each slot cleanly!
                     for child_slot in source_child_slots:
@@ -2107,10 +2121,14 @@ class _PiiAnalyzer:
                                 has_exact_ordinal=False,
                                 output_name=None,
                                 display_name="*",
+                                direct_origins=list(child_opaque_direct),
                                 wildcard_origins=propagated_wcs,
                                 is_wildcard=True,
                                 fixed_width=False,
-                                is_dynamic_columns=child_summary.has_unpositioned_taint,
+                                is_dynamic_columns=(
+                                    child_summary.has_unpositioned_taint
+                                    or bool(child_opaque_direct)
+                                ),
                             )
                         )
                         ordinal += 1
@@ -2123,9 +2141,13 @@ class _PiiAnalyzer:
                                 has_exact_ordinal=False,
                                 output_name=None,
                                 display_name="*",
+                                direct_origins=list(child_opaque_direct),
                                 is_wildcard=True,
                                 fixed_width=False,
-                                is_dynamic_columns=child_summary.has_unpositioned_taint,
+                                is_dynamic_columns=(
+                                    child_summary.has_unpositioned_taint
+                                    or bool(child_opaque_direct)
+                                ),
                             )
                         )
                         ordinal += 1
@@ -2202,6 +2224,7 @@ class _PiiAnalyzer:
             has_unknown_wc,
             ordinal,
             taints_all,
+            _dedup_origins(propagated_opaque_origins),
         )
 
     def _summarize_select(self, scope: Scope) -> _ScopeSummary:
@@ -2238,10 +2261,11 @@ class _PiiAnalyzer:
 
         def _build_select_slots(
             *, layout_choice: dict[int, int] | None
-        ) -> tuple[list[_OutputSlot], bool, bool]:
+        ) -> tuple[list[_OutputSlot], bool, bool, list[_PiiOrigin]]:
             built_slots: list[_OutputSlot] = []
             local_unknown_wc = False
             local_taints_all = False
+            local_opaque_origins: list[_PiiOrigin] = []
             local_ordinal = 0
 
             for proj in expr.expressions:
@@ -2252,6 +2276,7 @@ class _PiiAnalyzer:
                         local_unknown_wc,
                         local_ordinal,
                         star_taints_all,
+                        star_opaque,
                     ) = self._expand_star_into_slots(
                         proj,
                         star_targets,
@@ -2262,6 +2287,8 @@ class _PiiAnalyzer:
                         layout_choice=layout_choice,
                     )
                     local_taints_all = local_taints_all or star_taints_all
+                    if star_opaque:
+                        local_opaque_origins.extend(star_opaque)
                     built_slots.extend(star_slots)
                     continue
 
@@ -2277,6 +2304,7 @@ class _PiiAnalyzer:
                         local_unknown_wc,
                         local_ordinal,
                         star_taints_all,
+                        star_opaque,
                     ) = self._expand_star_into_slots(
                         proj.this,
                         matched_sources,
@@ -2286,6 +2314,8 @@ class _PiiAnalyzer:
                         layout_choice=layout_choice,
                     )
                     local_taints_all = local_taints_all or star_taints_all
+                    if star_opaque:
+                        local_opaque_origins.extend(star_opaque)
                     built_slots.extend(star_slots)
                     continue
 
@@ -2347,7 +2377,12 @@ class _PiiAnalyzer:
                     slot.from_end_offset = right_offset
                 right_offset -= 1
 
-            return built_slots, local_unknown_wc, local_taints_all
+            return (
+                built_slots,
+                local_unknown_wc,
+                local_taints_all,
+                _dedup_origins(local_opaque_origins),
+            )
 
         built_layouts: list[list[_OutputSlot]] = []
         saw_unknown_wc = False
@@ -2356,17 +2391,23 @@ class _PiiAnalyzer:
         opaque_wildcards: list[_WildcardOrigin] = []
 
         if not varying_sources:
-            single_slots, saw_unknown_wc, taints_all = _build_select_slots(layout_choice=None)
+            single_slots, saw_unknown_wc, taints_all, single_opaque = _build_select_slots(
+                layout_choice=None
+            )
             built_layouts.append(single_slots)
+            if single_opaque:
+                opaque_origins = _dedup_origins([*opaque_origins, *single_opaque])
         else:
             overflowed = False
             for combo in itertools.product(*(range(cnt) for _sid, cnt in varying_sources)):
                 choice = {
                     sid: idx for (sid, _cnt), idx in zip(varying_sources, combo, strict=True)
                 }
-                layout_slots, l_wc, l_taints = _build_select_slots(layout_choice=choice)
+                layout_slots, l_wc, l_taints, l_opaque = _build_select_slots(layout_choice=choice)
                 saw_unknown_wc = saw_unknown_wc or l_wc
                 taints_all = taints_all or l_taints
+                if l_opaque:
+                    opaque_origins = _dedup_origins([*opaque_origins, *l_opaque])
                 built_layouts.append(layout_slots)
                 if len(built_layouts) > _MAX_BY_NAME_LAYOUTS:
                     built_layouts = _dedup_layouts(built_layouts)
@@ -2375,20 +2416,48 @@ class _PiiAnalyzer:
                         break
             built_layouts = _dedup_layouts(built_layouts)
             if overflowed or len(built_layouts) > _MAX_BY_NAME_LAYOUTS:
-                extra_direct: list[_PiiOrigin] = []
-                extra_wcs: list[_WildcardOrigin] = []
-                for _key, node, src in selected.values():
+                all_select_direct: list[_PiiOrigin] = list(opaque_origins)
+                all_select_wcs: list[_WildcardOrigin] = list(opaque_wildcards)
+                for layout in built_layouts:
+                    for s in layout:
+                        all_select_direct.extend(s.direct_origins)
+                        all_select_wcs.extend(s.wildcard_origins)
+                for node, src in selected.values():
                     if isinstance(src, Scope) and id(src) in seen_varying_ids:
                         cs = self._source_summary(node, src)
-                        extra_direct.extend(cs.opaque_origins)
-                        extra_wcs.extend(cs.wildcards)
-                        extra_wcs.extend(cs.opaque_wildcards)
+                        all_select_direct.extend(cs.opaque_origins)
+                        all_select_wcs.extend(cs.wildcards)
+                        all_select_wcs.extend(cs.opaque_wildcards)
                         for s in _iter_all_summary_slots(cs):
-                            extra_direct.extend(s.direct_origins)
-                            extra_wcs.extend(s.wildcard_origins)
-                collapsed, ov_direct, ov_wcs, ov_taints = _collapse_overflow_layouts(built_layouts)
-                ov_direct = _dedup_origins([*ov_direct, *extra_direct])
-                ov_wcs = _merge_wildcards([*ov_wcs, *extra_wcs])
+                            all_select_direct.extend(s.direct_origins)
+                            all_select_wcs.extend(s.wildcard_origins)
+                all_select_direct = _dedup_origins(all_select_direct)
+                all_select_wcs = _merge_wildcards(all_select_wcs)
+                if overflowed:
+                    # Partial product enumeration leaves earlier varying sources fixed at
+                    # index 0; fail closed across the entire output instead of trusting
+                    # a prefix derived from unvisited combinations.
+                    collapsed = [
+                        _OutputSlot(
+                            ordinal=0,
+                            has_exact_ordinal=False,
+                            output_name=None,
+                            display_name="*",
+                            direct_origins=list(all_select_direct),
+                            wildcard_origins=list(all_select_wcs),
+                            is_wildcard=True,
+                            fixed_width=False,
+                            is_dynamic_columns=bool(all_select_direct or all_select_wcs),
+                        )
+                    ]
+                    ov_direct, ov_wcs = all_select_direct, all_select_wcs
+                    ov_taints = bool(all_select_direct or all_select_wcs)
+                else:
+                    collapsed, ov_direct, ov_wcs, ov_taints = _collapse_overflow_layouts(
+                        built_layouts
+                    )
+                    ov_direct = _dedup_origins([*ov_direct, *all_select_direct])
+                    ov_wcs = _merge_wildcards([*ov_wcs, *all_select_wcs])
                 built_layouts = [collapsed]
                 saw_unknown_wc = True
                 opaque_origins = _dedup_origins([*opaque_origins, *ov_direct])
@@ -3020,11 +3089,28 @@ class _PiiAnalyzer:
                         )
                     ]
                 )
-                collapsed, ov_direct, ov_wcs, ov_taints = _collapse_overflow_layouts(
-                    result_layouts
-                )
-                ov_direct = _dedup_origins([*ov_direct, *all_branch_direct])
-                ov_wcs = _merge_wildcards([*ov_wcs, *all_branch_wcs])
+                if overflowed:
+                    collapsed = [
+                        _OutputSlot(
+                            ordinal=0,
+                            has_exact_ordinal=False,
+                            output_name=None,
+                            display_name="*",
+                            direct_origins=list(all_branch_direct),
+                            wildcard_origins=list(all_branch_wcs),
+                            is_wildcard=True,
+                            fixed_width=False,
+                            is_dynamic_columns=bool(all_branch_direct or all_branch_wcs),
+                        )
+                    ]
+                    ov_direct, ov_wcs = all_branch_direct, all_branch_wcs
+                    ov_taints = bool(all_branch_direct or all_branch_wcs)
+                else:
+                    collapsed, ov_direct, ov_wcs, ov_taints = _collapse_overflow_layouts(
+                        result_layouts
+                    )
+                    ov_direct = _dedup_origins([*ov_direct, *all_branch_direct])
+                    ov_wcs = _merge_wildcards([*ov_wcs, *all_branch_wcs])
                 result_layouts = [collapsed]
                 any_wc = True
                 opaque_origins = _dedup_origins([*opaque_origins, *ov_direct])
@@ -3623,6 +3709,31 @@ class _PiiAnalyzer:
                                     alias=wc.alias,
                                 )
                             )
+
+        for origin in root_summary.opaque_origins:
+            origin_key = (
+                origin.table.lower(),
+                origin.column.lower(),
+                origin.alias.lower() if origin.alias else None,
+            )
+            if origin_key in seen_direct_origin_keys:
+                continue
+            seen_direct_origin_keys.add(origin_key)
+            target_desc = (
+                f"Table '{origin.table}' (alias '{origin.alias}')"
+                if origin.alias
+                else f"Table '{origin.table}'"
+            )
+            violations.append(
+                PiiViolation(
+                    table=origin.table,
+                    column=origin.column,
+                    output_column=None,
+                    match_type="direct",
+                    message=f"{target_desc} exposes restricted column '{origin.column}'.",
+                    alias=origin.alias,
+                )
+            )
 
         return PiiAnalysis(
             violations=violations,

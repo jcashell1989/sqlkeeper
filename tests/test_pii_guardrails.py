@@ -4845,3 +4845,46 @@ class TestCodexRound13PiiFixes:
         a_ov = analyze_sql_pii(sql_ov, pii_config=pii_redact, dialect="duckdb")
         red_ov, _, _ = apply_redaction(["j"], [["canary"]], None, a_ov, pii_redact)
         assert red_ov == [["[REDACTED]"]]
+
+        # Nested `SELECT *` over an overflowed BY NAME CTE preserves opaque restricted origins
+        sql_ov_nested = (
+            "WITH ov AS ("
+            f"  SELECT 0 AS safe_lead, {left_cols} "
+            "  UNION ALL BY NAME "
+            f"  SELECT {right_cols}, email FROM users"
+            ") "
+            "SELECT j FROM ("
+            "  SELECT * FROM (SELECT * FROM ov) mid"
+            ") z(a, b, c, d, e, f, g, h, i, j)"
+        )
+        assert (
+            len(analyze_sql_pii(sql_ov_nested, pii_config=pii_block, dialect="duckdb").violations)
+            >= 1
+        )
+        a_ov_nested = analyze_sql_pii(sql_ov_nested, pii_config=pii_redact, dialect="duckdb")
+        red_ov_nested, _, _ = apply_redaction(["j"], [["canary"]], None, a_ov_nested, pii_redact)
+        assert red_ov_nested == [["[REDACTED]"]]
+
+        # Joined CTEs overflowing `_MAX_BY_NAME_LAYOUTS` fail closed without unpacking errors
+        # or bogus common-prefix assumptions, including across nested star expansion
+        q_ctes = ", ".join(
+            f'q{i} AS (SELECT 1 AS "abs({i})" UNION ALL BY NAME SELECT abs({i}))'
+            for i in range(2, 9)
+        )
+        q_stars = ", ".join(f"q{i}.*" for i in range(2, 9))
+        q_joins = " CROSS JOIN ".join(f"q{i}" for i in range(2, 9))
+        sql_joined_ov = (
+            'WITH q1 AS (SELECT 1 AS "abs(""1"")" UNION ALL BY NAME SELECT abs(1)), '
+            f"{q_ctes}, "
+            f"joined AS (SELECT q1.*, email, {q_stars} FROM q1 CROSS JOIN users CROSS JOIN {q_joins}) "
+            "SELECT c FROM ("
+            "  SELECT * FROM (SELECT * FROM joined) inner_j"
+            ") z(a, b, c)"
+        )
+        assert (
+            len(analyze_sql_pii(sql_joined_ov, pii_config=pii_block, dialect="duckdb").violations)
+            >= 1
+        )
+        a_joined_ov = analyze_sql_pii(sql_joined_ov, pii_config=pii_redact, dialect="duckdb")
+        red_joined_ov, _, _ = apply_redaction(["c"], [["canary"]], None, a_joined_ov, pii_redact)
+        assert red_joined_ov == [["[REDACTED]"]]
