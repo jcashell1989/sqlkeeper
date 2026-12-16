@@ -5528,3 +5528,120 @@ class TestCodexRound18PiiFixes:
         a_ra_hash = analyze_sql_pii(sql_restricted_alias, pii_config=pii_hash, dialect="duckdb")
         hash_ra, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_ra_hash, pii_hash)
         assert "canary" not in str(hash_ra)
+
+
+class TestCodexRound19PiiFixes:
+    """Regression tests for Codex round-19 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r19_finding1_unicode_fallback_and_nested_substr_exposure(self):
+        """Distinct lowercase Unicode alias must not suppress restricted expression or fallback."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            'SELECT "(\'É\' || substr(email, 1))" '
+            "FROM ("
+            '  SELECT (\'É\' || substr(email, 1)), '
+            '         id AS "(\'é\' || substr(email, 1))" '
+            "  FROM users"
+            ") z"
+        )
+        for dialect in ("duckdb", "sqlite"):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect=dialect).violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect=dialect)
+            red_rows, _, _ = apply_redaction(
+                ["('É' || substr(email, 1))"], [["Écanary"]], None, a_red, pii_redact
+            )
+            assert red_rows == [["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect=dialect)
+            hash_rows, _, _ = apply_redaction(
+                ["('É' || substr(email, 1))"], [["Écanary"]], None, a_hash, pii_hash
+            )
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[0][0]).startswith("sha256:")
+
+    def test_r19_finding2_unrelated_expression_aliases_stay_unrestricted(self):
+        """Shared function name with distinct column arguments does not merge in BY NAME."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql, col in (
+            (
+                (
+                    'SELECT "lower(name)" FROM ('
+                    '  SELECT 1 AS "lower(name)" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT lower(email) FROM users"
+                    ") z"
+                ),
+                "lower(name)",
+            ),
+            (
+                (
+                    'SELECT "lower(name)" FROM ('
+                    "  SELECT lower(email) FROM users "
+                    "  UNION ALL BY NAME "
+                    '  SELECT 1 AS "lower(name)"'
+                    ") z"
+                ),
+                "lower(name)",
+            ),
+            (
+                (
+                    'SELECT "upper(email)" FROM ('
+                    '  SELECT 1 AS "upper(email)" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT lower(email) FROM users"
+                    ") z"
+                ),
+                "upper(email)",
+            ),
+        ):
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col], [[1], [None]], None, a_red, pii_redact)
+            assert red_rows == [[1], [None]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([col], [[1], [None]], None, a_hash, pii_hash)
+            assert hash_rows == [[1], [None]]
+
+    def test_r19_finding3_reverse_unicode_safe_control_stays_unrestricted(self):
+        """Selecting explicit `\"('É' || email)\"` stays unrestricted when expression has `'é'`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            'SELECT "(\'É\' || email)" '
+            "FROM ("
+            '  SELECT (\'é\' || email), id AS "(\'É\' || email)" '
+            "  FROM users"
+            ") z"
+        )
+        for dialect in ("duckdb", "sqlite"):
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect=dialect).violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect=dialect)
+            red_rows, _, _ = apply_redaction(
+                ["('É' || email)"], [[1]], None, a_red, pii_redact
+            )
+            assert red_rows == [[1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect=dialect)
+            hash_rows, _, _ = apply_redaction(
+                ["('É' || email)"], [[1]], None, a_hash, pii_hash
+            )
+            assert hash_rows == [[1]]

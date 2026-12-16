@@ -884,9 +884,133 @@ def _is_expr_shaped_alias(name: str) -> bool:
     return bool(name) and _PLAIN_SQL_IDENT_RE.match(name) is None
 
 
-def _expr_tokens(text: str) -> frozenset[str]:
-    """Return ASCII-lowercased alphanumeric tokens from an expression or alias string."""
-    return frozenset(_ascii_lower(tok) for tok in _EXPR_TOKEN_RE.findall(text))
+_SQL_EXPR_NON_VALUE_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "and",
+        "as",
+        "between",
+        "bigint",
+        "binary",
+        "blob",
+        "bool",
+        "boolean",
+        "bpchar",
+        "by",
+        "case",
+        "cast",
+        "char",
+        "character",
+        "date",
+        "decimal",
+        "distinct",
+        "double",
+        "else",
+        "end",
+        "escape",
+        "filter",
+        "float",
+        "float4",
+        "float8",
+        "from",
+        "glob",
+        "hugeint",
+        "ilike",
+        "in",
+        "int",
+        "int1",
+        "int2",
+        "int4",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "int128",
+        "integer",
+        "is",
+        "like",
+        "logical",
+        "long",
+        "not",
+        "null",
+        "numeric",
+        "or",
+        "order",
+        "over",
+        "partition",
+        "precision",
+        "real",
+        "short",
+        "signed",
+        "similar",
+        "smallint",
+        "string",
+        "text",
+        "then",
+        "time",
+        "timestamp",
+        "timestamptz",
+        "tinyint",
+        "to",
+        "try_cast",
+        "ubigint",
+        "uhugeint",
+        "uint1",
+        "uint2",
+        "uint4",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "uint128",
+        "uinteger",
+        "usmallint",
+        "utinyint",
+        "varbinary",
+        "varchar",
+        "varying",
+        "when",
+        "where",
+        "with",
+        "zone",
+    }
+)
+_FUNC_CALL_TOKEN_RE = re.compile(r'["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?\s*\(')
+_DUCKDB_RENAMEABLE_FUNCS: frozenset[str] = frozenset(
+    {"count", "count_star", "power", "pow", "substr", "substring"}
+)
+
+
+def _expr_value_tokens(text: str) -> frozenset[str]:
+    """Return ASCII-lowercased non-keyword operand/argument tokens from an expression or alias.
+
+    Excludes SQL keywords/type names and function names immediately followed by ``(`` so
+    distinct column arguments like ``lower(name)`` vs ``lower(email)`` do not match.
+    """
+    tokens: set[str] = set()
+    n = len(text)
+    for match in _EXPR_TOKEN_RE.finditer(text):
+        tok = _ascii_lower(match.group(0))
+        if tok in _SQL_EXPR_NON_VALUE_KEYWORDS:
+            continue
+        # Skip function names followed by optional closing quote + whitespace + `(`
+        pos = match.end()
+        if pos < n and text[pos] in ('"', "`"):
+            pos += 1
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == "(":
+            continue
+        tokens.add(tok)
+    return frozenset(tokens)
+
+
+def _leading_func_name(text: str) -> str | None:
+    """Return the leading function name if ``text`` is a bare function call like ``lower(...)``."""
+    stripped = text.strip()
+    m = _FUNC_CALL_TOKEN_RE.match(stripped)
+    if not m:
+        return None
+    return _ascii_lower(m.group(1))
 
 
 def _is_whitespace_only_mismatch(alias_key: str, expr_sql: str) -> bool:
@@ -894,6 +1018,25 @@ def _is_whitespace_only_mismatch(alias_key: str, expr_sql: str) -> bool:
     return (
         _unquote_expr_name(alias_key) != _unquote_expr_name(expr_sql)
         and _unquote_compact_expr_name(alias_key) == _unquote_compact_expr_name(expr_sql)
+    )
+
+
+def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
+    """Return True if an expression-shaped explicit alias could plausibly be DuckDB's name for ``expr_sql``."""
+    if _is_whitespace_only_mismatch(alias_key, expr_sql):
+        return False
+    alias_vals = _expr_value_tokens(alias_key)
+    expr_vals = _expr_value_tokens(expr_sql)
+    if not alias_vals or alias_vals != expr_vals:
+        return False
+    f_alias = _leading_func_name(alias_key)
+    f_expr = _leading_func_name(expr_sql)
+    return not (
+        f_alias is not None
+        and f_expr is not None
+        and f_alias != f_expr
+        and f_alias not in _DUCKDB_RENAMEABLE_FUNCS
+        and f_expr not in _DUCKDB_RENAMEABLE_FUNCS
     )
 
 
@@ -1110,24 +1253,42 @@ def _is_known_unrestricted_col(
     col_lower: str,
     col_variants: tuple[str, ...],
     summary: _ScopeSummary,
+    *,
+    col_raw: str | None = None,
 ) -> bool:
-    """Return True if ``col_lower`` matches a known unrestricted explicit or generated slot."""
-    if col_lower in summary.known_unrestricted_explicit:
-        return True
-    if any(v in summary.known_unrestricted_generated for v in col_variants):
-        return True
+    """Return True if ``col_lower``/``col_raw`` matches a known unrestricted explicit or generated slot."""
+    col_ascii = _ascii_lower(col_raw) if col_raw else col_lower
+    unrestricted_explicit_ascii: set[str] = set()
+    restricted_explicit_ascii: set[str] = set()
     slot_name_counts: dict[str, int] = {}
     for layout in _summary_layouts(summary):
         layout_counts: dict[str, int] = {}
         for s in layout:
-            if s.output_name:
-                layout_counts[s.output_name] = layout_counts.get(s.output_name, 0) + 1
+            if s.is_wildcard:
+                continue
+            s_raw = s.display_name if s.display_name is not None else s.output_name
+            if not s_raw:
+                continue
+            s_ascii = _ascii_lower(s_raw)
+            layout_counts[s_ascii] = layout_counts.get(s_ascii, 0) + 1
+            if s.direct_origins or s.wildcard_origins:
+                restricted_explicit_ascii.add(s_ascii)
+            else:
+                unrestricted_explicit_ascii.add(s_ascii)
         for name, count in layout_counts.items():
             if count > slot_name_counts.get(name, 0):
                 slot_name_counts[name] = count
-    for u_name in summary.known_unrestricted_explicit:
+    unrestricted_explicit_ascii.difference_update(restricted_explicit_ascii)
+
+    if col_ascii in unrestricted_explicit_ascii:
+        return True
+    if col_raw is None and col_lower in summary.known_unrestricted_explicit:
+        return True
+    if any(v in summary.known_unrestricted_generated for v in col_variants):
+        return True
+    for u_name in unrestricted_explicit_ascii:
         if (summary.has_wildcard or slot_name_counts.get(u_name, 0) > 1) and (
-            _matches_wildcard_restricted_name(col_lower, {u_name})
+            _matches_wildcard_restricted_name(col_ascii, {u_name})
         ):
             return True
     return False
@@ -1303,6 +1464,24 @@ def _unaliased_expr_name_groups(
         render_nodes: list[exp.Expression] = [node]
         if any(getattr(ident, "quoted", False) for ident in node.find_all(exp.Identifier)):
             render_nodes.append(_strip_identifier_quotes(node))
+        # Preserve nested `SUBSTR(...)` spelling (SQLGlot parses `substr(...)` as
+        # `exp.Substring` with `"start"` token metadata and renders it as `SUBSTRING(...)`).
+        if any(
+            isinstance(sub, exp.Substring) and "start" in (sub.meta or {})
+            for sub in node.find_all(exp.Substring)
+        ):
+            def _restore_substr(cur: exp.Expression) -> exp.Expression:
+                if isinstance(cur, exp.Substring) and "start" in (cur.meta or {}):
+                    args = [
+                        a
+                        for a in (cur.this, cur.args.get("start"), cur.args.get("length"))
+                        if a is not None
+                    ]
+                    return exp.Anonymous(this="substr", expressions=args)
+                return cur
+
+            for rn in list(render_nodes):
+                render_nodes.append(rn.copy().transform(_restore_substr, copy=False))
         duckdb_ast_nodes = [_canonicalize_duckdb_ast(rn) for rn in render_nodes]
 
         for rnode in render_nodes:
@@ -1729,15 +1908,12 @@ class _PiiAnalyzer:
                     prim_unquoted = {
                         _unquote_expr_name(pgn) for pgn in slot.primary_generated_names
                     }
-                    if (
-                        col_ascii in slot.primary_generated_names
-                        or col_lower in slot.primary_generated_names
-                        or (
-                            col_ascii not in unrestricted_explicit_ascii
-                            and (
-                                col_unquoted in prim_unquoted
-                                or col_unquoted_lower in prim_unquoted
-                            )
+                    if col_ascii in slot.primary_generated_names or (
+                        col_ascii not in unrestricted_explicit_ascii
+                        and (
+                            col_lower in slot.primary_generated_names
+                            or col_unquoted in prim_unquoted
+                            or col_unquoted_lower in prim_unquoted
                         )
                     ):
                         origins.extend(slot.direct_origins)
@@ -1819,7 +1995,9 @@ class _PiiAnalyzer:
                 not origins
                 and allow_unaliased_fallback
                 and summary.unaliased_restricted_expr_origins
-                and not _is_known_unrestricted_col(col_lower, col_variants, summary)
+                and not _is_known_unrestricted_col(
+                    col_lower, col_variants, summary, col_raw=col_raw
+                )
             ):
                 origins.extend(summary.unaliased_restricted_expr_origins)
 
@@ -1955,11 +2133,14 @@ class _PiiAnalyzer:
                         )
                     )
             if not local_origins:
-                col_variants = _expr_name_variants(col_name)
+                col_variants = _expr_name_variants(col.name or col_name)
                 known_unrestricted_somewhere = any(
                     isinstance(src, Scope)
                     and _is_known_unrestricted_col(
-                        col_name, col_variants, self._source_summary(node, src)
+                        col_name,
+                        col_variants,
+                        self._source_summary(node, src),
+                        col_raw=col.name,
                     )
                     for node, src in selected.values()
                 )
@@ -3093,20 +3274,16 @@ class _PiiAnalyzer:
                                         if cand not in cand_ords:
                                             cand_ords.append(cand)
                                     if _is_expr_shaped_alias(exp_key):
-                                        exp_toks = _expr_tokens(exp_key)
-                                        if exp_toks:
-                                            for ex_slot in st.built:
-                                                if (
-                                                    ex_slot.ordinal in cand_ords
-                                                    or ex_slot.output_name is not None
-                                                    or not ex_slot.primary_generated_names
-                                                ):
-                                                    continue
-                                                ex_expr = ex_slot.primary_generated_names[0]
-                                                if not _is_whitespace_only_mismatch(
-                                                    exp_key, ex_expr
-                                                ) and (exp_toks & _expr_tokens(ex_expr)):
-                                                    cand_ords.append(ex_slot.ordinal)
+                                        for ex_slot in st.built:
+                                            if (
+                                                ex_slot.ordinal in cand_ords
+                                                or ex_slot.output_name is not None
+                                                or not ex_slot.primary_generated_names
+                                            ):
+                                                continue
+                                            ex_expr = ex_slot.primary_generated_names[0]
+                                            if _expr_alias_could_match(exp_key, ex_expr):
+                                                cand_ords.append(ex_slot.ordinal)
                                     if cand_ords:
                                         for c_ord in cand_ords:
                                             merged_st = st.clone()
@@ -3144,20 +3321,16 @@ class _PiiAnalyzer:
                                             if cand not in cand_ords:
                                                 cand_ords.append(cand)
                                     if un_forms:
-                                        un_toks = _expr_tokens(un_forms[0])
-                                        if un_toks:
-                                            for ex_slot in st.built:
-                                                ex_key = _explicit_by_name_key(ex_slot)
-                                                if (
-                                                    ex_slot.ordinal in cand_ords
-                                                    or not ex_key
-                                                    or not _is_expr_shaped_alias(ex_key)
-                                                ):
-                                                    continue
-                                                if not _is_whitespace_only_mismatch(
-                                                    ex_key, un_forms[0]
-                                                ) and (un_toks & _expr_tokens(ex_key)):
-                                                    cand_ords.append(ex_slot.ordinal)
+                                        for ex_slot in st.built:
+                                            ex_key = _explicit_by_name_key(ex_slot)
+                                            if (
+                                                ex_slot.ordinal in cand_ords
+                                                or not ex_key
+                                                or not _is_expr_shaped_alias(ex_key)
+                                            ):
+                                                continue
+                                            if _expr_alias_could_match(ex_key, un_forms[0]):
+                                                cand_ords.append(ex_slot.ordinal)
                                     if cand_ords:
                                         for c_ord in cand_ords:
                                             merged_st = st.clone()
