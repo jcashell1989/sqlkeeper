@@ -1909,26 +1909,28 @@ def _has_infix_not_like(
         from sqlglot.dialects.dialect import Dialect
         from sqlglot.tokens import TokenType
 
+        target_tt = TokenType.ILIKE if isinstance(like_node, exp.ILike) else TokenType.LIKE
         if bound is not None and bound <= len(source_sql):
             between = source_sql[start_slice:bound]
             if "not" not in between.lower():
                 return False
             tokens = Dialect.get_or_raise(dialect).tokenize(between)
-        elif proj_tokens is not None:
-            tokens = proj_tokens
-        else:
-            return None
-
-        # Find the LAST `LIKE` / `ILIKE` token before the pattern/escape literal and check
-        # whether the token IMMEDIATELY before it is `NOT` (ignoring any `IS NOT NULL` inside
-        # the subject expression, and working even when the subject is `NULL` / `NULL::VARCHAR`).
-        like_idx: int | None = None
-        for idx, tok in enumerate(tokens):
-            if tok.token_type in (TokenType.LIKE, TokenType.ILIKE):
-                like_idx = idx
-        if like_idx is None:
-            return None
-        return like_idx > 0 and tokens[like_idx - 1].token_type == TokenType.NOT
+            like_idx: int | None = None
+            for idx, tok in enumerate(tokens):
+                if tok.token_type == target_tt:
+                    like_idx = idx
+            if like_idx is None:
+                return None
+            return like_idx > 0 and tokens[like_idx - 1].token_type == TokenType.NOT
+        if proj_tokens is not None:
+            # When using full-projection tokens (e.g. all operands are NULL), only classify
+            # unambiguously if there is exactly ONE matching LIKE/ILIKE operator in the projection.
+            matching = [idx for idx, tok in enumerate(proj_tokens) if tok.token_type == target_tt]
+            if len(matching) != 1:
+                return None
+            like_idx = matching[0]
+            return like_idx > 0 and proj_tokens[like_idx - 1].token_type == TokenType.NOT
+        return None
     except Exception:
         return None
 
@@ -2097,6 +2099,8 @@ def _canonicalize_duckdb_ast(
     dialect: str | None = None,
     proj_tokens: list[Any] | None = None,
     ambiguous_out: list[bool] | None = None,
+    not_escape_ambiguous_as_infix: bool = False,
+    not_escape_ambiguous_seen: list[bool] | None = None,
 ) -> exp.Expression:
     """Return an AST copy rewritten bottom-up for DuckDB canonical unaliased expression naming.
 
@@ -2120,9 +2124,14 @@ def _canonicalize_duckdb_ast(
         not_escape_kind = _has_infix_not_like(
             cur, source_sql, dialect, proj_tokens=proj_tokens
         )
-        if not_escape_kind is None and ambiguous_out is not None:
-            ambiguous_out.append(True)
-        direct_not_escape = not_escape_kind is True
+        if not_escape_kind is None:
+            if ambiguous_out is not None:
+                ambiguous_out.append(True)
+            if not_escape_ambiguous_seen is not None:
+                not_escape_ambiguous_seen.append(True)
+            direct_not_escape = not_escape_ambiguous_as_infix
+        else:
+            direct_not_escape = not_escape_kind
         for arg_key, arg_val in list(cur.args.items()):
             child_in_window = (isinstance(cur, exp.Window) and arg_key == "this") or (
                 in_window_target and isinstance(cur, exp.Filter) and arg_key == "this"
@@ -2646,6 +2655,7 @@ def _unaliased_expr_name_groups(
                     if (a.meta or {}).get("duckdb_array_ambiguous"):
                         a.meta["duckdb_array_kw"] = True
                 render_nodes.append(clone_arr)
+        not_esc_ambig: list[bool] = []
         duckdb_ast_nodes = [
             _canonicalize_duckdb_ast(
                 rn,
@@ -2653,9 +2663,24 @@ def _unaliased_expr_name_groups(
                 dialect=dialect,
                 proj_tokens=proj_tokens,
                 ambiguous_out=ambiguous_out,
+                not_escape_ambiguous_seen=not_esc_ambig,
             )
             for rn in render_nodes
         ]
+        if not_esc_ambig:
+            # When prefix vs infix `NOT ... LIKE/ILIKE ESCAPE` is ambiguous (e.g. all-NULL
+            # operands with no anchor or multiple matching LIKE/ILIKE operators), emit BOTH
+            # prefix and infix canonical forms conservatively.
+            duckdb_ast_nodes.extend(
+                _canonicalize_duckdb_ast(
+                    rn,
+                    source_sql=source_sql,
+                    dialect=dialect,
+                    proj_tokens=proj_tokens,
+                    not_escape_ambiguous_as_infix=True,
+                )
+                for rn in render_nodes
+            )
         if base_node.find(exp.Interval) is not None:
             duckdb_ast_nodes.extend(
                 _canonicalize_duckdb_ast(

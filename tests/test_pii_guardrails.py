@@ -7397,3 +7397,84 @@ class TestCodexRound31PiiFixes:
             ") z(a, b, c)"
         )
         assert analyze_sql_pii(sql_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+
+class TestCodexRound32PiiFixes:
+    """Regression tests for Codex round-32 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r32_finding1_unanchored_all_null_not_ilike_escape_preserves_both_forms(self):
+        """Unanchored `SELECT NULL NOT ILIKE NULL ESCAPE NULL` emits both prefix and infix forms."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql_b = (
+            "SELECT b FROM ("
+            "  SELECT NULL NOT ILIKE NULL ESCAPE NULL "
+            "  UNION ALL BY NAME "
+            "  SELECT NULL NOT ILIKE NULL ESCAPE NULL, email FROM users"
+            ") z(a, b)"
+        )
+        assert len(analyze_sql_pii(sql_b, pii_config=pii_block, dialect="duckdb").violations) == 1
+        a_red = analyze_sql_pii(sql_b, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+        a_hash = analyze_sql_pii(sql_b, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        sql_c = (
+            "SELECT c FROM ("
+            "  SELECT NOT (NULL ILIKE NULL ESCAPE NULL) "
+            "  UNION ALL BY NAME "
+            "  SELECT NULL NOT ILIKE NULL ESCAPE NULL, email FROM users"
+            ") z(a, b, c)"
+        )
+        assert len(analyze_sql_pii(sql_c, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+    def test_r32_finding2_multiple_like_operators_in_projection_do_not_misclassify_escape(self):
+        """Multiple LIKE/ILIKE operators in one projection classify each operator independently."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                "  SELECT NOT (NULL ILIKE NULL ESCAPE NULL) OR NULL NOT LIKE NULL FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT NOT NULL ILIKE NULL ESCAPE NULL OR NULL NOT LIKE NULL, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT NOT (NULL ILIKE NULL ESCAPE NULL) OR NULL NOT ILIKE NULL FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT NOT NULL ILIKE NULL ESCAPE NULL OR NULL NOT ILIKE NULL, email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
