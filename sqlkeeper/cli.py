@@ -682,6 +682,266 @@ def knowledge_seed(
     console.print(f"\nKnowledge base: {config.knowledge_dir}")
 
 
+def _build_atproto_backend(config: Config):
+    """Build an AtprotoKnowledgeBackend from CLI config or exit with guidance."""
+    from sqlkeeper.knowledge.atproto import AtprotoKnowledgeBackend
+
+    if not config.atproto.is_configured:
+        console.print(
+            "[red]ATProto knowledge backend is not enabled/configured.[/red]\n"
+            "Configure an `atproto:` block in sqlkeeper.yaml or set "
+            "SQLKEEPER_ATPROTO_PDS_URL (and SQLKEEPER_ATPROTO_DID / "
+            "SQLKEEPER_ATPROTO_ALLOWED_DIDS) in your environment."
+        )
+        raise SystemExit(1)
+    return AtprotoKnowledgeBackend(config.knowledge_dir, config.atproto)
+
+
+def _render_sync_report(report, *, as_json: bool) -> None:
+    if as_json:
+        click.echo(json.dumps(report.to_dict(), indent=2))
+        return
+
+    for warning in report.warnings:
+        console.print(f"[bold yellow]{rich_escape(warning)}[/bold yellow]", soft_wrap=True)
+
+    prefix = "Dry run — " if report.dry_run else ""
+    console.print(
+        f"\n[bold]{prefix}ATProto {report.operation}[/bold] "
+        f"[dim]({rich_escape(report.pds_url)})[/dim]",
+        soft_wrap=True,
+    )
+    space_part = f", space={report.scope.space}" if report.scope.space else ""
+    console.print(
+        f"  Scope:   authority={rich_escape(report.scope.authority)}"
+        f"{rich_escape(space_part)}, visibility={rich_escape(report.scope.visibility)}",
+        soft_wrap=True,
+    )
+    console.print(f"  Pulled:  [green]{len(report.pulled)}[/green]")
+    console.print(f"  Pushed:  [green]{len(report.pushed)}[/green]")
+    console.print(f"  Deleted: [yellow]{len(report.deleted)}[/yellow]")
+    console.print(f"  Skipped: [dim]{len(report.skipped)}[/dim]")
+
+    for item in [*report.pulled, *report.pushed, *report.deleted]:
+        console.print(
+            f"    - [{rich_escape(item.action)}] "
+            f"{rich_escape(item.domain)}: {rich_escape(item.title)}",
+            soft_wrap=True,
+        )
+
+
+@knowledge.command("push")
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Preview records that would be pushed without authenticating or writing to the PDS",
+)
+@click.option(
+    "--yes",
+    "--allow-public",
+    "allow_public",
+    is_flag=True,
+    default=False,
+    help="Confirm publishing active local knowledge entries to a public ATProto PDS",
+)
+@click.option(
+    "--space",
+    default=None,
+    help="Optional ATProto Space identifier override",
+)
+@click.option(
+    "--prune",
+    "prune_remote",
+    is_flag=True,
+    default=False,
+    help="Delete previously pushed remote records whose local markdown files were removed",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit machine-readable JSON output",
+)
+@click.pass_context
+def knowledge_push(ctx, dry_run, allow_public, space, prune_remote, as_json):
+    """Push active local knowledge entries to the configured ATProto PDS."""
+    from sqlkeeper.knowledge.atproto import (
+        AtprotoError,
+        PublicPublishConfirmationRequired,
+    )
+
+    config: Config = ctx.obj["config"]
+    backend = _build_atproto_backend(config)
+    effective_allow_public = bool(allow_public or config.atproto.allow_public_push)
+
+    try:
+        report = backend.push(
+            dry_run=dry_run,
+            allow_public=effective_allow_public,
+            prune_remote=prune_remote,
+            space=space,
+        )
+    except PublicPublishConfirmationRequired as exc:
+        console.print(f"[bold yellow]{rich_escape(str(exc))}[/bold yellow]", soft_wrap=True)
+        raise SystemExit(1) from exc
+    except (AtprotoError, ValueError) as exc:
+        console.print(f"[red]ATProto push failed:[/red] {rich_escape(str(exc))}", soft_wrap=True)
+        raise SystemExit(1) from exc
+    finally:
+        backend.close()
+
+    _render_sync_report(report, as_json=as_json)
+
+
+@knowledge.command("pull")
+@click.option(
+    "--did",
+    "dids",
+    multiple=True,
+    help="Specific ATProto DID(s) to pull from (enforced against allowed_dids when configured)",
+)
+@click.option(
+    "--space",
+    default=None,
+    help="Optional ATProto Space identifier filter",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Preview remote records that would be cached without modifying local files",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit machine-readable JSON output",
+)
+@click.pass_context
+def knowledge_pull(ctx, dids, space, dry_run, as_json):
+    """Pull ATProto knowledge records into the offline local .sqlkeeper/ cache."""
+    from sqlkeeper.knowledge.atproto import AtprotoError
+
+    config: Config = ctx.obj["config"]
+    backend = _build_atproto_backend(config)
+
+    try:
+        report = backend.pull(
+            dids=list(dids) if dids else None,
+            dry_run=dry_run,
+            space=space,
+        )
+    except (AtprotoError, ValueError) as exc:
+        console.print(f"[red]ATProto pull failed:[/red] {rich_escape(str(exc))}", soft_wrap=True)
+        raise SystemExit(1) from exc
+    finally:
+        backend.close()
+
+    _render_sync_report(report, as_json=as_json)
+
+
+@knowledge.command("sync")
+@click.option(
+    "--did",
+    "dids",
+    multiple=True,
+    help="Specific ATProto DID(s) to pull from (enforced against allowed_dids when configured)",
+)
+@click.option(
+    "--space",
+    default=None,
+    help="Optional ATProto Space identifier override",
+)
+@click.option(
+    "--pull-only",
+    is_flag=True,
+    default=False,
+    help="Only pull remote records into the local offline cache",
+)
+@click.option(
+    "--push-only",
+    is_flag=True,
+    default=False,
+    help="Only push local active records to the configured PDS",
+)
+@click.option(
+    "--prune",
+    "prune_remote",
+    is_flag=True,
+    default=False,
+    help="Delete previously pushed remote records whose local markdown files were removed",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Preview sync operations without modifying remote or local files",
+)
+@click.option(
+    "--yes",
+    "--allow-public",
+    "allow_public",
+    is_flag=True,
+    default=False,
+    help="Confirm publishing active local knowledge entries to a public ATProto PDS",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit machine-readable JSON output",
+)
+@click.pass_context
+def knowledge_sync(
+    ctx,
+    dids,
+    space,
+    pull_only,
+    push_only,
+    prune_remote,
+    dry_run,
+    allow_public,
+    as_json,
+):
+    """Synchronize local knowledge with the configured ATProto PDS (pull then push)."""
+    from sqlkeeper.knowledge.atproto import (
+        AtprotoError,
+        PublicPublishConfirmationRequired,
+    )
+
+    if pull_only and push_only:
+        raise click.UsageError("Cannot combine --pull-only and --push-only.")
+
+    config: Config = ctx.obj["config"]
+    backend = _build_atproto_backend(config)
+    effective_allow_public = bool(allow_public or config.atproto.allow_public_push)
+
+    try:
+        report = backend.sync(
+            dids=list(dids) if dids else None,
+            dry_run=dry_run,
+            allow_public=effective_allow_public,
+            pull_only=pull_only,
+            push_only=push_only,
+            prune_remote=prune_remote,
+            space=space,
+        )
+    except PublicPublishConfirmationRequired as exc:
+        console.print(f"[bold yellow]{rich_escape(str(exc))}[/bold yellow]", soft_wrap=True)
+        raise SystemExit(1) from exc
+    except (AtprotoError, ValueError) as exc:
+        console.print(f"[red]ATProto sync failed:[/red] {rich_escape(str(exc))}", soft_wrap=True)
+        raise SystemExit(1) from exc
+    finally:
+        backend.close()
+
+    _render_sync_report(report, as_json=as_json)
+
+
 @cli.command()
 @click.pass_context
 def serve(ctx):

@@ -286,6 +286,74 @@ def _validate_guardrail_scoping(
             )
 
 
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_VALID_VISIBILITIES: frozenset[str] = frozenset({"public", "private"})
+
+
+@dataclass(frozen=True)
+class KnowledgeScope:
+    """Authority and optional space partition for knowledge storage and sync.
+
+    Structured around authorities and spaces so ATProto Spaces can be layered
+    in later for private personal drafts (``_staging/``) and permissioned
+    team/org knowledge bases without breaking config or lexicon schemas.
+    """
+
+    authority: str = "local"
+    space: str | None = None
+    visibility: Literal["public", "private"] = "public"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.authority, str) or not self.authority.strip():
+            raise ValueError("KnowledgeScope.authority must be a non-empty string.")
+        cleaned_authority = self.authority.strip()
+        if _CONTROL_CHAR_RE.search(cleaned_authority):
+            raise ValueError("KnowledgeScope.authority must not contain control characters.")
+        object.__setattr__(self, "authority", cleaned_authority)
+
+        if self.space is not None:
+            if not isinstance(self.space, str):
+                raise TypeError(
+                    f"KnowledgeScope.space must be a string or None (got {type(self.space).__name__})."
+                )
+            cleaned_space = self.space.strip()
+            if not cleaned_space:
+                object.__setattr__(self, "space", None)
+            else:
+                if _CONTROL_CHAR_RE.search(cleaned_space):
+                    raise ValueError(
+                        "KnowledgeScope.space must not contain control characters."
+                    )
+                if ".." in cleaned_space or "\\" in cleaned_space:
+                    raise ValueError(
+                        f"Invalid KnowledgeScope.space '{self.space}': path traversal is not allowed."
+                    )
+                object.__setattr__(self, "space", cleaned_space)
+
+        cleaned_vis = str(self.visibility).strip().lower()
+        if cleaned_vis not in _VALID_VISIBILITIES:
+            allowed = ", ".join(sorted(_VALID_VISIBILITIES))
+            raise ValueError(
+                f"Invalid KnowledgeScope.visibility '{self.visibility}'. Must be one of: {allowed}"
+            )
+        object.__setattr__(self, "visibility", cleaned_vis)
+
+    @property
+    def is_private(self) -> bool:
+        return self.visibility == "private"
+
+    @property
+    def is_space_scoped(self) -> bool:
+        return self.space is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "authority": self.authority,
+            "space": self.space,
+            "visibility": self.visibility,
+        }
+
+
 @dataclass
 class KnowledgeEntry:
     filepath: str
@@ -330,15 +398,36 @@ class KnowledgeEntry:
         return str(self.metadata.get("status", "active"))
 
     @property
+    def authority(self) -> str:
+        raw = self.metadata.get("authority")
+        return str(raw).strip() if raw is not None else ""
+
+    @property
+    def space(self) -> str | None:
+        raw = self.metadata.get("space")
+        if raw is None:
+            return None
+        cleaned = str(raw).strip()
+        return cleaned or None
+
+    @property
+    def at_uri(self) -> str:
+        raw = self.metadata.get("atproto_uri")
+        return str(raw).strip() if raw is not None else ""
+
+    @property
     def is_staged(self) -> bool:
         return "_staging" in Path(self.filepath).parts
 
 
 class KnowledgeStore:
-    """Manages the git-backed knowledge directory."""
+    """Manages the git-backed knowledge directory (default local markdown backend)."""
 
-    def __init__(self, knowledge_dir: str):
+    def __init__(self, knowledge_dir: str, *, scope: KnowledgeScope | None = None):
         self.root = Path(knowledge_dir).resolve()
+        self._scope = scope or KnowledgeScope(
+            authority="local", space=None, visibility="private"
+        )
         self._ensure_dirs()
         self._fts_lock = threading.RLock()
         self._fts_conn: sqlite3.Connection | None = sqlite3.connect(
@@ -348,6 +437,10 @@ class KnowledgeStore:
         self._entries_by_path: dict[str, KnowledgeEntry] = {}
         self._rowids_by_path: dict[str, int] = {}
         self._init_fts_schema()
+
+    @property
+    def scope(self) -> KnowledgeScope:
+        return self._scope
 
     def _init_fts_schema(self) -> None:
         with self._fts_lock:
@@ -1244,3 +1337,6 @@ def _strip_leading_h1(body: str, title: str) -> str:
     pattern = rf"^#\s+{re.escape(title)}\s*\n"
     new_body = re.sub(pattern, "", stripped, count=1)
     return new_body.lstrip("\n")
+
+
+LocalMarkdownBackend = KnowledgeStore
