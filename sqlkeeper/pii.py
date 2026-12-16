@@ -1092,6 +1092,7 @@ def _expr_column_and_literal_tokens(
     int,
     bool,
     bool,
+    tuple[str, ...],
 ]:
     """Return ordered ``(cols, nums, strs, bools, funcs, comp_ops, arith_ops, not_count, null_count, has_case, has_simple_case)``.
 
@@ -1184,6 +1185,7 @@ def _expr_column_and_literal_tokens(
     col_tokens: list[str] = []
     bool_tokens: list[str] = []
     func_tokens: list[str] = []
+    logic_ops: list[str] = []
     not_count = 0
     null_count = 0
     has_case = bool(_ANY_CASE_ANYWHERE_RE.search(masked_no_nums))
@@ -1196,6 +1198,9 @@ def _expr_column_and_literal_tokens(
         prev_char = masked_no_nums[start - 1] if start > 0 else ""
         if tok == "not" and prev_char not in ('"', "`", "."):
             not_count += 1
+            continue
+        if tok in ("and", "or") and prev_char not in ('"', "`", "."):
+            logic_ops.append(tok)
             continue
         if tok == "null" and prev_char not in ('"', "`", "."):
             null_count += 1
@@ -1210,6 +1215,13 @@ def _expr_column_and_literal_tokens(
             pos += 1
         while pos < seg_n and masked_no_nums[pos].isspace():
             pos += 1
+        if (
+            tok == "array"
+            and prev_char not in ('"', "`", ".")
+            and pos < seg_n
+            and masked_no_nums[pos] == "["
+        ):
+            continue
         if pos < seg_n and masked_no_nums[pos] == "(":
             func_tokens.append(tok)
             continue
@@ -1232,6 +1244,7 @@ def _expr_column_and_literal_tokens(
         null_count,
         has_case,
         has_simple_case,
+        tuple(logic_ops),
     )
 
 
@@ -1366,6 +1379,7 @@ def _expr_alias_could_match(
         alias_nulls,
         alias_has_case,
         _alias_has_simple_case,
+        alias_logic_ops,
     ) = _expr_column_and_literal_tokens(alias_key)
     (
         expr_cols,
@@ -1379,6 +1393,7 @@ def _expr_alias_could_match(
         expr_nulls,
         _expr_has_case,
         expr_has_simple_case,
+        expr_logic_ops,
     ) = _expr_column_and_literal_tokens(expr_sql)
 
     f_alias = _leading_func_name(alias_key)
@@ -1407,10 +1422,19 @@ def _expr_alias_could_match(
         if not is_bounded_case:
             return False
 
+    if not is_bounded_case and alias_logic_ops != expr_logic_ops:
+        return False
+
+    has_escape_not_diff = allow_ambiguous_ops and any(
+        f in ("like_escape", "ilike_escape", "not_like_escape", "not_ilike_escape")
+        for f in (*alias_funcs, *expr_funcs)
+    )
     if not is_bounded_case and alias_comp_ops and expr_comp_ops:
         if alias_not_count == expr_not_count:
             if alias_comp_ops != expr_comp_ops:
                 return False
+        elif alias_comp_ops == expr_comp_ops and has_escape_not_diff:
+            pass
         elif not _comp_ops_valid_negation(alias_comp_ops, expr_comp_ops):
             # When NOT counts differ, every differing comparison operator must be an exact
             # DuckDB negation pair (e.g. `~~*` <-> `!~~*`, NOT `~~*` <-> `!~~` or `~~*` <-> `~~*`).
@@ -1456,7 +1480,12 @@ def _expr_alias_could_match(
         }
         cmp_alias_funcs = tuple(_ambig_norm.get(f, f) for f in cmp_alias_funcs)
         cmp_expr_funcs = tuple(_ambig_norm.get(f, f) for f in cmp_expr_funcs)
-        if ("list_value" in cmp_alias_funcs) != ("list_value" in cmp_expr_funcs):
+        if (
+            "list_value" in cmp_alias_funcs or "list_value" in cmp_expr_funcs
+        ) and (
+            _ARRAY_KW_RE.search(alias_key) is not None
+            or _ARRAY_KW_RE.search(expr_sql) is not None
+        ):
             cmp_alias_funcs = tuple(f for f in cmp_alias_funcs if f != "list_value")
             cmp_expr_funcs = tuple(f for f in cmp_expr_funcs if f != "list_value")
     if ("like_escape" in cmp_alias_funcs and any(op in ("~~", "~~*") for op in expr_comp_ops)) or (
@@ -1472,13 +1501,24 @@ def _expr_alias_could_match(
         return False
 
     if not (alias_cols or alias_nums or alias_strs or alias_bools):
-        # Allow NULL-only expressions (e.g. `TRIM(NULL)` <-> `main."trim"(NULL)`, chained
-        # `NULL = NULL OR NULL = NULL OR NULL = NULL`, or ambiguous DuckDB operator forms)
+        # Allow NULL-only or empty-array expressions (e.g. `TRIM(NULL)` <-> `main."trim"(NULL)`,
+        # chained `NULL = NULL OR NULL = NULL OR NULL = NULL`, or ambiguous DuckDB operator forms)
         # when both sides have matching NULL counts and compatible operators/functions.
-        if alias_nulls <= 0 or alias_nulls != expr_nulls:
+        if alias_nulls != expr_nulls:
             return False
         if allow_ambiguous_ops:
-            return True
+            return bool(
+                alias_nulls > 0
+                or alias_comp_ops
+                or alias_arith_ops
+                or alias_logic_ops
+                or cmp_alias_funcs
+                or alias_has_case
+                or _ARRAY_KW_RE.search(alias_key) is not None
+                or _ARRAY_KW_RE.search(expr_sql) is not None
+            )
+        if alias_nulls <= 0:
+            return False
         if f_alias is not None or f_expr is not None:
             return (
                 f_alias is not None
@@ -1488,9 +1528,9 @@ def _expr_alias_could_match(
         return bool(
             alias_comp_ops
             or alias_arith_ops
+            or alias_logic_ops
             or cmp_alias_funcs
             or alias_has_case
-            or alias_nulls >= 2
         )
     return True
 
@@ -1854,11 +1894,13 @@ def _is_array_keyword_syntax(
     source_sql: str | None,
     dialect: str | None,
 ) -> bool | None:
-    """Return True for ``ARRAY[...]``, False for ``[...]``, or None when ambiguous (e.g. ``ARRAY[NULL]``)."""
-    if not source_sql or not arr_node.expressions:
+    """Return True for ``ARRAY[...]``, False for ``[...]``, or None when ambiguous (e.g. ``ARRAY[NULL]``, ``ARRAY[]``)."""
+    if not source_sql:
         return False
     if not _ARRAY_KW_RE.search(source_sql):
         return False
+    if not arr_node.expressions:
+        return None
     # Find the earliest element with a source token offset.
     elem_start: int | None = None
     for elem in arr_node.expressions:
@@ -2422,8 +2464,23 @@ def _restore_source_func_names(
                 if proj_tokens is not None:
                     from sqlglot.tokens import TokenType
 
-                    if any(t.token_type == TokenType.ARRAY for t in proj_tokens):
+                    has_arr_kw = False
+                    has_plain_arr = False
+                    for ti, tok in enumerate(proj_tokens):
+                        if tok.token_type == TokenType.L_BRACKET:
+                            if ti > 0 and proj_tokens[ti - 1].token_type == TokenType.ARRAY:
+                                has_arr_kw = True
+                            elif ti == 0 or proj_tokens[ti - 1].token_type not in (
+                                TokenType.VAR,
+                                TokenType.IDENTIFIER,
+                                TokenType.R_PAREN,
+                                TokenType.R_BRACKET,
+                            ):
+                                has_plain_arr = True
+                    if has_arr_kw and not has_plain_arr:
                         cur.meta["duckdb_array_kw"] = True
+                    elif has_arr_kw or not has_plain_arr:
+                        cur.meta["duckdb_array_ambiguous"] = True
                 else:
                     cur.meta["duckdb_array_ambiguous"] = True
             return cur

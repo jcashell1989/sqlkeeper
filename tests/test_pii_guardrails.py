@@ -7628,3 +7628,131 @@ class TestCodexRound33PiiFixes:
             )
             assert "canary" not in str(hash_rows)
             assert str(hash_rows[1][0]).startswith("sha256:")
+
+
+class TestCodexRound34PiiFixes:
+    """Regression tests for Codex round-34 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r34_findings_1_to_4_arrays_empty_arrays_and_not_like_with_comp(self):
+        """Mixed array syntax with FROM, empty ARRAY[] vs [], >4 mixed arrays, and >4 NOT LIKE + comp."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        cases = (
+            # Finding 1: mixed array syntax with FROM (proj_tokens present)
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT [NULL] || ARRAY[NULL] FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT ARRAY[NULL] || [NULL], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            # Finding 2: empty ARRAY[] vs []
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT ARRAY[] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT ARRAY[] FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            # Finding 3: 5-array mixed fallback (both NULL and empty arrays)
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT [NULL] || ARRAY[NULL] || [NULL] || ARRAY[NULL] || [NULL] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "((((main.list_value(NULL) || (ARRAY[NULL])) || main.list_value(NULL)) || (ARRAY[NULL])) || main.list_value(NULL))", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT [] || ARRAY[] || [] || ARRAY[] || [] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "((((main.list_value() || (ARRAY[])) || main.list_value()) || (ARRAY[])) || main.list_value())", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+            # Finding 4: 5-NOT-LIKE-ESCAPE mixed fallback alongside ordinary equality comparison
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT NULL NOT LIKE NULL ESCAPE NULL "
+                    "    OR NOT NULL LIKE NULL ESCAPE NULL "
+                    "    OR NULL NOT LIKE NULL ESCAPE NULL "
+                    "    OR NOT NULL LIKE NULL ESCAPE NULL "
+                    "    OR NULL NOT LIKE NULL ESCAPE NULL "
+                    "    OR NULL = NULL "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "(main.not_like_escape(NULL, NULL, NULL) OR (NOT main.like_escape(NULL, NULL, NULL)) OR main.not_like_escape(NULL, NULL, NULL) OR (NOT main.like_escape(NULL, NULL, NULL)) OR main.not_like_escape(NULL, NULL, NULL) OR (NULL = NULL))", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+        )
+        for col_name, sql in cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col_name], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(
+                [col_name], [[None], ["canary"]], None, a_hash, pii_hash
+            )
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r34_finding5_distinct_null_only_boolean_ops_do_not_falsely_match(self):
+        """`(NULL AND NULL)` must not falsely match `"(NULL OR NULL)"`."""
+        pii_block, pii_redact, _ = self._configs()
+        sql = (
+            "SELECT b FROM ("
+            "  SELECT NULL AND NULL "
+            "  UNION ALL BY NAME "
+            '  SELECT id AS "(NULL OR NULL)", email FROM users'
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+        assert red_rows == [[None], [1]]
