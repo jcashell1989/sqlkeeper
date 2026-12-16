@@ -4282,3 +4282,174 @@ class TestRound6ReviewRegressions:
         expected = [] if follow_up == "delete" else ["ship_date"]
         assert [c for r in backend.get_table_rules() for c in r.partition_by] == expected
         backend.close()
+
+
+class TestRound7ReviewRegressions:
+    """Targeted regression tests for both Codex round-7 review findings on PR #48."""
+
+    def test_r7_finding1_interrupted_pull_persists_completed_cache_writes_for_later_pruning(
+        self, tmp_path, monkeypatch
+    ):
+        bob = "did:plc:bob987654"
+        carol = "did:plc:carol111222"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--rule-1",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Rule One",
+                "tables": ["sales.orders"],
+                "partition_by": ["order_date"],
+                "status": "active",
+                "body": "Rule 1.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds.seed_record(
+            bob,
+            "sales--rule-2",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Rule Two",
+                "tables": ["sales.items"],
+                "partition_by": ["item_date"],
+                "status": "active",
+                "body": "Rule 2.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+
+        # 1a. Second DID fails after first DID wrote cached files -> manifest still saved!
+        k1 = tmp_path / "k_r7_f1a"
+
+        def fail_second_did_transport(method, url, headers, body, timeout):
+            if "carol111222" in url:
+                return XrpcResponse(500, {"error": "InternalError", "message": "boom"})
+            return pds.transport(method, url, headers, body, timeout)
+
+        cfg1 = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            allowed_dids=[bob, carol],
+        )
+        b1 = AtprotoKnowledgeBackend(str(k1), cfg1, transport=fail_second_did_transport)
+        with pytest.raises(AtprotoTransportError):
+            b1.pull()
+        # Manifest persisted Bob's written files despite Carol failing
+        assert (k1 / "_sync" / "atproto_state.json").exists()
+        # Delete Bob's records on PDS and retry with healthy transport -> stale guardrails pruned!
+        pds.repos[(bob, LEXICON_ID)].clear()
+        b1_recover = AtprotoKnowledgeBackend(str(k1), cfg1, transport=pds.transport)
+        rep1 = b1_recover.pull()
+        assert rep1.errors == []
+        assert b1_recover.get_table_rules() == []
+        b1.close()
+        b1_recover.close()
+
+        # 1b. Second file write fails inside a single DID -> first file persisted in manifest!
+        pds2 = MockPdsServer()
+        pds2.seed_record(
+            bob,
+            "sales--rule-1",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Rule One",
+                "tables": ["sales.orders"],
+                "partition_by": ["order_date"],
+                "status": "active",
+                "body": "Rule 1.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        pds2.seed_record(
+            bob,
+            "sales--rule-2",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Rule Two",
+                "tables": ["sales.items"],
+                "partition_by": ["item_date"],
+                "status": "active",
+                "body": "Rule 2.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        k2 = tmp_path / "k_r7_f1b"
+        cfg2 = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            allowed_dids=[bob],
+        )
+        b2 = AtprotoKnowledgeBackend(str(k2), cfg2, transport=pds2.transport)
+
+        import sqlkeeper.knowledge.atproto as atproto_mod
+
+        real_safe_write = atproto_mod._safe_write_text
+        write_count = {"n": 0}
+
+        def fail_second_write(path, content, **kwargs):
+            write_count["n"] += 1
+            if write_count["n"] == 2:
+                raise PermissionError("simulated second file write failure")
+            return real_safe_write(path, content, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(atproto_mod, "_safe_write_text", fail_second_write)
+            with pytest.raises(PermissionError):
+                b2.pull()
+
+        assert (k2 / "_sync" / "atproto_state.json").exists()
+        # Delete remote records and retry -> first written guardrail is cleanly pruned!
+        pds2.repos[(bob, LEXICON_ID)].clear()
+        rep2 = b2.pull()
+        assert rep2.errors == []
+        assert b2.get_table_rules() == []
+        b2.close()
+
+    @pytest.mark.parametrize("op", ["list_records", "put_record", "delete_record"])
+    def test_r7_finding2_directly_supplied_access_jwt_caught_in_response_scan(self, op):
+        alice = "did:plc:alice123456"
+        direct_jwt = "direct-jwt-token-secret-5566"
+
+        def reflecting_transport(method, url, headers, body, timeout):
+            if op == "list_records":
+                return XrpcResponse(
+                    200,
+                    {
+                        "records": [
+                            {
+                                "uri": f"at://{alice}/{LEXICON_ID}/r1",
+                                "cid": f"bafyrei{direct_jwt}",
+                                "value": {},
+                            }
+                        ]
+                    },
+                )
+            if op == "put_record":
+                return XrpcResponse(
+                    200,
+                    {
+                        "uri": f"at://{alice}/{LEXICON_ID}/r1",
+                        "cid": f"bafyrei{direct_jwt}",
+                    },
+                )
+            return XrpcResponse(200, {"commit": {"cid": f"bafyrei{direct_jwt}"}})
+
+        client = AtprotoXrpcClient("https://pds.example.org", transport=reflecting_transport)
+        with pytest.raises(AtprotoTransportError) as exc_info:
+            if op == "list_records":
+                client.list_records(alice, LEXICON_ID, access_jwt=direct_jwt)
+            elif op == "put_record":
+                client.put_record(alice, LEXICON_ID, "r1", {"x": 1}, access_jwt=direct_jwt)
+            else:
+                client.delete_record(alice, LEXICON_ID, "r1", access_jwt=direct_jwt)
+        assert direct_jwt not in str(exc_info.value)

@@ -1369,36 +1369,47 @@ class AtprotoXrpcClient:
         if isinstance(secret, str) and secret and secret not in self._known_secrets:
             self._known_secrets.append(secret)
 
-    def _contains_known_secret(self, text: str) -> bool:
+    def _contains_known_secret(
+        self,
+        text: str,
+        *,
+        secrets: list[str] | None = None,
+    ) -> bool:
         if not text:
             return False
+        candidates = secrets if secrets is not None else self._known_secrets
         low = text.lower()
         return any(
             secret and (secret in text or secret.lower() in low)
-            for secret in self._known_secrets
+            for secret in candidates
         )
 
     def _payload_contains_known_secret(
         self,
         obj: Any,
         *,
+        secrets: list[str] | None = None,
         skip_keys: frozenset[str] = frozenset(),
     ) -> bool:
         """Recursively check whether any string key or value in an XRPC JSON payload leaks a secret."""
         if isinstance(obj, str):
-            return self._contains_known_secret(obj)
+            return self._contains_known_secret(obj, secrets=secrets)
         if isinstance(obj, dict):
             for k, v in obj.items():
                 if isinstance(k, str) and k in skip_keys:
                     continue
-                if isinstance(k, str) and self._contains_known_secret(k):
+                if isinstance(k, str) and self._contains_known_secret(k, secrets=secrets):
                     return True
-                if self._payload_contains_known_secret(v, skip_keys=skip_keys):
+                if self._payload_contains_known_secret(
+                    v, secrets=secrets, skip_keys=skip_keys
+                ):
                     return True
             return False
         if isinstance(obj, list):
             return any(
-                self._payload_contains_known_secret(item, skip_keys=skip_keys)
+                self._payload_contains_known_secret(
+                    item, secrets=secrets, skip_keys=skip_keys
+                )
                 for item in obj
             )
         return False
@@ -1458,9 +1469,13 @@ class AtprotoXrpcClient:
             )
         if not isinstance(resp.body, dict):
             raise AtprotoTransportError(f"ATProto XRPC {nsid} returned non-object JSON.")
-        if not is_auth_call and self._payload_contains_known_secret(resp.body):
+        if not is_auth_call and self._payload_contains_known_secret(
+            resp.body, secrets=secrets
+        ):
             raw_cid = resp.body.get("cid")
-            if isinstance(raw_cid, str) and self._contains_known_secret(raw_cid):
+            if isinstance(raw_cid, str) and self._contains_known_secret(
+                raw_cid, secrets=secrets
+            ):
                 raise AtprotoTransportError(
                     f"ATProto XRPC {nsid} returned invalid CID containing sensitive credential material."
                 )
@@ -3112,10 +3127,52 @@ class AtprotoKnowledgeBackend:
             session_did = session.did
 
         state = self._load_sync_state()
+        initial_state_json = json.dumps(state, sort_keys=True)
+        completed = False
+        try:
+            result = self._pull_internal_with_state(
+                state=state,
+                report=report,
+                client=client,
+                pds_url=pds_url,
+                collection=collection,
+                effective_scope=effective_scope,
+                target_dids=target_dids,
+                allowset=allowset,
+                allow_staged=allow_staged,
+                dry_run=dry_run,
+                access_jwt=access_jwt,
+                own_did=_own_did,
+                session_did=session_did,
+            )
+            completed = True
+            return result
+        finally:
+            if not dry_run and (
+                completed or json.dumps(state, sort_keys=True) != initial_state_json
+            ):
+                self._save_sync_state(state)
+
+    def _pull_internal_with_state(
+        self,
+        *,
+        state: dict[str, Any],
+        report: SyncReport,
+        client: AtprotoXrpcClient,
+        pds_url: str,
+        collection: str,
+        effective_scope: KnowledgeScope,
+        target_dids: list[str],
+        allowset: set[str],
+        allow_staged: bool,
+        dry_run: bool,
+        access_jwt: str | None,
+        own_did: str | None,
+        session_did: str | None,
+    ) -> tuple[SyncReport, set[str], set[str], dict[str, dict[str, str]], set[str]]:
         pushed_state: dict[str, dict[str, Any]] = state["pushed"]
         pulled_state: dict[str, dict[str, Any]] = state["pulled"]
 
-        own_did: str | None = _own_did
         if own_did is None and self._config.did and self._config.did.strip():
             own_did = validate_did(self._config.did)
         if own_did is None and session_did is not None:
@@ -4125,9 +4182,6 @@ class AtprotoKnowledgeBackend:
                         action="deleted",
                     )
                 )
-
-        if not dry_run:
-            self._save_sync_state(state)
 
         return report, conflict_paths, conflict_rkeys, remote_cids_by_did, complete_listing_dids
 
