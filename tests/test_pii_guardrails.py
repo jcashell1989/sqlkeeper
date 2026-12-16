@@ -2399,3 +2399,393 @@ class TestCodexRound2PiiFixes:
             )
         finally:
             logger.remove(sink_id)
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-3 Review Regression Tests (5 P1 + 1 P2 Findings)
+# ---------------------------------------------------------------------------
+
+
+class TestCodexRound3PiiFixes:
+    """Regression tests for all 6 findings from Codex round-3 review on PR #49."""
+
+    @staticmethod
+    def _cfg(
+        restricted: dict[str, list[str]],
+        *,
+        enforcement: str = "warn",
+        redaction: str = "redact",
+    ) -> PiiConfig:
+        return PiiConfig(
+            enabled=True,
+            enforcement=enforcement,
+            redaction=redaction,
+            restricted_columns=restricted,
+        )
+
+    @staticmethod
+    def _make_r3_sqlite_db(tmp_path) -> str:
+        db_path = tmp_path / "r3_pii.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                name TEXT,
+                email TEXT
+            );
+            INSERT INTO users VALUES
+                (1, 'Alice', 'alice@example.com');
+
+            CREATE TABLE a (
+                id INTEGER PRIMARY KEY,
+                other TEXT
+            );
+            INSERT INTO a VALUES
+                (1, 'public-note');
+            """
+        )
+        conn.commit()
+        conn.close()
+        return f"sqlite:///{db_path}"
+
+    # P1 Finding 1: Positional UNION / INTERSECT / EXCEPT preserves generated column names
+    @pytest.mark.asyncio
+    async def test_r3_f1_positional_union_preserves_generated_names(self, tmp_path):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        sql_union = (
+            'SELECT "LOWER(email)" AS c '
+            "FROM (SELECT LOWER(email) FROM users UNION ALL SELECT other FROM a) z"
+        )
+        sql_union_right_pii = (
+            'SELECT "other || \'\'" AS c '
+            "FROM (SELECT other || '' FROM a UNION ALL SELECT email FROM users) z"
+        )
+        sql_intersect = (
+            'SELECT "LOWER(email)" AS c '
+            "FROM (SELECT LOWER(email) FROM users INTERSECT SELECT other FROM a) z"
+        )
+        sql_except = (
+            'SELECT "LOWER(email)" AS c '
+            "FROM (SELECT LOWER(email) FROM users EXCEPT SELECT other FROM a) z"
+        )
+        sql_pg_union = (
+            "SELECT lower AS c "
+            "FROM (SELECT LOWER(email) FROM users UNION ALL SELECT other FROM a) z"
+        )
+
+        for sql, dialect in [
+            (sql_union, "sqlite"),
+            (sql_union_right_pii, "sqlite"),
+            (sql_intersect, "sqlite"),
+            (sql_except, "sqlite"),
+            (sql_pg_union, "postgres"),
+        ]:
+            analysis = analyze_sql_pii(sql, pii_config=pii_block, dialect=dialect)
+            assert len(analysis.violations) >= 1, f"Expected violation for: {sql}"
+            assert analysis.redacted_output_indices == {0}
+            checked = check_query(sql, Config(dialect=dialect, pii=pii_block))
+            assert checked.error is not None
+            assert "Blocked by PII / restricted-column policy:" in checked.error
+
+        # Safe control stays clean
+        a_safe = analyze_sql_pii(
+            'SELECT "LOWER(other)" AS c '
+            "FROM (SELECT LOWER(other) FROM a UNION ALL SELECT name FROM users) z",
+            pii_config=pii_block,
+            dialect="sqlite",
+        )
+        assert a_safe.violations == []
+
+        # Real SQLite end-to-end execution redacts the projected UNION output
+        dsn = self._make_r3_sqlite_db(tmp_path)
+        cfg = Config(dsn=dsn, dialect="sqlite", pii=pii_redact)
+        backend = DirectBackend(dsn=dsn)
+        await backend.connect()
+        try:
+            res = await execute_query(backend, sql_union, cfg)
+            assert res.error is None
+            assert res.columns == ["c"]
+            assert res.rows == [["[REDACTED]"], ["[REDACTED]"]]
+            assert "alice@example.com" not in str(res.rows)
+        finally:
+            await backend.close()
+
+    # P1 Finding 2: PostgreSQL and engine-specific unaliased expression names
+    def test_r3_f2_postgres_and_engine_unaliased_expression_names(self):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        cases = [
+            ("SELECT lower AS c FROM (SELECT LOWER(email) FROM users) x", "postgres"),
+            ("SELECT upper AS c FROM (SELECT UPPER(email) FROM users) x", "postgres"),
+            ("SELECT coalesce AS c FROM (SELECT COALESCE(email, '') FROM users) x", "postgres"),
+            ("SELECT concat AS c FROM (SELECT CONCAT(email, '') FROM users) x", "postgres"),
+            ("SELECT substr AS c FROM (SELECT SUBSTR(email, 1, 3) FROM users) x", "postgres"),
+            ("SELECT substring AS c FROM (SELECT SUBSTRING(email, 1, 3) FROM users) x", "postgres"),
+            ("SELECT trim AS c FROM (SELECT TRIM(email) FROM users) x", "postgres"),
+            ("SELECT left AS c FROM (SELECT LEFT(email, 3) FROM users) x", "postgres"),
+            ("SELECT right AS c FROM (SELECT RIGHT(email, 3) FROM users) x", "postgres"),
+            ("SELECT md5 AS c FROM (SELECT MD5(email) FROM users) x", "postgres"),
+            ("SELECT to_json AS c FROM (SELECT TO_JSON(u) FROM users u) x", "postgres"),
+            ("SELECT row_to_json AS c FROM (SELECT ROW_TO_JSON(u) FROM users u) x", "postgres"),
+            ('SELECT "case" AS c FROM (SELECT CASE WHEN true THEN email END FROM users) x', "postgres"),
+            ('SELECT "?column?" AS c FROM (SELECT email || \'\' FROM users) x', "postgres"),
+            ("SELECT email AS c FROM (SELECT CAST(email AS TEXT) FROM users) x", "postgres"),
+            ("SELECT email AS c FROM (SELECT email::varchar FROM users) x", "postgres"),
+            ("SELECT text AS c FROM (SELECT CAST(email || '' AS TEXT) FROM users) x", "postgres"),
+            ("SELECT varchar AS c FROM (SELECT (email || '')::varchar FROM users) x", "postgres"),
+            ("SELECT lower AS c FROM (SELECT CAST(LOWER(email) AS TEXT) FROM users) x", "postgres"),
+            ("SELECT \"(email || '')\" AS c FROM (SELECT email || '' FROM users) x", "duckdb"),
+        ]
+
+        for sql, dialect in cases:
+            analysis = analyze_sql_pii(sql, pii_config=pii_block, dialect=dialect)
+            assert len(analysis.violations) >= 1, f"Expected violation for: {sql}"
+            assert analysis.redacted_output_indices == {0}, f"Expected ordinal 0 for: {sql}"
+            checked = check_query(sql, Config(dialect=dialect, pii=pii_block))
+            assert checked.error is not None
+            assert "Blocked by PII / restricted-column policy:" in checked.error
+
+            red_rows, _, red_cols = apply_redaction(
+                ["c"], [["alice@example.com"]], None, analysis, pii_redact
+            )
+            assert red_rows == [["[REDACTED]"]]
+            assert red_cols == ["c"]
+
+        # Safe non-restricted expression remains clean
+        a_safe = analyze_sql_pii(
+            "SELECT lower AS c FROM (SELECT LOWER(name) FROM users) x",
+            pii_config=pii_block,
+            dialect="postgres",
+        )
+        assert a_safe.violations == []
+
+    # P1 Finding 3: Correlated VALUES, UNNEST, and DuckDB implicit lateral derived tables
+    def test_r3_f3_correlated_values_unnest_and_implicit_lateral(self):
+        pii_block = self._cfg({"users": ["email"]}, enforcement="block", redaction="none")
+        pii_redact = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        must_flag = [
+            ("SELECT x.c FROM users u CROSS JOIN LATERAL (VALUES (u.email)) AS x(c)", "postgres"),
+            ("SELECT x.column1 FROM users u CROSS JOIN LATERAL (VALUES (u.email)) AS x", "postgres"),
+            ("SELECT x.c FROM users u, (VALUES (u.email)) AS x(c)", "duckdb"),
+            ("SELECT x.c FROM (VALUES ((SELECT email FROM users LIMIT 1))) AS x(c)", "postgres"),
+            ("SELECT t.c FROM users u CROSS JOIN UNNEST(ARRAY[u.email]) AS t(c)", "postgres"),
+            ("SELECT t.c FROM users u, UNNEST([u.email]) AS t(c)", "duckdb"),
+            ("SELECT c FROM users u CROSS JOIN UNNEST(ARRAY[u.email]) AS c", "postgres"),
+            ("SELECT unnest FROM users u CROSS JOIN UNNEST(ARRAY[u.email])", "postgres"),
+            ("SELECT t.c FROM users u LEFT JOIN UNNEST(ARRAY[u.email]) AS t(c) ON TRUE", "postgres"),
+            ("SELECT x.c FROM users u, (SELECT u.email AS c) x", "duckdb"),
+            ("SELECT x.c FROM users u, (SELECT email AS c) x", "duckdb"),
+            ("SELECT x.c FROM users u, (SELECT y.c FROM (SELECT u.email AS c) y) x", "duckdb"),
+            (
+                "SELECT x.c FROM users u, (SELECT u.email AS c UNION ALL SELECT 'ok' AS c) x",
+                "duckdb",
+            ),
+        ]
+        for sql, dialect in must_flag:
+            analysis = analyze_sql_pii(sql, pii_config=pii_block, dialect=dialect)
+            assert len(analysis.violations) >= 1, f"Expected violation for: {sql}"
+            assert analysis.redacted_output_indices == {0}, f"Expected ordinal 0 for: {sql}"
+            checked = check_query(sql, Config(dialect=dialect, pii=pii_block))
+            assert checked.error is not None
+            assert "Blocked by PII / restricted-column policy:" in checked.error
+
+        # Positional precision on multi-column VALUES: only the restricted slot is redacted
+        a_multi = analyze_sql_pii(
+            "SELECT x.k, x.c FROM users u CROSS JOIN LATERAL (VALUES (u.id, u.email)) AS x(k, c)",
+            pii_config=pii_redact,
+            dialect="postgres",
+        )
+        assert a_multi.redacted_output_indices == {1}
+        red_multi, _, _ = apply_redaction(
+            ["k", "c"], [[1, "alice@example.com"]], None, a_multi, pii_redact
+        )
+        assert red_multi == [[1, "[REDACTED]"]]
+
+        # Safe controls must not false-positive (including CTE isolation from outer FROM)
+        must_be_clean = [
+            ("SELECT x.c FROM users u CROSS JOIN LATERAL (VALUES (u.id)) AS x(c)", "postgres"),
+            ("SELECT x.k FROM users u CROSS JOIN LATERAL (VALUES (u.id, u.email)) AS x(k, c)", "postgres"),
+            ("SELECT t.c FROM users u CROSS JOIN UNNEST(ARRAY[u.id]) AS t(c)", "postgres"),
+            ("SELECT x.c FROM users u, (SELECT u.id AS c) x", "duckdb"),
+            ("WITH cte AS (SELECT email FROM a) SELECT cte.email FROM users u JOIN cte ON 1=1", "duckdb"),
+        ]
+        for sql, dialect in must_be_clean:
+            analysis = analyze_sql_pii(sql, pii_config=pii_block, dialect=dialect)
+            assert analysis.violations == [], f"Unexpected violation for {sql}: {analysis.violations}"
+
+    # P1 Finding 4: UNION BY NAME parenthesized generated names + conservative redaction fallback
+    def test_r3_f4_union_by_name_parenthesized_and_conservative_fallback(self):
+        pii = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        sql = "SELECT * FROM a UNION ALL BY NAME SELECT email || '' FROM users"
+        analysis = analyze_sql_pii(sql, pii_config=pii, dialect="duckdb")
+        assert len(analysis.violations) == 1
+        assert "(email || '')" in analysis.unpositioned_redacted_names
+
+        # DuckDB actual runtime column name `(email || '')` redacts precisely
+        red_exact, _, red_cols_exact = apply_redaction(
+            ["id", "other", "(email || '')"],
+            [[1, "public-note", None], [None, None, "alice@example.com"]],
+            None,
+            analysis,
+            pii,
+        )
+        assert red_exact == [[1, "public-note", None], [None, None, "[REDACTED]"]]
+        assert red_cols_exact == ["(email || '')"]
+
+        # Unexpected engine generated column name triggers conservative redaction (no plaintext leak)
+        red_unknown, _, _ = apply_redaction(
+            ["id", "other", "engine_expr_0"],
+            [[1, "public-note", "alice@example.com"]],
+            None,
+            analysis,
+            pii,
+        )
+        assert "alice@example.com" not in str(red_unknown)
+        assert red_unknown == [["[REDACTED]", "[REDACTED]", "[REDACTED]"]]
+
+        # Provably unrestricted explicit slots remain preserved while unknown columns are redacted
+        sql_mixed = (
+            "SELECT id, other FROM a "
+            "UNION ALL BY NAME SELECT * FROM b "
+            "UNION ALL BY NAME SELECT email || '' FROM users"
+        )
+        a_mixed = analyze_sql_pii(sql_mixed, pii_config=pii, dialect="duckdb")
+        red_mixed, _, _ = apply_redaction(
+            ["id", "other", "b_col", "engine_expr_0"],
+            [[1, "public-note", "b-val", "alice@example.com"]],
+            None,
+            a_mixed,
+            pii,
+        )
+        assert "alice@example.com" not in str(red_mixed)
+        assert red_mixed == [[1, "public-note", "[REDACTED]", "[REDACTED]"]]
+
+    # P1 Finding 5: Reordered MCP expressions and case-distinct aliases
+    @pytest.mark.asyncio
+    async def test_r3_f5_reordered_expressions_and_case_distinct_aliases(self):
+        pii = self._cfg({"users": ["email"]}, enforcement="warn", redaction="redact")
+
+        # 5a: Reordered unaliased expressions `SELECT id + 1, LOWER(email) FROM users`
+        sql_expr = "SELECT id + 1, LOWER(email) FROM users"
+        a_expr = analyze_sql_pii(sql_expr, pii_config=pii, dialect="duckdb")
+        red_rev_expr, _, red_cols_expr = apply_redaction(
+            ["lower(email)", "id + 1"],
+            [["alice@example.com", 2]],
+            None,
+            a_expr,
+            pii,
+        )
+        assert red_rev_expr == [["[REDACTED]", 2]]
+        assert red_cols_expr == ["lower(email)"]
+
+        # Aligned unaliased expressions still redact only ordinal 1
+        red_ok_expr, _, _ = apply_redaction(
+            ["id + 1", "lower(email)"],
+            [[2, "alice@example.com"]],
+            None,
+            a_expr,
+            pii,
+        )
+        assert red_ok_expr == [[2, "[REDACTED]"]]
+
+        # End-to-end through MCP proxy dict rows with reversed keys
+        call_expr = SimpleNamespace(
+            content=[
+                SimpleNamespace(
+                    text=json.dumps([{"lower(email)": "alice@example.com", "id + 1": 2}])
+                )
+            ],
+            structured_content=None,
+            is_error=False,
+        )
+        parsed_expr = _parse_execution_result(call_expr, max_rows=100, elapsed_ms=2)
+        res_expr = await execute_query(
+            _StructuredResultBackend(parsed_expr),
+            sql_expr,
+            Config(dialect="duckdb", pii=pii),
+        )
+        assert res_expr.error is None
+        assert res_expr.columns == ["lower(email)", "id + 1"]
+        assert res_expr.rows == [["[REDACTED]", 2]]
+
+        # 5b: Reordered case-distinct aliases `SELECT a.id AS "ID", u.email AS "id"`
+        sql_case = 'SELECT a.id AS "ID", u.email AS "id" FROM a JOIN users u USING(id)'
+        a_case = analyze_sql_pii(sql_case, pii_config=pii, dialect="postgres")
+
+        red_rev_case, _, red_cols_case = apply_redaction(
+            ["id", "ID"],
+            [["alice@example.com", 1]],
+            None,
+            a_case,
+            pii,
+        )
+        assert red_rev_case == [["[REDACTED]", 1]]
+        assert red_cols_case == ["id"]
+
+        # Aligned case-distinct aliases redact only ordinal 1 (`"id"`) and preserve `"ID"`
+        red_ok_case, _, _ = apply_redaction(
+            ["ID", "id"],
+            [[1, "alice@example.com"]],
+            None,
+            a_case,
+            pii,
+        )
+        assert red_ok_case == [[1, "[REDACTED]"]]
+
+        # End-to-end through MCP proxy Case-1 JSON with explicit columns + dict row
+        call_case = SimpleNamespace(
+            content=[
+                SimpleNamespace(
+                    text=json.dumps(
+                        {
+                            "columns": ["id", "ID"],
+                            "rows": [{"id": "alice@example.com", "ID": 1}],
+                        }
+                    )
+                )
+            ],
+            structured_content=None,
+            is_error=False,
+        )
+        parsed_case = _parse_execution_result(call_case, max_rows=100, elapsed_ms=2)
+        assert parsed_case.columns == ["id", "ID"]
+        assert parsed_case.rows == [["alice@example.com", 1]]
+        res_case = await execute_query(
+            _StructuredResultBackend(parsed_case),
+            sql_case,
+            Config(dialect="postgres", pii=pii),
+        )
+        assert res_case.error is None
+        assert res_case.columns == ["id", "ID"]
+        assert res_case.rows == [["[REDACTED]", 1]]
+
+    # P2 Finding 6: MCP preserves distinct case-variant columns even when PII is disabled
+    @pytest.mark.asyncio
+    async def test_r3_f6_mcp_preserves_case_distinct_columns_with_pii_disabled(self):
+        call_case = SimpleNamespace(
+            content=[
+                SimpleNamespace(
+                    text=json.dumps({"columns": ["ID", "id"], "rows": [{"ID": 7, "id": 8}]})
+                )
+            ],
+            structured_content=None,
+            is_error=False,
+        )
+        parsed = _parse_execution_result(call_case, max_rows=100, elapsed_ms=1)
+        assert parsed.columns == ["ID", "id"]
+        assert parsed.rows == [[7, 8]]
+
+        res = await execute_query(
+            _StructuredResultBackend(parsed),
+            'SELECT a.id AS "ID", b.id AS "id" FROM a JOIN b USING(id)',
+            Config(dialect="postgres"),  # PII disabled
+        )
+        assert res.error is None
+        assert res.columns == ["ID", "id"]
+        assert res.rows == [[7, 8]]

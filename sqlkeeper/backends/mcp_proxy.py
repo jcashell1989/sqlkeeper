@@ -748,8 +748,14 @@ def _normalize_structured_row(row: Any, columns: list[str]) -> list[Any]:
         lower_map = {str(k).lower(): v for k, v in row.items()}
         col_lowers = {c.lower() for c in columns}
         if len(columns) > 1 or bool(col_lowers & set(lower_map.keys())):
+            lower_counts: dict[str, int] = {}
+            for c in columns:
+                cl = c.lower()
+                lower_counts[cl] = lower_counts.get(cl, 0) + 1
             return [
-                row[c] if c in row else lower_map.get(c.lower())
+                row[c]
+                if c in row
+                else (None if lower_counts[c.lower()] > 1 else lower_map.get(c.lower()))
                 for c in columns
             ]
         return [row]
@@ -770,16 +776,15 @@ def _parse_execution_result(
             columns = [str(c) for c in raw_cols]
             truncated = len(raw_rows) > max_rows
             sliced_rows = raw_rows[:max_rows]
-            # When rows are dicts and `columns` contains duplicate names (e.g. `["id", "id"]`),
-            # a JSON dict collapses duplicate keys to one entry; deduplicate `columns` so we do
-            # not clone a single value into multiple ordinals and mislead positional redaction.
+            # When rows are dicts and `columns` contains exact duplicate names (e.g. `["id", "id"]`),
+            # a JSON dict collapses duplicate keys to one entry; deduplicate exact duplicates only
+            # so distinct case-variant keys like `["ID", "id"]` are preserved.
             if any(isinstance(r, dict) for r in sliced_rows):
                 dedup_cols: list[str] = []
-                seen_lower: set[str] = set()
+                seen_exact: set[str] = set()
                 for c in columns:
-                    cl = c.lower()
-                    if cl not in seen_lower:
-                        seen_lower.add(cl)
+                    if c not in seen_exact:
+                        seen_exact.add(c)
                         dedup_cols.append(c)
                 if len(dedup_cols) < len(columns):
                     columns = dedup_cols
