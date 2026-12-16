@@ -1608,8 +1608,12 @@ class _PiiAnalyzer:
         saw_unknown_wildcard: bool,
         next_ordinal: int,
         collapse_join_columns: bool = False,
-    ) -> tuple[list[_OutputSlot], bool, int, bool]:
-        """Expand ``*`` or ``t.*`` across ``target_sources``, honoring EXCLUDE/EXCEPT/REPLACE/RENAME."""
+        use_positional_by_name: bool = False,
+    ) -> tuple[list[_OutputSlot], bool, int, bool, bool]:
+        """Expand ``*`` or ``t.*`` across ``target_sources``, honoring EXCLUDE/EXCEPT/REPLACE/RENAME.
+
+        Returns ``(emitted_slots, has_unknown_wc, next_ordinal, taints_all, saw_by_name_positional)``.
+        """
         (
             unqualified_except,
             qualified_except,
@@ -1623,6 +1627,7 @@ class _PiiAnalyzer:
         has_unknown_wc = saw_unknown_wildcard or collapse_join_columns
         ordinal = next_ordinal
         taints_all = False
+        saw_by_name_positional = False
 
         if not target_sources:
             has_unknown_wc = True
@@ -1739,9 +1744,19 @@ class _PiiAnalyzer:
                 child_summary = self._source_summary(node, src)
                 if child_summary.taints_all_outputs:
                     taints_all = True
+                if child_summary.by_name_positional_slots is not None:
+                    saw_by_name_positional = True
                 if not child_summary.has_wildcard:
                     # Child scope has fully known explicit slots -> expand each slot cleanly!
-                    for child_slot in child_summary.slots:
+                    source_child_slots = (
+                        child_summary.by_name_positional_slots
+                        if (
+                            use_positional_by_name
+                            and child_summary.by_name_positional_slots is not None
+                        )
+                        else child_summary.slots
+                    )
+                    for child_slot in source_child_slots:
                         out_name = child_slot.output_name
                         if out_name and out_name in source_excluded:
                             continue
@@ -2003,101 +2018,131 @@ class _PiiAnalyzer:
                 )
                 ordinal += 1
 
-        return emitted_slots, has_unknown_wc, ordinal, taints_all
+        return emitted_slots, has_unknown_wc, ordinal, taints_all, saw_by_name_positional
 
     def _summarize_select(self, scope: Scope) -> _ScopeSummary:
         expr = scope.expression
         assert isinstance(expr, exp.Select)
         selected = _safe_selected_sources(scope)
 
-        slots: list[_OutputSlot] = []
-        wildcards: list[_WildcardOrigin] = []
-        saw_unknown_wc = False
-        taints_all = False
-        ordinal = 0
-
         collapse_join_cols = _select_has_column_collapsing_join(expr)
 
-        for proj in expr.expressions:
-            if isinstance(proj, exp.Star):
-                star_targets = [(key, node, src) for key, (node, src) in selected.items()]
-                star_slots, saw_unknown_wc, ordinal, star_taints_all = self._expand_star_into_slots(
-                    proj,
-                    star_targets,
-                    scope,
-                    saw_unknown_wildcard=saw_unknown_wc,
-                    next_ordinal=ordinal,
-                    collapse_join_columns=collapse_join_cols,
-                )
-                taints_all = taints_all or star_taints_all
-                slots.extend(star_slots)
-                continue
+        def _build_select_slots(
+            *, use_positional_by_name: bool
+        ) -> tuple[list[_OutputSlot], bool, bool, bool]:
+            built_slots: list[_OutputSlot] = []
+            local_unknown_wc = False
+            local_taints_all = False
+            local_saw_by_name_pos = False
+            local_ordinal = 0
 
-            if isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
-                qual_parts = _column_qualifier_parts(proj)
-                matched_sources = [
-                    (key, node, src)
-                    for key, (node, src) in selected.items()
-                    if qual_parts and _source_matches_qualifier(key, node, src, qual_parts)
-                ]
-                star_slots, saw_unknown_wc, ordinal, star_taints_all = self._expand_star_into_slots(
-                    proj.this,
-                    matched_sources,
-                    scope,
-                    saw_unknown_wildcard=saw_unknown_wc,
-                    next_ordinal=ordinal,
-                )
-                taints_all = taints_all or star_taints_all
-                slots.extend(star_slots)
-                continue
+            for proj in expr.expressions:
+                if isinstance(proj, exp.Star):
+                    star_targets = [(key, node, src) for key, (node, src) in selected.items()]
+                    (
+                        star_slots,
+                        local_unknown_wc,
+                        local_ordinal,
+                        star_taints_all,
+                        star_by_name_pos,
+                    ) = self._expand_star_into_slots(
+                        proj,
+                        star_targets,
+                        scope,
+                        saw_unknown_wildcard=local_unknown_wc,
+                        next_ordinal=local_ordinal,
+                        collapse_join_columns=collapse_join_cols,
+                        use_positional_by_name=use_positional_by_name,
+                    )
+                    local_taints_all = local_taints_all or star_taints_all
+                    local_saw_by_name_pos = local_saw_by_name_pos or star_by_name_pos
+                    built_slots.extend(star_slots)
+                    continue
 
-            # Regular projection expression
-            if isinstance(proj, exp.Alias) and proj.alias:
-                alias_node = proj.args.get("alias")
-                is_quoted = bool(getattr(alias_node, "quoted", False))
-                display_name: str | None = proj.alias if is_quoted else proj.alias.strip()
-                output_name: str | None = display_name.lower() if display_name else None
-                target_expr = proj.this
-                primary_generated_names: tuple[str, ...] = ()
-                generated_names: tuple[str, ...] = ()
-            elif isinstance(proj, exp.Column) and proj.name:
-                is_quoted = bool(getattr(proj.this, "quoted", False))
-                display_name = proj.name if is_quoted else proj.name.strip()
-                output_name = display_name.lower() if display_name else None
-                target_expr = proj
-                primary_generated_names = ()
-                generated_names = ()
-            else:
-                is_quoted = False
-                display_name = None
-                output_name = None
-                target_expr = proj
-                primary_generated_names, generated_names = _unaliased_expr_name_groups(
-                    target_expr, self._dialect
-                )
+                if isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
+                    qual_parts = _column_qualifier_parts(proj)
+                    matched_sources = [
+                        (key, node, src)
+                        for key, (node, src) in selected.items()
+                        if qual_parts and _source_matches_qualifier(key, node, src, qual_parts)
+                    ]
+                    (
+                        star_slots,
+                        local_unknown_wc,
+                        local_ordinal,
+                        star_taints_all,
+                        star_by_name_pos,
+                    ) = self._expand_star_into_slots(
+                        proj.this,
+                        matched_sources,
+                        scope,
+                        saw_unknown_wildcard=local_unknown_wc,
+                        next_ordinal=local_ordinal,
+                        use_positional_by_name=use_positional_by_name,
+                    )
+                    local_taints_all = local_taints_all or star_taints_all
+                    local_saw_by_name_pos = local_saw_by_name_pos or star_by_name_pos
+                    built_slots.extend(star_slots)
+                    continue
 
-            direct_origins, expr_wildcards, has_dyn_cols = self._collect_expr_origins(
-                target_expr, scope
-            )
-            if has_dyn_cols:
-                saw_unknown_wc = True
-            slots.append(
-                _OutputSlot(
-                    ordinal=ordinal,
-                    has_exact_ordinal=(not saw_unknown_wc) and (not has_dyn_cols),
-                    output_name=output_name,
-                    display_name=display_name,
-                    direct_origins=direct_origins,
-                    wildcard_origins=expr_wildcards,
-                    is_wildcard=False,
-                    fixed_width=not has_dyn_cols,
-                    is_dynamic_columns=has_dyn_cols,
-                    generated_names=generated_names,
-                    quoted=is_quoted,
-                    primary_generated_names=primary_generated_names,
+                # Regular projection expression
+                if isinstance(proj, exp.Alias) and proj.alias:
+                    alias_node = proj.args.get("alias")
+                    is_quoted = bool(getattr(alias_node, "quoted", False))
+                    display_name: str | None = proj.alias if is_quoted else proj.alias.strip()
+                    output_name: str | None = display_name.lower() if display_name else None
+                    target_expr = proj.this
+                    primary_generated_names: tuple[str, ...] = ()
+                    generated_names: tuple[str, ...] = ()
+                elif isinstance(proj, exp.Column) and proj.name:
+                    is_quoted = bool(getattr(proj.this, "quoted", False))
+                    display_name = proj.name if is_quoted else proj.name.strip()
+                    output_name = display_name.lower() if display_name else None
+                    target_expr = proj
+                    primary_generated_names = ()
+                    generated_names = ()
+                else:
+                    is_quoted = False
+                    display_name = None
+                    output_name = None
+                    target_expr = proj
+                    primary_generated_names, generated_names = _unaliased_expr_name_groups(
+                        target_expr, self._dialect
+                    )
+
+                direct_origins, expr_wildcards, has_dyn_cols = self._collect_expr_origins(
+                    target_expr, scope
                 )
-            )
-            ordinal += 1
+                if has_dyn_cols:
+                    local_unknown_wc = True
+                built_slots.append(
+                    _OutputSlot(
+                        ordinal=local_ordinal,
+                        has_exact_ordinal=(not local_unknown_wc) and (not has_dyn_cols),
+                        output_name=output_name,
+                        display_name=display_name,
+                        direct_origins=direct_origins,
+                        wildcard_origins=expr_wildcards,
+                        is_wildcard=False,
+                        fixed_width=not has_dyn_cols,
+                        is_dynamic_columns=has_dyn_cols,
+                        generated_names=generated_names,
+                        quoted=is_quoted,
+                        primary_generated_names=primary_generated_names,
+                    )
+                )
+                local_ordinal += 1
+            return built_slots, local_unknown_wc, local_taints_all, local_saw_by_name_pos
+
+        slots, saw_unknown_wc, taints_all, saw_by_name_pos = _build_select_slots(
+            use_positional_by_name=False
+        )
+        select_by_name_positional_slots: list[_OutputSlot] | None = None
+        if saw_by_name_pos:
+            pos_slots, _, pos_taints, _ = _build_select_slots(use_positional_by_name=True)
+            select_by_name_positional_slots = pos_slots
+            taints_all = taints_all or pos_taints
+        wildcards: list[_WildcardOrigin] = []
 
         # Compute right-anchored negative offsets (`from_end_offset`) for trailing fixed-width slots
         # after any unknown-width wildcard (e.g. `SELECT *, LOWER(email) FROM users` -> offset -1).
@@ -2159,6 +2204,7 @@ class _PiiAnalyzer:
             taints_all_outputs=taints_all,
             unpositioned_spans=unpositioned_spans,
             has_unpositioned_taint=bool(unpositioned_spans),
+            by_name_positional_slots=select_by_name_positional_slots,
         )
         alias_cols = _explicit_alias_column_specs(expr.parent)
         if alias_cols:
@@ -2224,6 +2270,7 @@ class _PiiAnalyzer:
                 bool,
                 dict[tuple[int, int], tuple[list[int], bool, int]],
                 list[int],
+                dict[int, int],
             ]:
                 """Build BY NAME output slots and track per-branch-slot merge metadata.
 
@@ -2264,8 +2311,19 @@ class _PiiAnalyzer:
                     if target not in bucket:
                         bucket.append(target)
 
+                amb_before_branch: dict[int, int] = {}
+
                 for b_idx, branch in enumerate(branches):
-                    for s_idx, slot in enumerate(branch.slots):
+                    amb_before_branch[b_idx] = ambiguous_merges_so_far
+                    iter_slots = (
+                        branch.by_name_positional_slots
+                        if (
+                            not allow_explicit_unaliased_merge
+                            and branch.by_name_positional_slots is not None
+                        )
+                        else branch.slots
+                    )
+                    for s_idx, slot in enumerate(iter_slots):
                         if slot.is_wildcard:
                             continue
                         matched_slots: list[_OutputSlot] = []
@@ -2388,23 +2446,54 @@ class _PiiAnalyzer:
                             ):
                                 local_taints_all = True
                             slot_trace[(b_idx, s_idx)] = ([new_slot.ordinal], False, amb_before)
-                return built, local_taints_all, slot_trace, built_amb_before
+                return built, local_taints_all, slot_trace, built_amb_before, amb_before_branch
 
-            slots, local_taints, merged_trace, merged_amb_before = _build_by_name_slots(
-                allow_explicit_unaliased_merge=True,
-                match_unquoted_exact=True,
+            slots, local_taints, merged_trace, merged_amb_before, merged_amb_before_branch = (
+                _build_by_name_slots(
+                    allow_explicit_unaliased_merge=True,
+                    match_unquoted_exact=True,
+                )
             )
             # Always compute the conservative positional layout whenever any explicit alias
-            # could ambiguously merge with an unaliased expression under BY NAME so BOTH
-            # immediate derived-table aliases `(...) z(a, b)` AND deferred CTE consumer
-            # aliases `WITH q AS (...) SELECT c FROM q AS z(a, b, c)` soundly cover every
-            # one of the `2^K` possible DuckDB merge outcomes.
-            unmerged_slots, unmerged_taints, unmerged_trace, _ = _build_by_name_slots(
+            # could ambiguously merge with an unaliased expression under BY NAME (or when
+            # an input branch already carries `by_name_positional_slots` through `SELECT *`)
+            # so derived-table aliases, CTE consumer aliases, `SELECT *` wrappers, chained
+            # BY NAME unions, and outer positional `UNION ALL` all soundly cover every one
+            # of the `2^K` possible DuckDB merge outcomes.
+            unmerged_slots, unmerged_taints, unmerged_trace, _, _ = _build_by_name_slots(
                 allow_explicit_unaliased_merge=False,
                 match_unquoted_exact=False,
             )
-            if len(unmerged_slots) != len(slots):
+            if len(unmerged_slots) != len(slots) or any(
+                b.by_name_positional_slots is not None for b in branches
+            ):
                 for b_idx, branch in enumerate(branches):
+                    if branch.by_name_positional_slots is not None:
+                        branch_amb = merged_amb_before_branch.get(b_idx, 0)
+                        for s_idx, src_slot in enumerate(branch.by_name_positional_slots):
+                            if src_slot.is_wildcard:
+                                continue
+                            if not (src_slot.direct_origins or src_slot.wildcard_origins):
+                                continue
+                            u_info = unmerged_trace.get((b_idx, s_idx))
+                            if u_info is None:
+                                continue
+                            u_ord = u_info[0][0]
+                            for t_ord in range(max(0, u_ord - branch_amb), u_ord + 1):
+                                if 0 <= t_ord < len(unmerged_slots):
+                                    unmerged_slots[t_ord].direct_origins = _dedup_origins(
+                                        [
+                                            *unmerged_slots[t_ord].direct_origins,
+                                            *src_slot.direct_origins,
+                                        ]
+                                    )
+                                    unmerged_slots[t_ord].wildcard_origins = _merge_wildcards(
+                                        [
+                                            *unmerged_slots[t_ord].wildcard_origins,
+                                            *src_slot.wildcard_origins,
+                                        ]
+                                    )
+                        continue
                     for s_idx, src_slot in enumerate(branch.slots):
                         if src_slot.is_wildcard:
                             continue
@@ -2474,8 +2563,23 @@ class _PiiAnalyzer:
         else:
             # Standard positional SQL UNION / INTERSECT / EXCEPT:
             # output names come from the leftmost branch, origins merge by ordinal.
-            left_exact = [s for s in left.slots if s.has_exact_ordinal and not s.is_wildcard]
-            right_exact = [s for s in right.slots if s.has_exact_ordinal and not s.is_wildcard]
+            # When either branch carries ambiguous UNION BY NAME positional slots,
+            # use the full interval-propagated positional layout so shifted restricted
+            # columns align with sibling positional branches (e.g. `SELECT 1, 2, 3 UNION ALL SELECT * FROM q`).
+            left_source_slots = (
+                left.by_name_positional_slots
+                if left.by_name_positional_slots is not None
+                else left.slots
+            )
+            right_source_slots = (
+                right.by_name_positional_slots
+                if right.by_name_positional_slots is not None
+                else right.slots
+            )
+            left_exact = [s for s in left_source_slots if s.has_exact_ordinal and not s.is_wildcard]
+            right_exact = [
+                s for s in right_source_slots if s.has_exact_ordinal and not s.is_wildcard
+            ]
             max_exact = max(len(left_exact), len(right_exact))
 
             # If ANY branch carries an unexpanded wildcard from a restricted table,

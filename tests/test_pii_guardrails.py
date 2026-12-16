@@ -4078,3 +4078,144 @@ class TestCodexRound9PiiFixes:
             ") z"
         )
         assert len(analyze_sql_pii(sql_res, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+
+class TestCodexRound10PiiFixes:
+    """Regression tests for intervening SELECT * and positional UNION ALL over UNION BY NAME."""
+
+    def test_r10_intervening_select_star_preserves_by_name_positional_restrictions(self):
+        """Intervening SELECT * over UNION BY NAME preserves positional taint across block/redact/hash."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        # 1a. CTE + intervening SELECT * CTE + consumer positional alias list
+        sql_star_cte = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(""id"")" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT abs(id), email FROM users"
+            "), "
+            "q2 AS (SELECT * FROM q) "
+            "SELECT c FROM q2 AS z(a, b, c)"
+        )
+        assert len(analyze_sql_pii(sql_star_cte, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        a_red = analyze_sql_pii(sql_star_cte, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql_star_cte, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # 1b. Derived table SELECT * + leading constant `SELECT 1, * FROM q`
+        sql_star_prefix = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(""id"")" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT abs(id), email FROM users"
+            ") "
+            "SELECT d FROM (SELECT 1 AS k, * FROM q) z(k, a, b, d)"
+        )
+        assert len(analyze_sql_pii(sql_star_prefix, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        # 1c. Nested SELECT * fed into another UNION ALL BY NAME
+        sql_star_by_name = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(""id"")" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT abs(id), email FROM users"
+            ") "
+            "SELECT c FROM ("
+            "  SELECT * FROM q "
+            "  UNION ALL BY NAME "
+            "  SELECT 1 AS extra"
+            ") z(a, b, c, d)"
+        )
+        assert len(analyze_sql_pii(sql_star_by_name, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+    def test_r10_positional_union_all_over_by_name_preserves_restrictions(self):
+        """Positional UNION ALL wrapping a UNION BY NAME branch never leaks shifted columns."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        # 2a. Left named branch + right SELECT * FROM BY NAME CTE (no z(...) needed!)
+        sql_right = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(""id"")" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT abs(id), email FROM users"
+            ") "
+            "SELECT w FROM ("
+            "  SELECT 1 AS x, 2 AS y, 3 AS w FROM users "
+            "  UNION ALL "
+            "  SELECT * FROM q"
+            ") u"
+        )
+        assert len(analyze_sql_pii(sql_right, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+        a_red = analyze_sql_pii(sql_right, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["w"], [[3], [None], ["canary"]], None, a_red, pii_redact)
+        assert "canary" not in str(red_rows)
+        assert red_rows[2] == ["[REDACTED]"]
+
+        a_hash = analyze_sql_pii(sql_right, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["w"], [[3], [None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[2][0]).startswith("sha256:")
+
+        # Leading safe column `x` stays unrestricted
+        sql_right_safe = (
+            "WITH q AS ("
+            '  SELECT id AS "abs(""id"")" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT abs(id), email FROM users"
+            ") "
+            "SELECT x FROM ("
+            "  SELECT 1 AS x, 2 AS y, 3 AS w FROM users "
+            "  UNION ALL "
+            "  SELECT * FROM q"
+            ") u"
+        )
+        assert analyze_sql_pii(sql_right_safe, pii_config=pii_block, dialect="duckdb").violations == []
+
+        # 2b. Left BY NAME branch + right positional branch with z(a, b, c)
+        sql_left = (
+            "SELECT c FROM ("
+            "  ("
+            '    SELECT id AS "abs(""id"")" FROM users '
+            "    UNION ALL BY NAME "
+            "    SELECT abs(id), email FROM users"
+            "  ) "
+            "  UNION ALL "
+            "  SELECT 1, 2, 3 FROM users"
+            ") z(a, b, c)"
+        )
+        assert len(analyze_sql_pii(sql_left, pii_config=pii_block, dialect="duckdb").violations) == 1
