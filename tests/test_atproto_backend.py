@@ -5475,3 +5475,212 @@ class TestRound12ReviewRegressions:
         assert len(bob_rules) == 1
         assert bob_rules[0].table == "sales.beta_orders"
         b2.close()
+
+
+class TestRound13ReviewRegressions:
+    """Regression tests for all 3 round-13 review findings on PR #48."""
+
+    def test_r13_finding1_locked_local_domain_dir_never_prunes_remote_records(self, tmp_path):
+        """An inaccessible local domains/<domain> dir must block remote pruning on all Pythons."""
+        import os
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("chmod 000 does not restrict root")
+
+        did = "did:plc:alice123456"
+        pds = MockPdsServer(valid_password="app-pw-r13", handle_to_did={"alice.test": did})
+        kdir = tmp_path / "k_r13_f1"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True,
+            pds_url="https://pds.example.org",
+            did=did,
+            handle="alice.test",
+            app_password="app-pw-r13",
+            allowed_dids=[did],
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        local_fp = Path(
+            b1.save_active(
+                title="Protected Rule",
+                domain="sales",
+                entry_type="gotcha",
+                content="Must never be pruned when domains/sales is unreadable.",
+                tables=["sales.orders"],
+                partition_by=["order_date"],
+            )
+        )
+        rep_push = b1.push(allow_public=True)
+        assert len(rep_push.pushed) == 1
+        rkey = rep_push.pushed[0].rkey
+        sales_dir = local_fp.parent
+
+        sales_dir.chmod(0o000)
+        try:
+            rep_prune_push = b1.push(allow_public=True, prune_remote=True)
+            assert rkey in pds.repos[(did, LEXICON_ID)]
+            assert rep_prune_push.deleted == []
+            assert len(rep_prune_push.errors) >= 1
+            assert any("Skipped remote pruning" in w for w in rep_prune_push.warnings)
+
+            rep_prune_sync = b1.sync(allow_public=True, prune_remote=True)
+            assert rkey in pds.repos[(did, LEXICON_ID)]
+            assert rep_prune_sync.deleted == []
+            assert len(rep_prune_sync.errors) >= 1
+        finally:
+            sales_dir.chmod(0o755)
+
+        assert local_fp.exists()
+        rep_ok = b1.push(allow_public=True, prune_remote=True)
+        assert rep_ok.errors == []
+        assert rkey in pds.repos[(did, LEXICON_ID)]
+        b1.close()
+
+    def test_r13_finding2_nonexistent_in_scope_manifest_filepath_still_cleans_real_file(
+        self, tmp_path
+    ):
+        """Changing manifest filepath from /sales/ to nonexistent /ops/ must still clean /sales/."""
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--ops-move",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Movable Rule",
+                "tables": ["sales.alpha_orders"],
+                "partition_by": ["alpha_dt"],
+                "space": "alpha",
+                "status": "active",
+                "body": "Alpha rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        kdir = tmp_path / "k_r13_f2"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull(space="alpha")
+        assert len(rep1.pulled) == 1
+        alpha_rel = rep1.pulled[0].filepath
+        alpha_fp = b1.root / alpha_rel
+        assert "/sales/" in alpha_rel
+        b1.close()
+
+        # Replace /sales/ with nonexistent /ops/ inside the same space and filename
+        state_path = kdir / "_sync" / "atproto_state.json"
+        raw_state = json.loads(state_path.read_text())
+        for meta in raw_state["pulled"].values():
+            meta["filepath"] = alpha_rel.replace("/sales/", "/ops/")
+        state_path.write_text(json.dumps(raw_state))
+
+        # Move record to Beta and pull Beta twice
+        pds.seed_record(
+            bob,
+            "sales--ops-move",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Movable Rule",
+                "tables": ["sales.beta_orders"],
+                "partition_by": ["beta_dt"],
+                "space": "beta",
+                "status": "active",
+                "body": "Beta rule.",
+                "updatedAt": "2026-03-02T00:00:00Z",
+            },
+        )
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep_b1 = b2.pull(space="beta")
+        rep_b2 = b2.pull(space="beta")
+        assert rep_b1.errors == []
+        assert rep_b2.errors == []
+        assert not alpha_fp.exists()
+        rules = b2.get_table_rules()
+        assert len(rules) == 1
+        assert rules[0].table == "sales.beta_orders"
+        b2.close()
+
+    def test_r13_finding3_corrupted_metadata_preserves_pending_permission_retry(self, tmp_path):
+        """Unscoped pull with locked Alpha domain must not discard Alpha's canonical retry entry."""
+        import os
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("chmod 000 does not restrict root")
+
+        bob = "did:plc:bob987654"
+        pds = MockPdsServer()
+        pds.seed_record(
+            bob,
+            "sales--retry-corrupt",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Retry Rule",
+                "tables": ["sales.alpha_orders"],
+                "partition_by": ["alpha_dt"],
+                "space": "alpha",
+                "status": "active",
+                "body": "Alpha rule.",
+                "updatedAt": "2026-03-01T00:00:00Z",
+            },
+        )
+        kdir = tmp_path / "k_r13_f3"
+        cfg = AtprotoKnowledgeConfig(
+            enabled=True, pds_url="https://pds.example.org", allowed_dids=[bob]
+        )
+        b1 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        rep1 = b1.pull(space="alpha")
+        assert len(rep1.pulled) == 1
+        alpha_fp = b1.root / rep1.pulled[0].filepath
+        alpha_domain_dir = alpha_fp.parent
+        b1.close()
+
+        # Corrupt Alpha's metadata `rkey` while preserving its canonical manifest key
+        state_path = kdir / "_sync" / "atproto_state.json"
+        raw_state = json.loads(state_path.read_text())
+        alpha_key = next(iter(raw_state["pulled"].keys()))
+        raw_state["pulled"][alpha_key]["rkey"] = "sales--corrupted-rkey"
+        state_path.write_text(json.dumps(raw_state))
+
+        # Move record to Beta, lock Alpha's cached domain, and run an UNSCOPED pull
+        pds.seed_record(
+            bob,
+            "sales--retry-corrupt",
+            {
+                "$type": LEXICON_ID,
+                "type": "gotcha",
+                "domain": "sales",
+                "title": "Retry Rule",
+                "tables": ["sales.beta_orders"],
+                "partition_by": ["beta_dt"],
+                "space": "beta",
+                "status": "active",
+                "body": "Beta rule.",
+                "updatedAt": "2026-03-02T00:00:00Z",
+            },
+        )
+        b2 = AtprotoKnowledgeBackend(str(kdir), cfg, transport=pds.transport)
+        alpha_domain_dir.chmod(0o000)
+        try:
+            rep_unscoped = b2.pull()
+            assert len(rep_unscoped.errors) >= 1
+            persisted = json.loads(state_path.read_text())
+            assert alpha_key in persisted["pulled"]
+        finally:
+            alpha_domain_dir.chmod(0o755)
+
+        # Restoring permissions and pulling Beta twice cleans up Alpha cleanly
+        rep_b1 = b2.pull(space="beta")
+        rep_b2 = b2.pull(space="beta")
+        assert rep_b1.errors == []
+        assert rep_b2.errors == []
+        assert not alpha_fp.exists()
+        rules = b2.get_table_rules()
+        assert len(rules) == 1
+        assert rules[0].table == "sales.beta_orders"
+        b2.close()

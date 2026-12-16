@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import stat
 import tempfile
 import urllib.error
 import urllib.parse
@@ -1819,6 +1820,22 @@ def _parse_state_key(key: str) -> tuple[str, str, str, str | None, str] | None:
     return k_pds, k_did, k_col, norm_space, k_rkey
 
 
+def _path_exists_or_inaccessible(path: Path) -> bool:
+    """Return True if ``path`` exists OR cannot be stat'd due to OSError (e.g. PermissionError).
+
+    On Python 3.14+, ``Path.exists()`` swallows ``PermissionError`` and returns ``False``.
+    Returning ``True`` on non-``FileNotFoundError``/``NotADirectoryError`` ``OSError``
+    guarantees callers never mistake an inaccessible local file for a deleted one.
+    """
+    try:
+        os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 def _assert_no_symlink_components(path: Path, *, stop_at: Path) -> None:
     """Reject symlinks on ``stop_at`` and any path component from ``stop_at`` down to ``path``."""
     _assert_no_symlink_path(stop_at, label="knowledge_dir")
@@ -2208,17 +2225,56 @@ class AtprotoKnowledgeBackend:
         """Discover local markdown entries under ``domains/`` only.
 
         Returns ``(entries, parse_errors)``. Symlink violations raise immediately;
-        parse errors are returned so callers never mistake incomplete local
-        discovery for deleted files when ``prune_remote=True``.
+        parse errors and unreadable-directory errors are returned so callers never
+        mistake incomplete local discovery for deleted files when ``prune_remote=True``.
         """
         domains_dir = self._store.domains_dir
-        if domains_dir.is_symlink():
-            raise ValueError(f"Refusing to follow symlink inside knowledge store: {domains_dir}")
-        if not domains_dir.exists():
+        try:
+            st = os.lstat(domains_dir)
+        except FileNotFoundError:
             return [], []
+        except OSError as exc:
+            rel_domains = domains_dir.relative_to(self.root).as_posix()
+            logger.warning("Failed to inspect local domains directory {}: {}", domains_dir, exc)
+            return [], [(rel_domains, str(exc))]
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing to follow symlink inside knowledge store: {domains_dir}")
+
         results: list[tuple[str, KnowledgeEntry]] = []
         parse_errors: list[tuple[str, str]] = []
-        for md_file in sorted(domains_dir.rglob("*.md")):
+        md_files: list[Path] = []
+
+        def _on_walk_error(exc: OSError) -> None:
+            raw_path = getattr(exc, "filename", None) or str(domains_dir)
+            try:
+                err_rel = Path(raw_path).relative_to(self.root).as_posix()
+            except ValueError:
+                err_rel = str(raw_path)
+            logger.warning("Failed to traverse local domains directory {}: {}", raw_path, exc)
+            parse_errors.append((err_rel, str(exc)))
+
+        for dirpath, dirnames, filenames in os.walk(
+            domains_dir,
+            onerror=_on_walk_error,
+            followlinks=False,
+        ):
+            dirnames.sort()
+            filenames.sort()
+            cur_dir = Path(dirpath)
+            for dname in dirnames:
+                sub = cur_dir / dname
+                try:
+                    sub_st = os.lstat(sub)
+                except OSError as exc:
+                    _on_walk_error(exc)
+                    continue
+                if stat.S_ISLNK(sub_st.st_mode):
+                    raise ValueError(f"Refusing to follow symlink inside knowledge store: {sub}")
+            for fname in filenames:
+                if fname.endswith(".md"):
+                    md_files.append(cur_dir / fname)
+
+        for md_file in sorted(md_files):
             _assert_no_symlink_components(md_file, stop_at=self.root)
             resolved = _ensure_within(md_file, domains_dir)
             rel = resolved.relative_to(self.root).as_posix()
@@ -2481,6 +2537,7 @@ class AtprotoKnowledgeBackend:
         primary_rel = str(pmeta.get("filepath", ""))
         primary_ok = True
         primary_valid = False
+        primary_removed_file = False
         fallback_unlinked: list[str] = []
         if primary_rel and primary_rel != skip_rel:
             try:
@@ -2522,15 +2579,16 @@ class AtprotoKnowledgeBackend:
                         report.errors.append(err_msg)
                     logger.warning("{}", err_msg)
                 else:
+                    primary_removed_file = True
                     self._store._invalidate_path(resolved_cached)
 
-        # If the manifest entry's primary filepath was missing or corrupted out-of-scope
-        # (e.g. during a cross-space move), check the record's own scope directory for
-        # <domain>/<expected_rkey>.md so its real cached file is cleaned up without
-        # touching unrelated spaces or sibling records.
+        # If the manifest entry's primary filepath was missing, pointed to a nonexistent
+        # domain path (e.g. /ops/ instead of /sales/), or was corrupted out-of-scope,
+        # check the record's own scope directory for <domain>/<expected_rkey>.md so its
+        # real cached file is cleaned up without touching unrelated spaces or siblings.
         if (
             primary_ok
-            and not primary_valid
+            and not primary_removed_file
             and key_identity is not None
             and isinstance(p_url, str)
             and isinstance(p_auth, str)
@@ -3261,7 +3319,7 @@ class AtprotoKnowledgeBackend:
                         meta_filepath in present_local_paths
                         or meta_filepath in exclude_paths
                         or rkey in exclude_rkeys
-                        or (meta_filepath and (self.root / meta_filepath).exists())
+                        or (meta_filepath and _path_exists_or_inaccessible(self.root / meta_filepath))
                     ):
                         continue
 
@@ -3812,7 +3870,7 @@ class AtprotoKnowledgeBackend:
                     if (
                         isinstance(tracked_meta, dict)
                         and tracked_meta.get("filepath")
-                        and (self.root / str(tracked_meta["filepath"])).exists()
+                        and _path_exists_or_inaccessible(self.root / str(tracked_meta["filepath"]))
                     ):
                         tracked_rel = str(tracked_meta["filepath"])
                     elif (
@@ -3949,7 +4007,7 @@ class AtprotoKnowledgeBackend:
                 if cross_space_meta is not None:
                     local_rel = str(cross_space_meta["filepath"])
                     local_path = self.root / local_rel
-                    if local_path.exists():
+                    if _path_exists_or_inaccessible(local_path):
                         if not dry_run:
                             self._remove_cached_remote_record(
                                 pulled_state,
@@ -3998,7 +4056,22 @@ class AtprotoKnowledgeBackend:
                 ):
                     local_rel = str(local_meta["filepath"])
                     local_path = self.root / local_rel
-                    if local_path.exists():
+                    try:
+                        os.lstat(local_path)
+                        local_exists = True
+                    except (FileNotFoundError, NotADirectoryError):
+                        local_exists = False
+                    except OSError as exc:
+                        conflict_paths.add(local_rel)
+                        conflict_rkeys.add(rkey)
+                        err_msg = (
+                            f"Failed to access local authored file '{local_rel}' "
+                            f"for {raw_uri}: {exc}"
+                        )
+                        report.errors.append(err_msg)
+                        logger.warning("{}", err_msg)
+                        continue
+                    if local_exists:
                         _assert_no_symlink_components(local_path, stop_at=self.root)
                         resolved_local = _ensure_within(local_path, self._store.domains_dir)
                         # Remove any stale cached copy in remotes/ (e.g. if local file was
@@ -4660,20 +4733,7 @@ class AtprotoKnowledgeBackend:
                 if not removed_ok:
                     continue
                 del pulled_state[cached_key]
-                if primary_valid:
-                    report.deleted.append(
-                        SyncItem(
-                            rkey=k_rkey,
-                            uri=cached_uri,
-                            authority=target_did,
-                            space=k_space,
-                            domain=str(meta.get("domain", "")),
-                            title=str(meta.get("title", "")),
-                            filepath=rel_cached,
-                            action="deleted",
-                        )
-                    )
-                else:
+                if fallback_unlinked:
                     for fb_rel in fallback_unlinked:
                         report.deleted.append(
                             SyncItem(
@@ -4687,6 +4747,19 @@ class AtprotoKnowledgeBackend:
                                 action="deleted",
                             )
                         )
+                elif primary_valid:
+                    report.deleted.append(
+                        SyncItem(
+                            rkey=k_rkey,
+                            uri=cached_uri,
+                            authority=target_did,
+                            space=k_space,
+                            domain=str(meta.get("domain", "")),
+                            title=str(meta.get("title", "")),
+                            filepath=rel_cached,
+                            action="deleted",
+                        )
+                    )
 
             # Reconcile on-disk cache subtree for (pds_url, target_did, collection[, space])
             # so any orphaned `.md` files left behind by a previous crash or failed manifest
@@ -4724,10 +4797,9 @@ class AtprotoKnowledgeBackend:
                     logger.warning("{}", err_msg)
 
                 if resolved_scope_dir is not None:
-                    # Protect ONLY valid manifest entries belonging to this target scope
-                    # (e.g. entries whose unlink failed this run); corrupted manifest
-                    # entries belonging to THIS scope must NOT shield orphans, while
-                    # entries belonging to other DIDs/spaces are left untouched.
+                    # Protect canonical manifest entries belonging to this target scope
+                    # (e.g. entries whose unlink failed this run), even if metadata fields
+                    # inside the dict were corrupted — never discard pending retry entries.
                     tracked_pending_paths: set[Path] = set()
                     for pkey, pmeta in list(pulled_state.items()):
                         parsed_pk = _parse_state_key(pkey)
@@ -4738,7 +4810,7 @@ class AtprotoKnowledgeBackend:
                             continue
                         if effective_scope.space and p_space != effective_scope.space:
                             continue
-                        if not self._is_valid_pulled_state_entry(pkey, pmeta):
+                        if not isinstance(pmeta, dict):
                             del pulled_state[pkey]
                             continue
                         fp_rel = str(pmeta.get("filepath", ""))
