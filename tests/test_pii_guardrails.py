@@ -6064,3 +6064,155 @@ class TestCodexRound22PiiFixes:
         duck_sql = "SELECT INTERVAL 1 DAY, email FROM users"
         duck_rewritten = inject_limit(duck_sql, 100, dialect="duckdb")
         assert "INTERVAL 1 DAY" in duck_rewritten
+
+
+class TestCodexRound23PiiFixes:
+    """Regression tests for Codex round-23 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r23_finding1_power_glob_like_escape_unary_plus_and_simple_case_in_by_name(self):
+        """DuckDB `**`, `GLOB`, `LIKE ... ESCAPE`, unary `+`, and multi-branch simple `CASE` align."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id ** 2)" '
+                "  UNION ALL BY NAME "
+                "  SELECT id ** 2, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(""name"" ~~~ \'a*\')" '
+                "  UNION ALL BY NAME "
+                "  SELECT name GLOB 'a*', email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "main.like_escape(""name"", \'a%\', \'!\')" '
+                "  UNION ALL BY NAME "
+                "  SELECT name LIKE 'a%' ESCAPE '!', email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "+(id)" '
+                "  UNION ALL BY NAME "
+                "  SELECT +(id), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id + +(1))" '
+                "  UNION ALL BY NAME "
+                "  SELECT id + +1, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "CASE  WHEN ((id = 1)) THEN (\'a\') WHEN ((id = 2)) THEN (\'b\') ELSE NULL END" '
+                "  UNION ALL BY NAME "
+                "  SELECT CASE id WHEN 1 THEN 'a' WHEN 2 THEN 'b' END, email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r23_finding2_mixed_quoted_and_unquoted_intervals_in_by_name(self):
+        """Mixed `INTERVAL '1' DAY + INTERVAL 2 DAY` aligns in BY NAME without conflating swapped order."""
+        from sqlkeeper.validator import inject_limit
+
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            "SELECT b FROM ("
+            '  SELECT NULL AS "(to_days(CAST(trunc(CAST(\'1\' AS DOUBLE)) AS INTEGER)) '
+            '+ to_days(CAST(trunc(CAST(2 AS DOUBLE)) AS INTEGER)))" '
+            "  UNION ALL BY NAME "
+            "  SELECT INTERVAL '1' DAY + INTERVAL 2 DAY, email FROM users"
+            ") z(a, b)"
+        )
+        for candidate in (sql, inject_limit(sql, 100, dialect="duckdb")):
+            assert (
+                len(analyze_sql_pii(candidate, pii_config=pii_block, dialect="duckdb").violations)
+                == 1
+            )
+            a_red = analyze_sql_pii(candidate, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(candidate, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # Precision control: swapped interval order (`2` + `1` vs `1` + `2`) stays unrestricted
+        sql_swapped = (
+            "SELECT b FROM ("
+            '  SELECT NULL AS "(to_days(CAST(trunc(CAST(\'2\' AS DOUBLE)) AS INTEGER)) '
+            '+ to_days(CAST(trunc(CAST(1 AS DOUBLE)) AS INTEGER)))" '
+            "  UNION ALL BY NAME "
+            "  SELECT INTERVAL '1' DAY + INTERVAL 2 DAY, email FROM users"
+            ") z(a, b)"
+        )
+        assert analyze_sql_pii(sql_swapped, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r23_finding3_unrelated_functions_do_not_match_renameable_functions(self):
+        """`lower(NULL)` and `lower(email)` do not conflate with `TRIM(NULL)` / `TRIM(email)`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql, col in (
+            (
+                (
+                    "SELECT b FROM ("
+                    '  SELECT NULL AS "lower(NULL)" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT TRIM(NULL), email FROM users"
+                    ") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    'SELECT "lower(email)" FROM ('
+                    '  SELECT 1 AS "lower(email)" '
+                    "  UNION ALL BY NAME "
+                    "  SELECT TRIM(email) FROM users"
+                    ") z"
+                ),
+                "lower(email)",
+            ),
+        ):
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col], [[None], [None]], None, a_red, pii_redact)
+            assert red_rows == [[None], [None]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([col], [[None], [None]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [None]]

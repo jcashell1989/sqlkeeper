@@ -880,11 +880,14 @@ _SQL_NUMERIC_LITERAL_RE = re.compile(
     r"(?!\w)"
 )
 _SQL_COMP_OP_RE = re.compile(
-    r"!=|<>|<=|>=|~~\*|~~|\|\||=|<|>|\+|-|/|\b(?:i?like)\b|(?<!\()\*|%",
+    r"!=|<>|<=|>=|~~~|~~\*|~~|=|<|>|\b(?:i?like|glob)\b",
     re.IGNORECASE,
 )
+_SQL_ARITH_OP_RE = re.compile(r"\|\||[+\-/%]")
 _DUCKDB_BOOL_CAST_PREFIX_RE = re.compile(r"\bcast\s*\(\s*$", re.IGNORECASE)
 _DUCKDB_BOOL_CAST_SUFFIX_RE = re.compile(r"^\s+as\s+boolean\s*\)", re.IGNORECASE)
+_DUCKDB_DOUBLE_CAST_SUFFIX_RE = re.compile(r"^\s+as\s+double\s*\)", re.IGNORECASE)
+_BINARY_PLUS_PREV_CHARS = frozenset(')"\'`]')
 
 
 def _ascii_lower(text: str) -> str:
@@ -995,22 +998,27 @@ _FUNC_CALL_TOKEN_RE = re.compile(
 _SCHEMA_QUAL_FUNC_LOOKAHEAD_RE = re.compile(
     r'\s*\.\s*(?:["`]?[a-zA-Z_][a-zA-Z0-9_]*["`]?\s*\.\s*)*["`]?[a-zA-Z_][a-zA-Z0-9_]*["`]?\s*\('
 )
-_DUCKDB_RENAMEABLE_FUNCS: frozenset[str] = frozenset(
-    {
-        "btrim",
-        "count",
-        "count_star",
-        "date_part",
-        "extract",
-        "ltrim",
-        "pow",
-        "power",
-        "rtrim",
-        "substr",
-        "substring",
-        "trim",
-    }
-)
+_DUCKDB_COMPATIBLE_FUNC_MAP: dict[str, frozenset[str]] = {
+    "trim": frozenset({"trim", "btrim", "ltrim", "rtrim"}),
+    "btrim": frozenset({"trim", "btrim"}),
+    "ltrim": frozenset({"ltrim", "trim"}),
+    "rtrim": frozenset({"rtrim", "trim"}),
+    "substr": frozenset({"substr", "substring"}),
+    "substring": frozenset({"substr", "substring"}),
+    "pow": frozenset({"pow", "power"}),
+    "power": frozenset({"pow", "power"}),
+    "count": frozenset({"count", "count_star"}),
+    "count_star": frozenset({"count", "count_star"}),
+    "extract": frozenset({"extract", "date_part"}),
+    "date_part": frozenset({"extract", "date_part"}),
+}
+
+
+def _funcs_compatible(f_alias: str, f_expr: str) -> bool:
+    """Return True if ``f_alias`` and ``f_expr`` are the same function or a known DuckDB rename."""
+    if f_alias == f_expr:
+        return True
+    return f_expr in _DUCKDB_COMPATIBLE_FUNC_MAP.get(f_alias, frozenset())
 
 
 def _normalize_sql_number(raw: str) -> str:
@@ -1033,36 +1041,41 @@ def _expr_column_and_literal_tokens(
     tuple[str, ...],
     tuple[str, ...],
     tuple[str, ...],
+    tuple[str, ...],
     bool,
     int,
 ]:
-    """Return ordered ``(cols, nums, strs, bools, comp_ops, has_not, null_count)`` for an expression.
+    """Return ordered ``(cols, nums, strs, bools, comp_ops, arith_ops, has_not, null_count)``.
 
     Excludes SQL keywords/type names, function names immediately followed by ``(``, and
     schema/catalog qualifiers preceding a function call (e.g. ``main.`` in ``main."trim"(email)``).
-    Numeric literals (including decimals, trailing-dot floats, and scientific notation such as
-    ``1e2`` / ``1.e2`` / ``100.0``) are normalized via :class:`decimal.Decimal`. DuckDB's synthetic
+    Numeric literals (including decimals, trailing-dot floats, scientific notation such as
+    ``1e2`` / ``1.e2`` / ``100.0``, and quoted numeric literals inside ``CAST('<num>' AS DOUBLE)``)
+    are normalized via :class:`decimal.Decimal` in left-to-right order. DuckDB's synthetic
     ``CAST('t'/'f' AS BOOLEAN)`` casts and bare ``TRUE``/``FALSE`` keywords normalize into ``bools``.
     """
     segments = _split_sql_quoted_segments(text)
     str_tokens: list[str] = []
-    bool_tokens: list[str] = []
     masked_parts: list[str] = []
     for idx, (is_quoted, seg) in enumerate(segments):
         if is_quoted and seg.startswith("'") and seg.endswith("'"):
             low_seg = _ascii_lower(seg)
-            if low_seg in ("'t'", "'f'") and idx > 0 and idx + 1 < len(segments):
+            if idx > 0 and idx + 1 < len(segments):
                 prev_q, prev_seg = segments[idx - 1]
                 next_q, next_seg = segments[idx + 1]
-                if (
-                    not prev_q
-                    and not next_q
-                    and _DUCKDB_BOOL_CAST_PREFIX_RE.search(prev_seg)
-                    and _DUCKDB_BOOL_CAST_SUFFIX_RE.match(next_seg)
-                ):
-                    bool_tokens.append("true" if low_seg == "'t'" else "false")
-                    masked_parts.append(" ")
-                    continue
+                if not prev_q and not next_q and _DUCKDB_BOOL_CAST_PREFIX_RE.search(prev_seg):
+                    if low_seg in ("'t'", "'f'") and _DUCKDB_BOOL_CAST_SUFFIX_RE.match(next_seg):
+                        masked_parts.append(" true " if low_seg == "'t'" else " false ")
+                        continue
+                    inner_lit = seg[1:-1].strip()
+                    inner_unsigned = inner_lit.lstrip("+-")
+                    if (
+                        inner_unsigned
+                        and _SQL_NUMERIC_LITERAL_RE.fullmatch(inner_unsigned)
+                        and _DUCKDB_DOUBLE_CAST_SUFFIX_RE.match(next_seg)
+                    ):
+                        masked_parts.append(f" {inner_lit} ")
+                        continue
             str_tokens.append(low_seg)
             masked_parts.append(" ")
         else:
@@ -1080,8 +1093,7 @@ def _expr_column_and_literal_tokens(
 
     masked_no_nums = _SQL_NUMERIC_LITERAL_RE.sub(_consume_number, masked)
 
-    # Extract comparison/arithmetic/concat operators outside quoted segments in order,
-    # normalizing DuckDB aliases (`<>` -> `!=`, `like` -> `~~`, `ilike` -> `~~*`).
+    # Extract comparison/pattern operators outside quoted segments in order, normalizing DuckDB aliases.
     comp_ops: list[str] = []
     for op_match in _SQL_COMP_OP_RE.finditer(masked_no_nums):
         raw_op = _ascii_lower(op_match.group(0))
@@ -1091,10 +1103,29 @@ def _expr_column_and_literal_tokens(
             comp_ops.append("~~")
         elif raw_op == "ilike":
             comp_ops.append("~~*")
+        elif raw_op == "glob":
+            comp_ops.append("~~~")
         else:
             comp_ops.append(raw_op)
 
+    # Extract binary arithmetic/concat operators (`||`, `+`, `-`, `/`, `%`), skipping unary `+`
+    # because SQLGlot drops unary `+` (e.g. `+(id)` vs `(id)`, `(id + +(1))` vs `id + 1`).
+    arith_ops: list[str] = []
+    for op_match in _SQL_ARITH_OP_RE.finditer(masked_no_nums):
+        raw_op = op_match.group(0)
+        if raw_op == "+":
+            # Look backward in `masked` (before numeric blanking) to distinguish binary vs unary `+`.
+            j = op_match.start() - 1
+            while j >= 0 and masked[j].isspace():
+                j -= 1
+            if j < 0 or not (
+                masked[j].isalnum() or masked[j] == "_" or masked[j] in _BINARY_PLUS_PREV_CHARS
+            ):
+                continue
+        arith_ops.append(raw_op)
+
     col_tokens: list[str] = []
+    bool_tokens: list[str] = []
     has_not = False
     null_count = 0
     seg_n = len(masked_no_nums)
@@ -1134,14 +1165,50 @@ def _expr_column_and_literal_tokens(
         tuple(str_tokens),
         tuple(bool_tokens),
         tuple(comp_ops),
+        tuple(arith_ops),
         has_not,
         null_count,
     )
 
 
+def _unwrap_outer_parens(text: str) -> str:
+    """Strip balanced outer parentheses enclosing the entire SQL expression."""
+    s = text.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        quote: str | None = None
+        encloses_all = True
+        i = 0
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if quote is not None:
+                if ch == quote:
+                    if i + 1 < n and s[i + 1] == quote:
+                        i += 2
+                        continue
+                    quote = None
+                i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < n - 1:
+                    encloses_all = False
+                    break
+            i += 1
+        if not encloses_all or depth != 0:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
 def _leading_func_name(text: str) -> str | None:
     """Return the leading function name if ``text`` is a bare (optionally qualified) function call."""
-    stripped = text.strip()
+    stripped = _unwrap_outer_parens(text)
     m = _FUNC_CALL_TOKEN_RE.match(stripped)
     if not m:
         return None
@@ -1150,9 +1217,11 @@ def _leading_func_name(text: str) -> str | None:
 
 def _is_whitespace_only_mismatch(alias_key: str, expr_sql: str) -> bool:
     """Return True when ``alias_key`` and ``expr_sql`` differ solely in whitespace."""
+    a = _unwrap_outer_parens(alias_key)
+    e = _unwrap_outer_parens(expr_sql)
     return (
-        _unquote_expr_name(alias_key) != _unquote_expr_name(expr_sql)
-        and _unquote_compact_expr_name(alias_key) == _unquote_compact_expr_name(expr_sql)
+        _unquote_expr_name(a) != _unquote_expr_name(e)
+        and _unquote_compact_expr_name(a) == _unquote_compact_expr_name(e)
     )
 
 
@@ -1165,7 +1234,8 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
         alias_nums,
         alias_strs,
         alias_bools,
-        alias_ops,
+        alias_comp_ops,
+        alias_arith_ops,
         alias_has_not,
         alias_nulls,
     ) = _expr_column_and_literal_tokens(alias_key)
@@ -1174,20 +1244,15 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
         expr_nums,
         expr_strs,
         expr_bools,
-        expr_ops,
+        expr_comp_ops,
+        expr_arith_ops,
         expr_has_not,
         expr_nulls,
     ) = _expr_column_and_literal_tokens(expr_sql)
 
     f_alias = _leading_func_name(alias_key)
     f_expr = _leading_func_name(expr_sql)
-    if (
-        f_alias is not None
-        and f_expr is not None
-        and f_alias != f_expr
-        and f_alias not in _DUCKDB_RENAMEABLE_FUNCS
-        and f_expr not in _DUCKDB_RENAMEABLE_FUNCS
-    ):
+    if f_alias is not None and f_expr is not None and not _funcs_compatible(f_alias, f_expr):
         return False
 
     if (
@@ -1198,7 +1263,16 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
     ):
         return False
 
-    if not alias_has_not and not expr_has_not and alias_ops != expr_ops:
+    if (
+        not alias_has_not
+        and not expr_has_not
+        and alias_comp_ops
+        and expr_comp_ops
+        and alias_comp_ops != expr_comp_ops
+    ):
+        return False
+
+    if alias_arith_ops and expr_arith_ops and alias_arith_ops != expr_arith_ops:
         return False
 
     if not (alias_cols or alias_nums or alias_strs or alias_bools):
@@ -1207,6 +1281,7 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
         return (
             f_alias is not None
             and f_expr is not None
+            and _funcs_compatible(f_alias, f_expr)
             and alias_nulls > 0
             and alias_nulls == expr_nulls
         )
@@ -1665,6 +1740,22 @@ def _canonicalize_duckdb_ast(
                 else:
                     inner = dbl
                 return exp.Anonymous(this=func_name, expressions=[inner])
+        if isinstance(cur, exp.Case) and cur.this is not None:
+            # DuckDB expands simple `CASE x WHEN v1 THEN r1 ...` into searched
+            # `CASE WHEN ((x = v1)) THEN (r1) ...`.
+            subject = cur.this
+            new_ifs: list[exp.If] = []
+            for branch in cur.args.get("ifs") or []:
+                if isinstance(branch, exp.If) and branch.this is not None:
+                    new_ifs.append(
+                        exp.If(
+                            this=exp.Paren(
+                                this=exp.EQ(this=subject.copy(), expression=branch.this)
+                            ),
+                            true=branch.args.get("true"),
+                        )
+                    )
+            return exp.Case(ifs=new_ifs, default=cur.args.get("default"))
         if isinstance(cur, exp.Count) and (cur.this is None or isinstance(cur.this, exp.Star)):
             if in_window_target:
                 return exp.Count()
@@ -3568,8 +3659,10 @@ class _PiiAnalyzer:
                                                 or not ex_slot.primary_generated_names
                                             ):
                                                 continue
-                                            ex_expr = ex_slot.primary_generated_names[0]
-                                            if _expr_alias_could_match(exp_key, ex_expr):
+                                            if any(
+                                                _expr_alias_could_match(exp_key, ex_expr)
+                                                for ex_expr in ex_slot.primary_generated_names
+                                            ):
                                                 cand_ords.append(ex_slot.ordinal)
                                     if cand_ords:
                                         for c_ord in cand_ords:
@@ -3616,7 +3709,10 @@ class _PiiAnalyzer:
                                                 or not _is_expr_shaped_alias(ex_key)
                                             ):
                                                 continue
-                                            if _expr_alias_could_match(ex_key, un_forms[0]):
+                                            if any(
+                                                _expr_alias_could_match(ex_key, uf)
+                                                for uf in un_forms
+                                            ):
                                                 cand_ords.append(ex_slot.ordinal)
                                     if cand_ords:
                                         for c_ord in cand_ords:
