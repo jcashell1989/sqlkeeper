@@ -2110,3 +2110,109 @@ class TestMcpResourcesAndPrompts:
         assert "partition_filter_enforcement=warn" in review_text
         assert "required_filter_enforcement=block" in review_text
         assert "preserved up to `max_limit`" in review_text
+
+    @pytest.mark.asyncio
+    async def test_resource_bom_case_extension_max_uri_length_and_scalar_columns(self, tmp_path):
+        from contextlib import asynccontextmanager
+
+        import anyio
+        from mcp import ClientSession
+        from mcp.server.mcpserver.exceptions import ResourceNotFoundError
+        from mcp.shared.memory import create_client_server_memory_streams
+
+        kdir = tmp_path / "k_reg2"
+        KnowledgeStore(str(kdir))
+
+        # 1. UTF-8 BOM before --- must still parse frontmatter so deprecated/draft stay hidden
+        (kdir / "domains" / "sales").mkdir(parents=True, exist_ok=True)
+        (kdir / "domains" / "sales" / "bom_deprecated.md").write_bytes(
+            b"\xef\xbb\xbf---\ntype: gotcha\ndomain: sales\nstatus: deprecated\n---\n"
+            b"# BOM Deprecated\n\nBOM_DEPRECATED_SECRET\n"
+        )
+        (kdir / "domains" / "sales" / "bom_draft.md").write_bytes(
+            b"\xef\xbb\xbf---\ntype: gotcha\ndomain: sales\nstatus: draft\n---\n"
+            b"# BOM Draft\n\nBOM_DRAFT_SECRET\n"
+        )
+
+        # 2. Uppercase .MD extension must not shadow lowercase .md
+        (kdir / "domains" / "sales" / "sales.md").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Lowercase\n\nLOWERCASE_BODY\n"
+        )
+        (kdir / "domains" / "sales" / "sales.MD").write_text(
+            "---\ntype: gotcha\ndomain: sales\nstatus: active\n---\n# Uppercase\n\nUPPERCASE_BODY\n"
+        )
+
+        # 3. Oversized domain exceeding SDK 65536-char URI limit must be skipped
+        huge_domain = "d" * 65_520
+        (kdir / "domains" / "sales" / "huge_dom.md").write_text(
+            f"---\ntype: gotcha\ndomain: {huge_domain}\nstatus: active\n---\n# Huge\n\nHuge body.\n"
+        )
+
+        # 4. Scalar column values (dict mapping table -> scalar string, and top-level scalar)
+        (kdir / "domains" / "sales" / "scalar_cols.md").write_text(
+            "---\n"
+            "type: gotcha\n"
+            "domain: sales\n"
+            "status: active\n"
+            "columns:\n"
+            "  orders: tenant_id\n"
+            "  users:\n"
+            "    - email\n"
+            "---\n"
+            "# Scalar Columns\n\nScalar column body.\n"
+        )
+
+        server = create_server(Config(knowledge_dir=str(kdir)))
+
+        @asynccontextmanager
+        async def _connected_session():
+            async with (
+                create_client_server_memory_streams() as (client_streams, server_streams),
+                anyio.create_task_group() as tg,
+            ):
+                tg.start_soon(
+                    server._lowlevel_server.run,
+                    server_streams[0],
+                    server_streams[1],
+                    server._lowlevel_server.create_initialization_options(),
+                )
+                async with ClientSession(client_streams[0], client_streams[1]) as session:
+                    await session.initialize()
+                    yield session
+                tg.cancel_scope.cancel()
+
+        async with _connected_session() as session:
+            listed = (await session.list_resources()).resources
+            listed_uris = [str(r.uri) for r in listed]
+            assert "sqlkeeper://domains/sales/sales" in listed_uris
+            assert "sqlkeeper://domains/sales/scalar_cols" in listed_uris
+            assert not any("bom_deprecated" in u or "bom_draft" in u for u in listed_uris)
+            assert not any(huge_domain in u for u in listed_uris)
+
+            # Every listed resource must read cleanly without -32602
+            for uri in listed_uris:
+                res = await session.read_resource(uri)
+                text = res.contents[0].text
+                assert "BOM_DEPRECATED_SECRET" not in text
+                assert "BOM_DRAFT_SECRET" not in text
+                assert "UPPERCASE_BODY" not in text
+
+            sales_text = (
+                await session.read_resource("sqlkeeper://domains/sales/sales")
+            ).contents[0].text
+            assert "LOWERCASE_BODY" in sales_text
+            assert "UPPERCASE_BODY" not in sales_text
+
+            scalar_text = (
+                await session.read_resource("sqlkeeper://domains/sales/scalar_cols")
+            ).contents[0].text
+            assert "**Columns:**" in scalar_text
+            assert "`orders` (`tenant_id`)" in scalar_text
+            assert "`users` (`email`)" in scalar_text
+
+        for bad_uri in (
+            "sqlkeeper://domains/sales/bom_deprecated",
+            "sqlkeeper://domains/sales/bom_draft",
+        ):
+            with pytest.raises(ResourceNotFoundError):
+                await server.read_resource(bad_uri)

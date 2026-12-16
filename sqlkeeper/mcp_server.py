@@ -18,6 +18,7 @@ from mcp.server.mcpserver.resources import FunctionResource, Resource, ResourceM
 from mcp.server.mcpserver.resources.templates import DEFAULT_RESOURCE_SECURITY
 from mcp.server.mcpserver.tools.base import Tool as ServerTool
 from mcp.server.mcpserver.utilities.func_metadata import func_metadata
+from mcp.shared.uri_template import DEFAULT_MAX_URI_LENGTH
 from mcp.types import Tool as MCPTool
 from pydantic import Field
 
@@ -1264,7 +1265,7 @@ def _iter_safe_domain_markdown_files(domains_dir: Path) -> list[Path]:
                     continue
                 _walk(child)
                 continue
-            if not child.is_file() or child.suffix.lower() != ".md":
+            if not child.is_file() or child.suffix != ".md":
                 continue
             try:
                 resolved = _ensure_within(child, domains_dir)
@@ -1329,8 +1330,11 @@ def _load_active_knowledge_index(
             continue
 
         try:
+            domain_uri = _build_domain_uri(domain)
             uri = _build_entry_uri(domain, slug)
         except Exception:
+            continue
+        if len(domain_uri) > DEFAULT_MAX_URI_LENGTH or len(uri) > DEFAULT_MAX_URI_LENGTH:
             continue
         if uri in seen_uris:
             continue
@@ -1405,13 +1409,20 @@ def _render_entry_metadata_lines(
     if entry.tables:
         lines.append(f"- **Tables:** {', '.join(f'`{t}`' for t in entry.tables)}")
     if isinstance(entry.columns, list) and entry.columns:
-        lines.append(f"- **Columns:** {', '.join(f'`{c}`' for c in entry.columns)}")
+        cols = [str(c).strip() for c in entry.columns if str(c).strip()]
+        if cols:
+            lines.append(f"- **Columns:** {', '.join(f'`{c}`' for c in cols)}")
+    elif isinstance(entry.columns, str) and entry.columns.strip():
+        lines.append(f"- **Columns:** `{entry.columns.strip()}`")
     elif isinstance(entry.columns, dict) and entry.columns:
-        col_parts = [
-            f"`{tbl}` ({', '.join(f'`{c}`' for c in cols)})"
-            for tbl, cols in entry.columns.items()
-            if isinstance(cols, list) and cols
-        ]
+        col_parts: list[str] = []
+        for tbl, cols in entry.columns.items():
+            if isinstance(cols, list):
+                cleaned = [str(c).strip() for c in cols if str(c).strip()]
+                if cleaned:
+                    col_parts.append(f"`{tbl}` ({', '.join(f'`{c}`' for c in cleaned)})")
+            elif isinstance(cols, str) and cols.strip():
+                col_parts.append(f"`{tbl}` (`{cols.strip()}`)")
         if col_parts:
             lines.append(f"- **Columns:** {', '.join(col_parts)}")
     if entry.partition_by:

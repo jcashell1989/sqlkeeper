@@ -1194,7 +1194,7 @@ def _split_frontmatter_lines(text: str) -> tuple[str | None, str, bool]:
 
 def _parse_md(filepath: str, *, strict_frontmatter: bool = False) -> KnowledgeEntry:
     """Parse a markdown file with optional YAML frontmatter."""
-    text = Path(filepath).read_text()
+    text = Path(filepath).read_text(encoding="utf-8-sig")
     if strict_frontmatter:
         stripped_text = text.strip()
         if not stripped_text or stripped_text in {"-", "--"}:
