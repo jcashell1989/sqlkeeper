@@ -550,3 +550,110 @@ class TestSqlkeeperInitExistingProject:
         res_next = runner.invoke(cli, ["init", str(target_p)])
         assert res_next.exit_code == 0, res_next.output
         assert f"--config {target_p / 'sqlkeeper.yaml'}" in res_next.output
+
+    def test_round3_regressions_symlinks_int_tag_hash_comment_falsy_dialect_and_quoted_paths(
+        self, tmp_path, monkeypatch
+    ):
+        import shlex
+
+        runner = CliRunner()
+        outside = tmp_path / "outside_r3"
+        outside.mkdir()
+
+        # 1. `knowledge seed` rejects YAML symlinked knowledge_dir AND nested symlink in env path
+        proj_yaml_sym = tmp_path / "proj_yaml_sym_seed"
+        (proj_yaml_sym / "schema" / "sales").mkdir(parents=True)
+        (proj_yaml_sym / "schema" / "sales" / "orders.sql").write_text(
+            "CREATE TABLE sales.orders (id INT);"
+        )
+        (proj_yaml_sym / "link_kb").symlink_to(outside)
+        (proj_yaml_sym / "sqlkeeper.yaml").write_text("knowledge_dir: link_kb\n")
+        res_yaml_seed = runner.invoke(
+            cli, ["--config", str(proj_yaml_sym / "sqlkeeper.yaml"), "knowledge", "seed"]
+        )
+        assert res_yaml_seed.exit_code == 1
+        assert "symlink" in res_yaml_seed.output.lower()
+        assert list(outside.iterdir()) == []
+
+        nested_env = tmp_path / "proj_env_nested_sym"
+        nested_env.mkdir()
+        (nested_env / "mid_link").symlink_to(outside)
+        monkeypatch.setenv("SQLKEEPER_KNOWLEDGE_DIR", str(nested_env / "mid_link" / "nested_kb"))
+        res_env_sym = runner.invoke(cli, ["init", str(nested_env)])
+        monkeypatch.delenv("SQLKEEPER_KNOWLEDGE_DIR", raising=False)
+        assert res_env_sym.exit_code == 1
+        assert "symlink" in res_env_sym.output.lower()
+        assert not (nested_env / "sqlkeeper.yaml").exists()
+
+        # 2. Invalid !!int scalar containing a secret does not leak in config or dbt YAML
+        proj_int_cfg = tmp_path / "proj_int_cfg"
+        proj_int_cfg.mkdir()
+        (proj_int_cfg / "sqlkeeper.yaml").write_text("default_limit: !!int secret_int_val_777\n")
+        res_int_cfg = runner.invoke(cli, ["init", str(proj_int_cfg)])
+        assert res_int_cfg.exit_code == 1
+        assert "secret_int_val_777" not in res_int_cfg.output
+
+        proj_int_dbt = tmp_path / "proj_int_dbt"
+        (proj_int_dbt / "dbt" / "models").mkdir(parents=True)
+        (proj_int_dbt / "dbt" / "dbt_project.yml").write_text("name: demo\n")
+        (proj_int_dbt / "dbt" / "models" / "m.yml").write_text(
+            "models:\n  - name: !!int dbt_secret_int_888\n"
+        )
+        res_int_dbt = runner.invoke(cli, ["init", str(proj_int_dbt)])
+        assert res_int_dbt.exit_code == 0, res_int_dbt.output
+        assert "dbt_secret_int_888" not in res_int_dbt.output
+
+        # 3. Table with COMMENT '# Orders' still replaces renamed generated column on re-seed,
+        #    and removing all declared columns removes stale generated columns
+        proj_hash = tmp_path / "proj_hash_comment"
+        (proj_hash / "schema" / "sales").mkdir(parents=True)
+        ddl = proj_hash / "schema" / "sales" / "orders.sql"
+        ddl.write_text(
+            "CREATE TABLE sales.orders (order_id BIGINT, old_col TEXT) COMMENT '# Orders';"
+        )
+        assert runner.invoke(cli, ["init", str(proj_hash)]).exit_code == 0
+        cat = proj_hash / ".sqlkeeper" / "domains" / "sales.md"
+        ddl.write_text(
+            "CREATE TABLE sales.orders (order_id BIGINT, new_col TEXT) COMMENT '# Orders';"
+        )
+        assert runner.invoke(cli, ["init", str(proj_hash), "--seed"]).exit_code == 0
+        fm1 = yaml.safe_load(cat.read_text().split("---", 2)[1])
+        assert fm1["columns"]["sales.orders"] == ["order_id", "new_col"]
+
+        ddl.write_text("CREATE TABLE sales.orders () COMMENT '# Orders';")
+        assert runner.invoke(cli, ["init", str(proj_hash), "--seed"]).exit_code == 0
+        fm2 = yaml.safe_load(cat.read_text().split("---", 2)[1])
+        assert "sales.orders" not in (fm2.get("columns") or {})
+
+        # 4. Falsy non-string dialects (false, 0, [], {}) are rejected, and symlinked catalog
+        #    during --seed fails BEFORE creating sqlkeeper.yaml
+        for raw_dialect in ("false", "0", "[]", "{}"):
+            proj_falsy = tmp_path / f"proj_falsy_{abs(hash(raw_dialect))}"
+            proj_falsy.mkdir()
+            (proj_falsy / "sqlkeeper.yaml").write_text(f"dialect: {raw_dialect}\n")
+            res_f = runner.invoke(cli, ["init", str(proj_falsy)])
+            assert res_f.exit_code == 1
+            assert "dialect must be a string" in res_f.output
+
+        proj_pre = tmp_path / "proj_symlink_before_write"
+        (proj_pre / ".sqlkeeper" / "domains").mkdir(parents=True)
+        ext_file = outside / "ext.md"
+        ext_file.write_text("KEEP\n")
+        (proj_pre / ".sqlkeeper" / "domains" / "sales.md").symlink_to(ext_file)
+        res_pre = runner.invoke(cli, ["init", str(proj_pre), "--seed"])
+        assert res_pre.exit_code == 1
+        assert not (proj_pre / "sqlkeeper.yaml").exists()
+        assert ext_file.read_text() == "KEEP\n"
+
+        # 5. Spaces and [brackets] in paths are properly quoted and not stripped by Rich markup
+        tricky_proj = tmp_path / "proj [demo]"
+        space_schema = tmp_path / "my ddl dir" / "sales"
+        space_schema.mkdir(parents=True)
+        (space_schema / "orders.sql").write_text("CREATE TABLE sales.orders (id INT);")
+        res_tricky = runner.invoke(
+            cli,
+            ["init", str(tricky_proj), "--schema-dir", str(tmp_path / "my ddl dir")],
+        )
+        assert res_tricky.exit_code == 0, res_tricky.output
+        assert "[demo]" in res_tricky.output
+        assert shlex.quote(str(tmp_path / "my ddl dir")) in res_tricky.output

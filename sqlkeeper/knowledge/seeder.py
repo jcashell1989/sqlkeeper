@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -65,14 +66,23 @@ def _table_seed_identifier(info: TableInfo) -> str:
     return info.full_name or info.name
 
 
+def _assert_no_symlink_components(path: Path, *, label: str) -> None:
+    """Reject symlinks on ``path`` or any non-system ancestor component."""
+    abs_path = Path(os.path.abspath(os.path.expanduser(str(path))))
+    # Walk from top-level down, skipping depth <= 2 system prefixes like /var or /tmp
+    for parent in reversed((abs_path, *abs_path.parents)):
+        if len(parent.parts) <= 2:
+            continue
+        if parent.is_symlink():
+            raise ValueError(f"Refusing to write through symlinked {label}: {parent}")
+
+
 def _assert_safe_knowledge_domains_dir(knowledge_dir: str | Path) -> Path:
-    """Return ``<knowledge_dir>/domains`` after rejecting symlinks."""
+    """Return ``<knowledge_dir>/domains`` after rejecting symlinked directories."""
     kdir = Path(knowledge_dir).expanduser()
-    if kdir.is_symlink():
-        raise ValueError(f"Refusing to write through symlinked knowledge_dir: {kdir}")
+    _assert_no_symlink_components(kdir, label="knowledge_dir")
     domains_dir = kdir / "domains"
-    if domains_dir.is_symlink():
-        raise ValueError(f"Refusing to write through symlinked domains directory: {domains_dir}")
+    _assert_no_symlink_components(domains_dir, label="domains directory")
     return domains_dir
 
 
@@ -711,7 +721,7 @@ def _parse_dbt_yaml(
     """Parse a dbt schema YAML file (models: / sources:) into (domain, model_dict) pairs."""
     try:
         data = yaml.safe_load(yml_file.read_text())
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:
         mark = getattr(exc, "problem_mark", None)
         loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
         logger.warning("Failed to parse dbt YAML {}{} ({})", yml_file, loc, type(exc).__name__)
@@ -925,7 +935,7 @@ def _extract_managed_section_columns(
             current_table = heading.group(1).strip()
             cols_by_table.setdefault(current_table, set())
             continue
-        if stripped.startswith("#"):
+        if stripped.startswith("## "):
             current_table = None
             continue
         if current_table is not None:
@@ -947,10 +957,7 @@ def _upsert_domain_catalog(
     confidence: str = "high",
 ) -> Path:
     """Create or idempotently update ``domains/<domain>.md`` without duplicate sections."""
-    if knowledge_path.is_symlink() or knowledge_path.parent.is_symlink():
-        raise ValueError(
-            f"Refusing to write domain catalog through symlinked directory: {knowledge_path}"
-        )
+    _assert_no_symlink_components(knowledge_path, label="domains directory")
     filepath = knowledge_path / f"{domain}.md"
     if filepath.is_symlink():
         raise ValueError(f"Refusing to write domain catalog through symlink: {filepath}")
@@ -978,12 +985,17 @@ def _upsert_domain_catalog(
     merged_cols: dict[str, list[str]] = (
         dict(existing_cols) if isinstance(existing_cols, dict) else {}
     )
-    for tbl, cols in columns_by_table.items():
-        if cols:
-            prev_generated = previously_seeded_cols.get(tbl, set())
-            existing_tbl_cols = _as_list(merged_cols.get(tbl))
-            manual_cols = [c for c in existing_tbl_cols if c not in prev_generated]
-            merged_cols[tbl] = list(dict.fromkeys([*cols, *manual_cols]))
+    affected_tables = list(dict.fromkeys([*tables, *columns_by_table.keys()]))
+    for tbl in affected_tables:
+        cols = list(columns_by_table.get(tbl) or [])
+        prev_generated = previously_seeded_cols.get(tbl, set())
+        existing_tbl_cols = _as_list(merged_cols.get(tbl))
+        manual_cols = [c for c in existing_tbl_cols if c not in prev_generated]
+        combined = list(dict.fromkeys([*cols, *manual_cols]))
+        if combined:
+            merged_cols[tbl] = combined
+        elif tbl in prev_generated or prev_generated:
+            merged_cols.pop(tbl, None)
 
     existing_rules = existing_fm.get("table_rules")
     merged_rules: dict[str, dict[str, list[str]]] = {}
@@ -1014,9 +1026,10 @@ def _upsert_domain_catalog(
     if merged_rules:
         frontmatter["table_rules"] = merged_rules
     # Preserve any additional human-authored frontmatter fields (e.g. partition_by,
-    # required_filters, tags, owner) without clobbering them on re-seed.
+    # required_filters, tags, owner) without clobbering them or restoring emptied managed keys.
+    managed_keys = set(frontmatter.keys()) | {"columns", "table_rules"}
     for key, val in existing_fm.items():
-        if key not in frontmatter and val is not None:
+        if key not in managed_keys and val is not None:
             frontmatter[key] = val
 
     # Replace existing managed section or append cleanly

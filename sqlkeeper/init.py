@@ -18,6 +18,7 @@ from sqlkeeper.config import (
     load_config,
 )
 from sqlkeeper.knowledge.seeder import (
+    _assert_no_symlink_components,
     seed_from_dbt,
     seed_from_schema,
     seed_from_sqlmesh,
@@ -372,9 +373,8 @@ def _write_new_file_exclusively(path: Path, content: str) -> None:
 
 
 def _assert_no_symlink_under(base: Path, target: Path, *, label: str) -> None:
-    """Reject symlinks on ``target`` itself or any component relative to ``base``."""
-    if target.is_symlink():
-        raise ValueError(f"Refusing to initialize through symlinked {label}: {target}")
+    """Reject symlinks on ``target`` or any non-system component (relative or absolute)."""
+    _assert_no_symlink_components(target, label=label)
     try:
         rel_parts = target.relative_to(base).parts
     except ValueError:
@@ -463,10 +463,18 @@ def init_project(
         if existing_cfg.dialect:
             validate_dialect(existing_cfg.dialect)
 
-    # Check symlink safety on un-resolved knowledge_dir & domains BEFORE creating anything
+    # Check symlink safety on un-resolved knowledge_dir, domains, and existing catalog files
+    # BEFORE creating or writing any configuration or directories.
     raw_kdir = _resolve_raw_knowledge_dir(project_root, raw_yaml_cfg)
     _assert_no_symlink_under(project_root, raw_kdir, label="knowledge_dir")
-    _assert_no_symlink_under(project_root, raw_kdir / "domains", label="domains directory")
+    raw_domains_dir = raw_kdir / "domains"
+    _assert_no_symlink_under(project_root, raw_domains_dir, label="domains directory")
+    if raw_domains_dir.is_dir():
+        for existing_md in raw_domains_dir.glob("*.md"):
+            if existing_md.is_symlink():
+                raise ValueError(
+                    f"Refusing to initialize with symlinked domain catalog: {existing_md}"
+                )
 
     sources = detect_local_sources(
         project_root,

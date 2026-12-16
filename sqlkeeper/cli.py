@@ -10,6 +10,7 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from sqlkeeper.config import Config, infer_dialect_from_dsn, load_config
@@ -157,7 +158,10 @@ def init(
         console.print(f"[red]Initialization failed:[/red] {exc}")
         raise SystemExit(1) from exc
 
-    console.print(f"[bold]Initialized sqlkeeper in {result.project_root}[/bold]\n")
+    console.print(
+        f"[bold]Initialized sqlkeeper in {rich_escape(str(result.project_root))}[/bold]\n",
+        soft_wrap=True,
+    )
 
     cfg_status = (
         "[green]created[/green]"
@@ -169,8 +173,14 @@ def init(
         if result.knowledge_dir_created
         else "[dim]preserved (existing knowledge kept)[/dim]"
     )
-    console.print(f"  Config:    {result.config_path} ({cfg_status})")
-    console.print(f"  Knowledge: {result.knowledge_dir} ({kdir_status})")
+    console.print(
+        f"  Config:    {rich_escape(str(result.config_path))} ({cfg_status})",
+        soft_wrap=True,
+    )
+    console.print(
+        f"  Knowledge: {rich_escape(str(result.knowledge_dir))} ({kdir_status})",
+        soft_wrap=True,
+    )
 
     if result.credentials_redacted:
         console.print(
@@ -183,15 +193,21 @@ def init(
         console.print("\n[bold]Seeded detected sources:[/bold]")
         if sources.schema_dir is not None:
             console.print(
-                f"  DDL ({sources.schema_dir}): [green]{result.seeded_schema_domains} domain(s)[/green]"
+                f"  DDL ({rich_escape(str(sources.schema_dir))}): "
+                f"[green]{result.seeded_schema_domains} domain(s)[/green]",
+                soft_wrap=True,
             )
         if sources.dbt_dir is not None:
             console.print(
-                f"  dbt ({sources.dbt_dir}): [green]{result.seeded_dbt_models} model(s)[/green]"
+                f"  dbt ({rich_escape(str(sources.dbt_dir))}): "
+                f"[green]{result.seeded_dbt_models} model(s)[/green]",
+                soft_wrap=True,
             )
         if sources.sqlmesh_dir is not None:
             console.print(
-                f"  SQLMesh ({sources.sqlmesh_dir}): [green]{result.seeded_sqlmesh_models} model(s)[/green]"
+                f"  SQLMesh ({rich_escape(str(sources.sqlmesh_dir))}): "
+                f"[green]{result.seeded_sqlmesh_models} model(s)[/green]",
+                soft_wrap=True,
             )
     elif result.seeding_skipped_existing:
         console.print(
@@ -208,11 +224,11 @@ def init(
     )
     seed_flags: list[str] = []
     if schema_dir:
-        seed_flags.append(f"--schema-dir {schema_dir}")
+        seed_flags.append(f"--schema-dir {shlex.quote(str(schema_dir))}")
     if dbt_dir:
-        seed_flags.append(f"--dbt-dir {dbt_dir}")
+        seed_flags.append(f"--dbt-dir {shlex.quote(str(dbt_dir))}")
     if sqlmesh_dir:
-        seed_flags.append(f"--sqlmesh-dir {sqlmesh_dir}")
+        seed_flags.append(f"--sqlmesh-dir {shlex.quote(str(sqlmesh_dir))}")
     seed_flags_str = (" " + " ".join(seed_flags)) if seed_flags else ""
 
     console.print("\n[bold]Next steps:[/bold]")
@@ -221,6 +237,7 @@ def init(
             "  1. Seed your knowledge catalog:\n"
             f"     sqlkeeper {cfg_prefix}knowledge seed{seed_flags_str or ' [--schema-dir ./schema] [--dbt-dir ./dbt] [--sqlmesh-dir ./sqlmesh/models]'}\n"
             f"     sqlkeeper {cfg_prefix}--dsn <DSN> knowledge seed --from-db --dry-run",
+            markup=False,
             soft_wrap=True,
         )
     else:
@@ -228,18 +245,21 @@ def init(
             "  1. Re-seed anytime after schema changes or validate offline:\n"
             f"     sqlkeeper {cfg_prefix}knowledge seed{seed_flags_str}\n"
             f"     sqlkeeper {cfg_prefix}knowledge validate --offline",
+            markup=False,
             soft_wrap=True,
         )
 
-    dialect_flag = f"--dialect {result.dialect} " if result.dialect else ""
+    dialect_flag = f"--dialect {shlex.quote(result.dialect)} " if result.dialect else ""
     console.print(
         f"  2. Check SQL offline against guardrails:\n"
         f'     sqlkeeper {cfg_prefix}{dialect_flag}check "SELECT 1" --json',
+        markup=False,
         soft_wrap=True,
     )
     console.print(
         "  3. Start the MCP server for your coding agent:\n"
         f"     sqlkeeper {cfg_prefix}serve",
+        markup=False,
         soft_wrap=True,
     )
 
