@@ -1278,19 +1278,19 @@ class _PiiAnalyzer:
                 matched_restricted_direct = True
             else:
                 # Primary generated expression names (direct SQL forms like `lower(email)`,
-                # `COALESCE(email, "name")`) ALWAYS take precedence over unrestricted explicit
-                # aliases so SQLite/DuckDB duplicate/merged column resolution cannot leak.
+                # `COALESCE(email, "name")`) take precedence over unrestricted explicit
+                # aliases ONLY on exact whitespace / quote-normalized matches (never
+                # collapsing distinct whitespace like `"lower( email)"` into `lower(email)`).
+                col_unquoted = _unquote_expr_name(col_lower)
                 for slot in summary.slots:
                     if slot.is_wildcard or not slot.primary_generated_names:
                         continue
                     if not (slot.direct_origins or slot.wildcard_origins):
                         continue
-                    prim_variants = {
-                        v
-                        for pgn in slot.primary_generated_names
-                        for v in _expr_name_variants(pgn)
+                    prim_unquoted = {
+                        _unquote_expr_name(pgn) for pgn in slot.primary_generated_names
                     }
-                    if any(v in prim_variants for v in col_variants):
+                    if col_unquoted in prim_unquoted:
                         origins.extend(slot.direct_origins)
                         if slot.wildcard_origins:
                             origins.extend(_wildcards_to_direct_origins(slot.wildcard_origins))
@@ -2183,33 +2183,58 @@ class _PiiAnalyzer:
             has_dup_names = len(left_names) != len(set(left_names))
             alias_cols = _explicit_alias_column_specs(expr.parent)
 
-            def _build_by_name_slots(*, allow_explicit_unaliased_merge: bool) -> tuple[list[_OutputSlot], bool]:
+            def _build_by_name_slots(
+                *,
+                allow_explicit_unaliased_merge: bool,
+                match_unquoted_exact: bool = False,
+            ) -> tuple[list[_OutputSlot], bool, dict[tuple[int, int], tuple[int, bool, int]]]:
+                """Build BY NAME output slots and track per-branch-slot merge metadata.
+
+                Returns ``(slots, taints_all, slot_trace)`` where ``slot_trace[(b_idx, s_idx)]``
+                records ``(target_ordinal, was_ambiguous_merge, ambiguous_merges_before)``.
+                """
                 by_explicit: dict[str, _OutputSlot] = {}
+                by_explicit_unquoted: dict[str, _OutputSlot] = {}
                 by_unaliased: dict[str, _OutputSlot] = {}
+                by_unaliased_unquoted: dict[str, _OutputSlot] = {}
                 built: list[_OutputSlot] = []
+                built_amb_before: list[int] = []
                 local_taints_all = False
+                slot_trace: dict[tuple[int, int], tuple[int, bool, int]] = {}
+                ambiguous_merges_so_far = 0
 
                 def _exact_unaliased_forms(s: _OutputSlot) -> list[str]:
-                    # Exact case-insensitive SQL forms WITHOUT removing whitespace inside
-                    # expressions (so `"lower( email)"` never matches `lower(email)`, while
-                    # `"lower(email)"` matches both `LOWER(email)` and `lower("email")`).
                     forms: list[str] = []
                     for item in s.primary_generated_names:
-                        # Skip compact/parenthesized variants that stripped spaces or wrapped outer parens
                         norm = item.lower()
                         if norm and norm not in forms:
                             forms.append(norm)
                     return forms
 
+                def _unquoted_unaliased_forms(s: _OutputSlot) -> list[str]:
+                    forms: list[str] = []
+                    for item in s.primary_generated_names:
+                        unq = _unquote_expr_name(item)
+                        if unq and unq not in forms:
+                            forms.append(unq)
+                    return forms
+
                 for b_idx, branch in enumerate(branches):
-                    for slot in branch.slots:
+                    for s_idx, slot in enumerate(branch.slots):
                         if slot.is_wildcard:
                             continue
                         existing: _OutputSlot | None = None
+                        was_ambiguous_merge = False
                         if slot.output_name:
                             existing = by_explicit.get(slot.output_name)
                             if existing is None and allow_explicit_unaliased_merge:
                                 existing = by_unaliased.get(slot.output_name)
+                                if existing is None and match_unquoted_exact:
+                                    existing = by_unaliased_unquoted.get(
+                                        _unquote_expr_name(slot.output_name)
+                                    )
+                                if existing is not None:
+                                    was_ambiguous_merge = True
                         elif slot.primary_generated_names:
                             un_forms = _exact_unaliased_forms(slot)
                             for form in un_forms:
@@ -2220,9 +2245,19 @@ class _PiiAnalyzer:
                                 for form in un_forms:
                                     existing = by_explicit.get(form)
                                     if existing is not None:
+                                        was_ambiguous_merge = True
                                         break
+                                if existing is None and match_unquoted_exact:
+                                    for uform in _unquoted_unaliased_forms(slot):
+                                        existing = by_explicit_unquoted.get(uform)
+                                        if existing is not None:
+                                            was_ambiguous_merge = True
+                                            break
 
+                        amb_before = ambiguous_merges_so_far
                         if existing is not None:
+                            if was_ambiguous_merge:
+                                ambiguous_merges_so_far += 1
                             existing.direct_origins = _dedup_origins(
                                 [*existing.direct_origins, *slot.direct_origins]
                             )
@@ -2245,8 +2280,18 @@ class _PiiAnalyzer:
                             existing.generated_names = tuple(merged_gen)
                             if slot.output_name:
                                 by_explicit.setdefault(slot.output_name, existing)
+                                by_explicit_unquoted.setdefault(
+                                    _unquote_expr_name(slot.output_name), existing
+                                )
                             for form in _exact_unaliased_forms(slot):
                                 by_unaliased.setdefault(form, existing)
+                            for uform in _unquoted_unaliased_forms(slot):
+                                by_unaliased_unquoted.setdefault(uform, existing)
+                            slot_trace[(b_idx, s_idx)] = (
+                                existing.ordinal,
+                                was_ambiguous_merge,
+                                amb_before,
+                            )
                         else:
                             exact = (
                                 (not any_wc)
@@ -2267,10 +2312,16 @@ class _PiiAnalyzer:
                                 primary_generated_names=slot.primary_generated_names,
                             )
                             built.append(new_slot)
+                            built_amb_before.append(amb_before)
                             if slot.output_name:
                                 by_explicit[slot.output_name] = new_slot
+                                by_explicit_unquoted.setdefault(
+                                    _unquote_expr_name(slot.output_name), new_slot
+                                )
                             for form in _exact_unaliased_forms(slot):
                                 by_unaliased.setdefault(form, new_slot)
+                            for uform in _unquoted_unaliased_forms(slot):
+                                by_unaliased_unquoted.setdefault(uform, new_slot)
                             if (
                                 (slot.direct_origins or slot.wildcard_origins)
                                 and not exact
@@ -2278,28 +2329,58 @@ class _PiiAnalyzer:
                                 and not slot.primary_generated_names
                             ):
                                 local_taints_all = True
-                return built, local_taints_all
+                            slot_trace[(b_idx, s_idx)] = (new_slot.ordinal, False, amb_before)
+                return built, local_taints_all, slot_trace, built_amb_before
 
-            slots, local_taints = _build_by_name_slots(allow_explicit_unaliased_merge=True)
-            # When positional column aliases `z(a, b)` are present and an explicit alias
-            # merged with an unaliased expression under BY NAME, DuckDB may either merge
-            # them or keep them as distinct columns (e.g. auto-quoting `"name"` in
-            # `COALESCE(email, "name")` so it does NOT merge with `AS "COALESCE(email, name)"`).
-            # Conservatively union restricted origins at every positional slot across both
-            # merged and unmerged layouts so neither `a` nor `b` can leak restricted data.
+            slots, local_taints, merged_trace, merged_amb_before = _build_by_name_slots(
+                allow_explicit_unaliased_merge=True,
+                match_unquoted_exact=True,
+            )
+            # When positional column aliases `z(a, b, ...)` are present and any explicit
+            # alias could ambiguously merge with an unaliased expression under BY NAME
+            # (e.g. `abs(id)` + `lower(name)` + `email`, or `"COALESCE(email, ""name"")"` +
+            # `COALESCE(email, name)`), DuckDB may merge any subset of those `K` pairs
+            # depending on keyword auto-quoting. Propagate each restricted slot's origins
+            # across its full feasible positional interval `[max_ord - amb_before, max_ord]`
+            # (plus its merged target ordinal range if it itself ambiguously merged) so
+            # every one of the `2^K` possible DuckDB layouts is covered soundly.
             if alias_cols:
-                unmerged_slots, unmerged_taints = _build_by_name_slots(
-                    allow_explicit_unaliased_merge=False
+                unmerged_slots, unmerged_taints, unmerged_trace, _ = _build_by_name_slots(
+                    allow_explicit_unaliased_merge=False,
+                    match_unquoted_exact=False,
                 )
                 if len(unmerged_slots) != len(slots):
-                    for idx, m_slot in enumerate(slots):
-                        if idx < len(unmerged_slots):
-                            unmerged_slots[idx].direct_origins = _dedup_origins(
-                                [*unmerged_slots[idx].direct_origins, *m_slot.direct_origins]
-                            )
-                            unmerged_slots[idx].wildcard_origins = _merge_wildcards(
-                                [*unmerged_slots[idx].wildcard_origins, *m_slot.wildcard_origins]
-                            )
+                    for b_idx, branch in enumerate(branches):
+                        for s_idx, src_slot in enumerate(branch.slots):
+                            if src_slot.is_wildcard:
+                                continue
+                            if not (src_slot.direct_origins or src_slot.wildcard_origins):
+                                continue
+                            m_info = merged_trace.get((b_idx, s_idx))
+                            u_info = unmerged_trace.get((b_idx, s_idx))
+                            if m_info is None or u_info is None:
+                                continue
+                            m_ord, was_amb_merge, amb_before = m_info
+                            u_ord, _, _ = u_info
+                            target_ords = set(range(max(0, u_ord - amb_before), u_ord + 1))
+                            if was_amb_merge and 0 <= m_ord < len(merged_amb_before):
+                                target_ords.update(
+                                    range(m_ord, m_ord + merged_amb_before[m_ord] + 1)
+                                )
+                            for t_ord in target_ords:
+                                if 0 <= t_ord < len(unmerged_slots):
+                                    unmerged_slots[t_ord].direct_origins = _dedup_origins(
+                                        [
+                                            *unmerged_slots[t_ord].direct_origins,
+                                            *src_slot.direct_origins,
+                                        ]
+                                    )
+                                    unmerged_slots[t_ord].wildcard_origins = _merge_wildcards(
+                                        [
+                                            *unmerged_slots[t_ord].wildcard_origins,
+                                            *src_slot.wildcard_origins,
+                                        ]
+                                    )
                     slots = unmerged_slots
                     local_taints = local_taints or unmerged_taints
             if local_taints:

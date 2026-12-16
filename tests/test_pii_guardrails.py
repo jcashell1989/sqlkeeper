@@ -3780,3 +3780,132 @@ class TestCodexRound7PiiFixes:
         chk_bad = check_query(sql_bad, cfg_pg)
         assert chk_bad.error is not None
         assert "Blocked by PII / restricted-column policy:" in chk_bad.error
+
+
+class TestCodexRound8PiiFixes:
+    """Regression tests for all 3 Codex round-8 review findings on PR #49."""
+
+    def test_r8_finding1_positional_alias_preserves_quoted_by_name_merge_restriction(self):
+        """z(a) on quoted-name DuckDB UNION BY NAME merge must block/redact/hash `a`."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql = (
+            "SELECT a FROM ("
+            '  SELECT id AS "COALESCE(email, ""name"")" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT COALESCE(email, name) FROM users"
+            ") z(a)"
+        )
+        a_block = analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb")
+        assert len(a_block.violations) == 1
+        assert a_block.violations[0].column == "email"
+
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["a"], [["42"], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [["[REDACTED]"], ["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["a"], [["42"], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r8_finding2_mixed_by_name_column_merges_cover_intermediate_positional_slots(self):
+        """Mixed BY NAME merges (e.g. abs(id) merges, lower(name) doesn't) cover all shifted ordinals."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql_d = (
+            "SELECT d FROM ("
+            '  SELECT id AS "abs(id)", id AS "lower(name)" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT abs(id), lower(name), email FROM users"
+            ") z(a, b, c, d)"
+        )
+        a_block = analyze_sql_pii(sql_d, pii_config=pii_block, dialect="duckdb")
+        assert len(a_block.violations) == 1
+        assert a_block.violations[0].column == "email"
+
+        a_red = analyze_sql_pii(sql_d, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["d"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+
+        a_hash = analyze_sql_pii(sql_d, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["d"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # Leading unrestricted columns `a` and `b` remain unrestricted
+        sql_ab = (
+            "SELECT a, b FROM ("
+            '  SELECT id AS "abs(id)", id AS "lower(name)" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT abs(id), lower(name), email FROM users"
+            ") z(a, b, c, d)"
+        )
+        assert analyze_sql_pii(sql_ab, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r8_finding3_distinct_whitespace_public_alias_not_falsely_blocked(self):
+        """Distinct public alias `"lower( email)"` must not be conflated with `lower(email)`."""
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+
+        sql_pub = (
+            'SELECT "lower( email)" FROM ('
+            '  SELECT id AS "lower( email)" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT lower(email) FROM users"
+            ") z"
+        )
+        a_pub = analyze_sql_pii(sql_pub, pii_config=pii_block, dialect="duckdb")
+        assert a_pub.violations == []
+
+        a_pub_red = analyze_sql_pii(sql_pub, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, red_cols = apply_redaction(
+            ["lower( email)"], [[42], [None]], None, a_pub_red, pii_redact
+        )
+        assert red_rows == [[42], [None]]
+        assert red_cols == []
+
+        # Control: selecting the actual restricted `lower(email)` column IS still blocked
+        sql_res = (
+            'SELECT "lower(email)" FROM ('
+            '  SELECT id AS "lower( email)" FROM users '
+            "  UNION ALL BY NAME "
+            "  SELECT lower(email) FROM users"
+            ") z"
+        )
+        assert len(analyze_sql_pii(sql_res, pii_config=pii_block, dialect="duckdb").violations) == 1
