@@ -883,7 +883,7 @@ _SQL_COMP_OP_RE = re.compile(
     r"!=|<>|<=|>=|!~~\*|!~~|~~~|~~\*|~~|=|<|>|\b(?:i?like|glob)\b",
     re.IGNORECASE,
 )
-_SQL_ARITH_OP_RE = re.compile(r"\|\||\*\*|[+\-/*%]")
+_SQL_ARITH_OP_RE = re.compile(r"\|\||\*\*|[+\-/*%^]")
 _POW_CALL_RE = re.compile(r"\b(?:pow|power)\s*\(", re.IGNORECASE)
 _SIMPLE_CASE_ANYWHERE_RE = re.compile(r"\bcase\s+(?!when\b)", re.IGNORECASE)
 _ANY_CASE_ANYWHERE_RE = re.compile(r"\bcase\b", re.IGNORECASE)
@@ -1364,32 +1364,31 @@ def _expr_alias_could_match(alias_key: str, expr_sql: str) -> bool:
         if not is_bounded_case:
             return False
 
-    if (
-        not is_bounded_case
-        and not alias_has_not
-        and not expr_has_not
-        and alias_comp_ops
-        and expr_comp_ops
-        and alias_comp_ops != expr_comp_ops
-    ):
-        return False
+    if not is_bounded_case and alias_comp_ops and expr_comp_ops:
+        if alias_has_not == expr_has_not:
+            if alias_comp_ops != expr_comp_ops:
+                return False
+        elif alias_comp_ops == expr_comp_ops:
+            # Opposite `NOT` polarity with identical comparison operators (e.g. `name NOT ILIKE 's%'`
+            # vs `("name" ~~* 's%')`) cannot be the same expression.
+            return False
 
     pow_bridge = False
     if alias_arith_ops != expr_arith_ops:
         if is_bounded_case and frozenset(alias_arith_ops) == frozenset(expr_arith_ops):
             pass
         else:
-            alias_no_pow = tuple(op for op in alias_arith_ops if op != "**")
-            expr_no_pow = tuple(op for op in expr_arith_ops if op != "**")
+            alias_no_pow = tuple(op for op in alias_arith_ops if op not in ("**", "^"))
+            expr_no_pow = tuple(op for op in expr_arith_ops if op not in ("**", "^"))
             pow_bridge = (alias_no_pow == expr_no_pow) and (
-                ("**" in alias_arith_ops and bool(_POW_CALL_RE.search(expr_sql)))
-                or ("**" in expr_arith_ops and bool(_POW_CALL_RE.search(alias_key)))
+                (any(op in ("**", "^") for op in alias_arith_ops) and bool(_POW_CALL_RE.search(expr_sql)))
+                or (any(op in ("**", "^") for op in expr_arith_ops) and bool(_POW_CALL_RE.search(alias_key)))
             )
             if not pow_bridge:
                 return False
 
     # Compare non-keyword function call names (catching e.g. `abs(id) + 1` vs `ceiling(id) + 1`)
-    # while tolerating DuckDB operator<->function rewrites (`**` <-> `power`, `LIKE ... ESCAPE` <-> `like_escape`).
+    # while tolerating DuckDB operator<->function rewrites (`**`/`^` <-> `power`, `LIKE ... ESCAPE` <-> `like_escape`).
     cmp_alias_funcs = alias_funcs
     cmp_expr_funcs = expr_funcs
     if pow_bridge:
@@ -1832,10 +1831,46 @@ def _canonicalize_duckdb_ast(
                     expressions=trim_args,
                 )
             return exp.Dot(this=exp.Identifier(this="main"), expression=trim_fn)
+        if isinstance(cur, exp.Escape) and cur.this is not None and cur.expression is not None:
+            inner_like = cur.this
+            while isinstance(inner_like, exp.Paren) and inner_like.this is not None:
+                inner_like = inner_like.this
+            if isinstance(inner_like, (exp.Like, exp.ILike)):
+                esc_fn_name = "ilike_escape" if isinstance(inner_like, exp.ILike) else "like_escape"
+                return exp.Dot(
+                    this=exp.Identifier(this="main"),
+                    expression=exp.Anonymous(
+                        this=esc_fn_name,
+                        expressions=[inner_like.this, inner_like.expression, cur.expression],
+                    ),
+                )
+        if isinstance(cur, exp.SimilarTo) and cur.this is not None and cur.expression is not None:
+            return exp.Anonymous(
+                this="regexp_full_match",
+                expressions=[cur.this, cur.expression],
+            )
+        if isinstance(cur, exp.Array):
+            return exp.Dot(
+                this=exp.Identifier(this="main"),
+                expression=exp.Anonymous(this="list_value", expressions=list(cur.expressions)),
+            )
         if isinstance(cur, exp.Not) and cur.this is not None:
             inner = cur.this
             while isinstance(inner, exp.Paren) and inner.this is not None:
                 inner = inner.this
+            if (
+                isinstance(inner, exp.Dot)
+                and isinstance(inner.expression, exp.Anonymous)
+                and inner.expression.name in ("like_escape", "ilike_escape")
+            ):
+                neg_fn = f"not_{inner.expression.name}"
+                return exp.Dot(
+                    this=inner.this,
+                    expression=exp.Anonymous(
+                        this=neg_fn,
+                        expressions=list(inner.expression.expressions),
+                    ),
+                )
             inv_cls = _DUCKDB_NOT_COMPARISON_MAP.get(type(inner))
             if inv_cls is not None:
                 return exp.Paren(this=inv_cls(this=inner.this, expression=inner.expression))
@@ -1952,15 +1987,34 @@ _SKIP_SOURCE_FUNC_RESTORE_TYPES = (
 def _restore_source_func_names(node: exp.Expression, source_sql: str | None) -> exp.Expression:
     """Return an AST copy with SQLGlot-canonicalized function spellings restored from ``source_sql``.
 
-    For example, preserves ``ceiling(id)`` vs ``ceil(id)``, ``char_length(name)`` vs ``len(name)``,
-    ``substr(...)`` vs ``substring(...)``, and ``log10(id)`` vs ``log(10, id)`` so DuckDB
-    ``UNION BY NAME`` distinguishes distinct source spellings instead of conflating them.
+    Rewrites bottom-up so nested calls (e.g. ``ceiling(ceiling(id))`` vs ``ceiling(ceil(id))``)
+    and quoted function identifiers (e.g. ``"ceiling"(id)``, ``"len"(name)``) preserve their
+    exact DuckDB spellings.
     """
     if not source_sql:
         return node
     sql_len = len(source_sql)
 
-    def _rewrite_fn(cur: exp.Expression) -> exp.Expression:
+    def _rewrite_bottom_up(cur: exp.Expression) -> exp.Expression:
+        for arg_key, arg_val in list(cur.args.items()):
+            if isinstance(arg_val, exp.Expression):
+                new_child = _rewrite_bottom_up(arg_val)
+                if new_child is not arg_val:
+                    cur.set(arg_key, new_child)
+            elif isinstance(arg_val, list):
+                new_list = []
+                changed = False
+                for item in arg_val:
+                    if isinstance(item, exp.Expression):
+                        new_item = _rewrite_bottom_up(item)
+                        if new_item is not item:
+                            changed = True
+                        new_list.append(new_item)
+                    else:
+                        new_list.append(item)
+                if changed:
+                    cur.set(arg_key, new_list)
+
         meta = cur.meta or {}
         start = meta.get("start")
         end = meta.get("end")
@@ -1973,7 +2027,11 @@ def _restore_source_func_names(node: exp.Expression, source_sql: str | None) -> 
             or end >= sql_len
         ):
             return cur
-        orig_name = source_sql[start : end + 1]
+        raw_name = source_sql[start : end + 1]
+        if len(raw_name) >= 2 and raw_name[0] == raw_name[-1] and raw_name[0] in ('"', "`"):
+            orig_name = raw_name[1:-1]
+        else:
+            orig_name = raw_name
         if not _PLAIN_SQL_IDENT_RE.match(orig_name):
             return cur
         if not source_sql[end + 1 :].lstrip().startswith("("):
@@ -1998,7 +2056,7 @@ def _restore_source_func_names(node: exp.Expression, source_sql: str | None) -> 
             return exp.Anonymous(this=orig_name, expressions=list(cur.iter_expressions()))
         return cur
 
-    return node.copy().transform(_rewrite_fn, copy=False)
+    return _rewrite_bottom_up(node.copy())
 
 
 def _unaliased_expr_name_groups(

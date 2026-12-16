@@ -6560,3 +6560,167 @@ class TestCodexRound25PiiFixes:
         a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
         hash_rows, _, _ = apply_redaction(["b"], [[None], [4]], None, a_hash, pii_hash)
         assert hash_rows == [[None], [4]]
+
+
+class TestCodexRound26PiiFixes:
+    """Regression tests for Codex round-26 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r26_finding1_operator_to_function_rewrites_in_by_name(self):
+        """DuckDB `ILIKE/LIKE ESCAPE`, `NOT` variants, `SIMILAR TO`, `^`, and `[id]` align in BY NAME."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "main.ilike_escape(""name"", \'s%\', \'#\')" '
+                "  UNION ALL BY NAME "
+                "  SELECT name ILIKE 's%' ESCAPE '#', email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "main.not_ilike_escape(""name"", \'s%\', \'#\')" '
+                "  UNION ALL BY NAME "
+                "  SELECT name NOT ILIKE 's%' ESCAPE '#', email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "main.not_like_escape(""name"", \'s%\', \'#\')" '
+                "  UNION ALL BY NAME "
+                "  SELECT name NOT LIKE 's%' ESCAPE '#', email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "regexp_full_match(""name"", \'s%\')" '
+                "  UNION ALL BY NAME "
+                "  SELECT name SIMILAR TO 's%', email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "(id ^ 2)" '
+                "  UNION ALL BY NAME "
+                "  SELECT id ^ 2, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                '  SELECT NULL AS "main.list_value(id)" '
+                "  UNION ALL BY NAME "
+                "  SELECT [id], email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r26_finding2_quoted_function_names_align_with_unquoted_in_by_name(self):
+        """`\"ceiling\"(id)`, `\"len\"(name)`, and `\"char_length\"(name)` align with unquoted calls."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                "  SELECT ceiling(id) FROM users "
+                "  UNION ALL BY NAME "
+                '  SELECT "ceiling"(id), email FROM users'
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT len(name) FROM users "
+                "  UNION ALL BY NAME "
+                '  SELECT "len"(name), email FROM users'
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT char_length(name) FROM users "
+                "  UNION ALL BY NAME "
+                '  SELECT "char_length"(name), email FROM users'
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r26_finding3_nested_function_spellings_stay_distinct_in_by_name(self):
+        """`ceiling(ceil(id))` and `ceiling(ceiling(id))` stay distinct (email in `c`, safe `b`)."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql_c = (
+            "SELECT c FROM ("
+            "  SELECT ceiling(ceil(id)) FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT ceiling(ceiling(id)), email FROM users"
+            ") z(a, b, c)"
+        )
+        assert len(analyze_sql_pii(sql_c, pii_config=pii_block, dialect="duckdb").violations) == 1
+        a_red = analyze_sql_pii(sql_c, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+        assert red_rows == [[None], ["[REDACTED]"]]
+        a_hash = analyze_sql_pii(sql_c, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+        assert "canary" not in str(hash_rows)
+        assert str(hash_rows[1][0]).startswith("sha256:")
+
+        sql_b = (
+            "SELECT b FROM ("
+            "  SELECT ceiling(ceil(id)) FROM users "
+            "  UNION ALL BY NAME "
+            "  SELECT ceiling(ceiling(id)), email FROM users"
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql_b, pii_config=pii_block, dialect="duckdb").violations == []
+
+    def test_r26_finding4_reverse_ilike_control_stays_unrestricted(self):
+        """`name NOT ILIKE 's%'` does not falsely match positive `(\"name\" ~~* 's%')`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        sql = (
+            "SELECT b FROM ("
+            '  SELECT NULL AS "(""name"" ~~* \'s%\')" '
+            "  UNION ALL BY NAME "
+            "  SELECT name NOT ILIKE 's%', email FROM users"
+            ") z(a, b)"
+        )
+        assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [[None], [False]], None, a_red, pii_redact)
+        assert red_rows == [[None], [False]]
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [[None], [False]], None, a_hash, pii_hash)
+        assert hash_rows == [[None], [False]]
