@@ -367,22 +367,56 @@ class Config:
             self.knowledge_dir = os.path.join(self.repo_root, DEFAULT_KNOWLEDGE_DIRNAME)
 
 
+def _load_yaml_dict(path: Path) -> dict[str, Any]:
+    """Load a YAML mapping from ``path`` without leaking source snippets on parse errors."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+        loaded = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+        problem = getattr(exc, "problem", None) or type(exc).__name__
+        raise ValueError(f"Invalid YAML in {path}{loc}: {problem}") from None
+    except OSError as exc:
+        raise ValueError(f"Cannot read config file {path}: {exc}") from exc
+
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise TypeError(f"Invalid config file {path}: top-level YAML value must be a mapping.")
+    return loaded
+
+
 def load_config(config_path: str | None = None) -> Config:
     """Load config from YAML file, env vars, or defaults."""
     data: dict[str, Any] = {}
+    resolved_config_file: Path | None = None
 
     if config_path is not None:
-        if os.path.exists(config_path):
-            with open(config_path) as f:
-                data = yaml.safe_load(f) or {}
+        candidate = Path(config_path).expanduser().resolve()
+        if candidate.exists():
+            data = _load_yaml_dict(candidate)
+            resolved_config_file = candidate
+        data.setdefault("repo_root", str(candidate.parent))
     else:
-        default_path = os.path.join(_find_repo_root(), CONFIG_FILENAME)
-        if os.path.exists(default_path):
-            with open(default_path) as f:
-                data = yaml.safe_load(f) or {}
+        default_path = _find_repo_root() / CONFIG_FILENAME
+        if default_path.exists():
+            resolved_config_file = default_path.resolve()
+            data = _load_yaml_dict(resolved_config_file)
+            data.setdefault("repo_root", str(resolved_config_file.parent))
 
-    if not isinstance(data, dict):
-        data = {}
+    # Resolve relative knowledge_dir from YAML against the config file's directory
+    # so running commands from subdirectories or via --config stays consistent.
+    if (
+        resolved_config_file is not None
+        and isinstance(data.get("knowledge_dir"), str)
+        and data["knowledge_dir"].strip()
+    ):
+        yaml_kdir = Path(data["knowledge_dir"].strip()).expanduser()
+        if not yaml_kdir.is_absolute():
+            data["knowledge_dir"] = str((resolved_config_file.parent / yaml_kdir).resolve())
+        else:
+            data["knowledge_dir"] = str(yaml_kdir.resolve())
 
     # Normalize optional top-level mcp_proxy alias into backend
     backend_data: dict[str, Any] = {}

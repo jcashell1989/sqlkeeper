@@ -16,7 +16,7 @@ import yaml
 from loguru import logger
 from sqlglot import exp
 
-from sqlkeeper.knowledge.store import _sanitize_domain
+from sqlkeeper.knowledge.store import _ensure_within, _sanitize_domain
 from sqlkeeper.validator import extract_tables, format_table_expr, is_system_table
 
 if TYPE_CHECKING:
@@ -700,8 +700,14 @@ def _parse_dbt_yaml(
     """Parse a dbt schema YAML file (models: / sources:) into (domain, model_dict) pairs."""
     try:
         data = yaml.safe_load(yml_file.read_text())
-    except (yaml.YAMLError, OSError) as exc:
-        logger.warning("Failed to parse dbt YAML {}: {}", yml_file, exc)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+        problem = getattr(exc, "problem", None) or type(exc).__name__
+        logger.warning("Failed to parse dbt YAML {}{}: {}", yml_file, loc, problem)
+        return []
+    except OSError as exc:
+        logger.warning("Failed to read dbt YAML {}: {}", yml_file, exc)
         return []
 
     if not isinstance(data, dict):
@@ -899,6 +905,9 @@ def _upsert_domain_catalog(
 ) -> Path:
     """Create or idempotently update ``domains/<domain>.md`` without duplicate sections."""
     filepath = knowledge_path / f"{domain}.md"
+    if filepath.is_symlink():
+        raise ValueError(f"Refusing to write domain catalog through symlink: {filepath}")
+    _ensure_within(filepath, knowledge_path)
     start_marker = _SECTION_START_TMPL.format(name=section_name)
     end_marker = _SECTION_END_TMPL.format(name=section_name)
     wrapped_section = f"{start_marker}\n{section_markdown.strip()}\n{end_marker}"
@@ -920,7 +929,8 @@ def _upsert_domain_catalog(
     )
     for tbl, cols in columns_by_table.items():
         if cols:
-            merged_cols[tbl] = list(dict.fromkeys(cols))
+            existing_tbl_cols = _as_list(merged_cols.get(tbl))
+            merged_cols[tbl] = list(dict.fromkeys([*existing_tbl_cols, *cols]))
 
     existing_rules = existing_fm.get("table_rules")
     merged_rules: dict[str, dict[str, list[str]]] = {}

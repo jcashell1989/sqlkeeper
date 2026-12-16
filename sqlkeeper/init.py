@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import parse_qsl, urlsplit
 
+import sqlglot
 import yaml
+from sqlalchemy.engine.url import make_url
+from sqlalchemy.exc import ArgumentError
 
 from sqlkeeper.config import (
     CONFIG_FILENAME,
@@ -35,8 +38,27 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "api_key",
         "apikey",
         "private_key",
+        "client_secret",
+        "credentials",
+        "odbc_connect",
+        "connection_string",
+        "conn_str",
     }
 )
+_SENSITIVE_KEY_MARKERS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "private_key",
+    "credential",
+)
+_EMBEDDED_CRED_RE = re.compile(
+    r"(?i)(?:^|[;&\s])(?:pwd|password|passwd|secret|token|apikey|api_key)\s*="
+)
+_BAD_HOST_CHARS = frozenset("@#?/ \t\r\n")
 
 
 @dataclass
@@ -69,6 +91,7 @@ class InitResult:
     seeded_dbt_models: int = 0
     seeded_sqlmesh_models: int = 0
     seeding_ran: bool = False
+    seeding_skipped_existing: bool = False
 
 
 def resolve_init_root(path: str | Path | None = None, *, cwd: Path | None = None) -> Path:
@@ -93,51 +116,118 @@ def resolve_init_root(path: str | Path | None = None, *, cwd: Path | None = None
     return start
 
 
+def validate_dialect(dialect: str) -> str:
+    """Validate and normalize a sqlglot dialect name."""
+    cleaned = dialect.strip().lower()
+    if not cleaned:
+        return ""
+    try:
+        sqlglot.Dialect.get_or_raise(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unknown SQL dialect '{dialect}'. "
+            "Examples: postgres, sqlite, duckdb, trino, snowflake, bigquery, mysql, tsql."
+        ) from exc
+    return cleaned
+
+
+def _is_sensitive_query_entry(key: str, value: str) -> bool:
+    key_lower = key.lower()
+    if key_lower in _SENSITIVE_QUERY_KEYS:
+        return True
+    if any(marker in key_lower for marker in _SENSITIVE_KEY_MARKERS):
+        return True
+    return bool(_EMBEDDED_CRED_RE.search(value))
+
+
 def sanitize_dsn_for_config(dsn: str) -> tuple[str, bool]:
     """Strip inline credentials from a DSN before writing to ``sqlkeeper.yaml``.
 
-    Replaces literal passwords and sensitive query parameters with ``${...}``
-    environment variable placeholders. Returns ``(sanitized_dsn, redacted)``.
+    Uses SQLAlchemy's URL parser so passwords containing ``#``, ``?``, or ``/``
+    and encoded ``odbc_connect`` query parameters are detected accurately.
+    Rejects non-URL or ambiguously formatted DSNs that cannot be safely
+    sanitized. Returns ``(sanitized_dsn, redacted)``.
     """
     cleaned = dsn.strip()
-    if not cleaned or "://" not in cleaned:
-        return cleaned, False
+    if not cleaned:
+        return "", False
 
-    parsed = urlsplit(cleaned)
+    try:
+        url = make_url(cleaned)
+    except ArgumentError as exc:
+        raise ValueError(
+            "Cannot safely sanitize DSN: expected a valid SQLAlchemy URL "
+            "(e.g. postgresql+psycopg://user:${PG_PASSWORD}@host:5432/db or sqlite:///app.db). "
+            "Pass credentials via environment variables instead."
+        ) from exc
+
+    if url.host and any(ch in _BAD_HOST_CHARS for ch in url.host):
+        raise ValueError(
+            "Cannot safely sanitize DSN: host contains ambiguous delimiter characters "
+            "(such as an unescaped '@' or '#' in credentials). URL-encode special characters "
+            "or use a ${ENV_VAR} placeholder."
+        )
+
+    sentinels: dict[str, str] = {}
+    counter = 0
+
+    def _make_sentinel(placeholder: str) -> str:
+        nonlocal counter
+        while True:
+            token = f"SQLKEEPERENVPH{counter}Z"
+            counter += 1
+            if token not in cleaned and token not in sentinels:
+                sentinels[token] = placeholder
+                return token
+
     redacted = False
 
-    netloc = parsed.netloc
-    if "@" in netloc:
-        userinfo, hostinfo = netloc.rsplit("@", 1)
-        if ":" in userinfo:
-            user, raw_password = userinfo.split(":", 1)
-            if raw_password and not _ENV_PLACEHOLDER_RE.match(raw_password):
-                userinfo = f"{user}:${{SQLKEEPER_DB_PASSWORD}}"
-                redacted = True
-            netloc = f"{userinfo}@{hostinfo}"
+    new_username = url.username
+    if isinstance(new_username, str) and _ENV_PLACEHOLDER_RE.match(new_username):
+        new_username = _make_sentinel(new_username)
 
-    query = parsed.query
-    if query:
-        new_pairs: list[str] = []
-        for raw_key, raw_val in parse_qsl(query, keep_blank_values=True):
-            key_lower = raw_key.lower()
-            is_sensitive = key_lower in _SENSITIVE_QUERY_KEYS or any(
-                marker in key_lower for marker in ("password", "secret", "token")
-            )
-            if is_sensitive and raw_val and not _ENV_PLACEHOLDER_RE.match(raw_val):
-                env_suffix = re.sub(r"[^A-Za-z0-9]+", "_", raw_key).strip("_").upper() or "SECRET"
-                new_pairs.append(f"{raw_key}=${{SQLKEEPER_DB_{env_suffix}}}")
-                redacted = True
-            else:
-                new_pairs.append(f"{raw_key}={raw_val}" if raw_val != "" else raw_key)
-        query = "&".join(new_pairs)
+    new_password = url.password
+    if new_password is not None:
+        if _ENV_PLACEHOLDER_RE.match(new_password):
+            new_password = _make_sentinel(new_password)
+        else:
+            new_password = _make_sentinel("${SQLKEEPER_DB_PASSWORD}")
+            redacted = True
 
-    rebuilt = f"{parsed.scheme}://{netloc}{parsed.path}"
-    if query:
-        rebuilt = f"{rebuilt}?{query}"
-    if parsed.fragment:
-        rebuilt = f"{rebuilt}#{parsed.fragment}"
-    return rebuilt, redacted
+    new_query: dict[str, str | tuple[str, ...]] = {}
+    for raw_key, raw_val in url.query.items():
+        env_suffix = re.sub(r"[^A-Za-z0-9]+", "_", raw_key).strip("_").upper() or "SECRET"
+        placeholder = f"${{SQLKEEPER_DB_{env_suffix}}}"
+
+        def _sanitize_val(val: str, *, _key: str = raw_key, _ph: str = placeholder) -> str:
+            nonlocal redacted
+            if _ENV_PLACEHOLDER_RE.match(val):
+                return _make_sentinel(val)
+            if val and _is_sensitive_query_entry(_key, val):
+                redacted = True
+                return _make_sentinel(_ph)
+            return val
+
+        if isinstance(raw_val, tuple):
+            new_query[raw_key] = tuple(_sanitize_val(v) for v in raw_val)
+        else:
+            new_query[raw_key] = _sanitize_val(raw_val)
+
+    updated = url.set(username=new_username, password=new_password, query=new_query)
+    rendered = updated.render_as_string(hide_password=False)
+    for token, placeholder in sentinels.items():
+        rendered = rendered.replace(token, placeholder)
+
+    # Verify the rendered DSN still parses cleanly as a SQLAlchemy URL
+    try:
+        make_url(rendered)
+    except ArgumentError as exc:
+        raise ValueError(
+            "Sanitized DSN could not be reconstructed as a valid URL; "
+            "configure the connection with environment variables instead."
+        ) from exc
+
+    return rendered, redacted
 
 
 def _has_files(directory: Path, pattern: str) -> bool:
@@ -249,6 +339,21 @@ def render_config_yaml(
     return "\n".join(lines)
 
 
+def _write_new_file_exclusively(path: Path, content: str) -> None:
+    """Create ``path`` exclusively without following symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    except Exception:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def init_project(
     path: str | Path | None = None,
     *,
@@ -258,7 +363,7 @@ def init_project(
     schema_dir: str | Path | None = None,
     dbt_dir: str | Path | None = None,
     sqlmesh_dir: str | Path | None = None,
-    seed: bool = True,
+    seed: bool | None = None,
 ) -> InitResult:
     """Scaffold ``sqlkeeper.yaml`` and ``.sqlkeeper/`` idempotently in a project root.
 
@@ -266,60 +371,75 @@ def init_project(
     repeat runs, strips inline credentials from DSNs before writing config, and
     reuses the existing DDL/dbt/SQLMesh seeders when local sources are present.
     """
-    if path is None and config_path is not None:
-        target_config = Path(config_path).expanduser().resolve()
+    if path is not None and config_path is not None:
+        raise ValueError(
+            "Cannot specify both --config and PATH with `sqlkeeper init`; pass one or the other."
+        )
+
+    if config_path is not None:
+        target_config = Path(config_path).expanduser()
+        if target_config.is_symlink():
+            raise ValueError(f"Refusing to follow symlink for config path: {target_config}")
+        target_config = target_config.resolve()
         project_root = target_config.parent
     else:
         project_root = resolve_init_root(path)
         target_config = project_root / CONFIG_FILENAME
+        if target_config.is_symlink():
+            raise ValueError(f"Refusing to follow symlink for config path: {target_config}")
 
     if project_root.exists() and not project_root.is_dir():
         raise ValueError(f"Target path is not a directory: {project_root}")
-    project_root.mkdir(parents=True, exist_ok=True)
 
+    # Validate inputs before creating or writing any files on disk
     sanitized_dsn, credentials_redacted = sanitize_dsn_for_config(dsn) if dsn else ("", False)
-    resolved_dialect = dialect.strip().lower() if dialect else ""
+    resolved_dialect = validate_dialect(dialect) if dialect else ""
     if not resolved_dialect and sanitized_dsn:
-        resolved_dialect = infer_dialect_from_dsn(sanitized_dsn)
+        inferred = infer_dialect_from_dsn(sanitized_dsn)
+        resolved_dialect = validate_dialect(inferred) if inferred else ""
 
-    config_created = False
-    if not target_config.exists():
-        target_config.parent.mkdir(parents=True, exist_ok=True)
-        target_config.write_text(
-            render_config_yaml(dialect=resolved_dialect, dsn=sanitized_dsn)
-        )
-        config_created = True
-
-    # Load effective config (respects preserved sqlkeeper.yaml when already present)
-    effective_cfg = load_config(str(target_config))
-    raw_cfg: dict = {}
-    try:
-        loaded = yaml.safe_load(target_config.read_text())
-        if isinstance(loaded, dict):
-            raw_cfg = loaded
-    except yaml.YAMLError:
-        raw_cfg = {}
-
-    configured_kdir = raw_cfg.get("knowledge_dir")
-    if isinstance(configured_kdir, str) and configured_kdir.strip():
-        kdir_path = Path(configured_kdir.strip()).expanduser()
-        if not kdir_path.is_absolute():
-            kdir_path = (project_root / kdir_path).resolve()
-        else:
-            kdir_path = kdir_path.resolve()
-    else:
-        kdir_path = (project_root / DEFAULT_KNOWLEDGE_DIRNAME).resolve()
-
-    knowledge_dir_created = not kdir_path.exists()
-    KnowledgeStore(str(kdir_path))
-
-    effective_dialect = resolved_dialect or effective_cfg.dialect or ""
+    # Validate explicit source paths before writing anything
     sources = detect_local_sources(
         project_root,
         schema_dir=schema_dir,
         dbt_dir=dbt_dir,
         sqlmesh_dir=sqlmesh_dir,
     )
+
+    project_root.mkdir(parents=True, exist_ok=True)
+
+    config_created = False
+    if target_config.exists():
+        if target_config.is_dir():
+            raise ValueError(f"Config path is a directory, not a file: {target_config}")
+    else:
+        target_config.parent.mkdir(parents=True, exist_ok=True)
+        _write_new_file_exclusively(
+            target_config,
+            render_config_yaml(dialect=resolved_dialect, dsn=sanitized_dsn),
+        )
+        config_created = True
+
+    # Share config/path resolution and env precedence with all other commands
+    effective_cfg = load_config(str(target_config))
+    kdir_raw = Path(effective_cfg.knowledge_dir).expanduser()
+    if kdir_raw.is_symlink():
+        raise ValueError(f"Refusing to initialize through symlinked knowledge_dir: {kdir_raw}")
+    kdir_path = kdir_raw.resolve()
+    if (kdir_path / "domains").is_symlink():
+        raise ValueError(
+            f"Refusing to initialize through symlinked domains directory: {kdir_path / 'domains'}"
+        )
+
+    knowledge_dir_created = not kdir_path.exists()
+    has_existing_knowledge = (kdir_path / "domains").is_dir() and any(
+        (kdir_path / "domains").rglob("*.md")
+    )
+    KnowledgeStore(str(kdir_path))
+
+    effective_dialect = resolved_dialect or effective_cfg.dialect or ""
+    if effective_dialect:
+        effective_dialect = validate_dialect(effective_dialect)
 
     result = InitResult(
         project_root=project_root,
@@ -333,7 +453,19 @@ def init_project(
         detected_sources=sources,
     )
 
-    if seed and sources.any_found:
+    explicit_sources = any(x is not None for x in (schema_dir, dbt_dir, sqlmesh_dir))
+    should_seed = False
+    if sources.any_found:
+        if seed is True:
+            should_seed = True
+        elif seed is False:
+            should_seed = False
+        elif not has_existing_knowledge or explicit_sources:
+            should_seed = True
+        else:
+            result.seeding_skipped_existing = True
+
+    if should_seed:
         result.seeding_ran = True
         seed_dialect = effective_dialect or None
         if sources.schema_dir is not None:

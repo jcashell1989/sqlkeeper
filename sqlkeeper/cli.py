@@ -59,8 +59,20 @@ def _apply_cli_overrides(
 def cli(ctx, config_path, dialect, dsn, prompt_password):
     """sqlkeeper — Git-backed tribal knowledge + SQL guardrail MCP server."""
     ctx.ensure_object(dict)
-    config = load_config(config_path)
-    config = _apply_cli_overrides(config, dialect=dialect, dsn=dsn)
+    ctx.obj["config_path"] = config_path
+    ctx.obj["cli_dialect"] = dialect
+    ctx.obj["cli_dsn"] = dsn
+
+    if ctx.invoked_subcommand == "init" and not prompt_password:
+        ctx.obj["config"] = None
+        return
+
+    try:
+        config = load_config(config_path)
+        config = _apply_cli_overrides(config, dialect=dialect, dsn=dsn)
+    except (ValueError, TypeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
     if prompt_password:
         if not config.trino_username:
             raise click.UsageError(
@@ -75,9 +87,6 @@ def cli(ctx, config_path, dialect, dsn, prompt_password):
             )
         config.trino_password = password
     ctx.obj["config"] = config
-    ctx.obj["config_path"] = config_path
-    ctx.obj["cli_dialect"] = dialect
-    ctx.obj["cli_dsn"] = dsn
 
 
 @cli.command()
@@ -111,8 +120,8 @@ def cli(ctx, config_path, dialect, dsn, prompt_password):
 )
 @click.option(
     "--seed/--no-seed",
-    default=True,
-    help="Automatically seed detected DDL, dbt, or SQLMesh sources (default: enabled)",
+    default=None,
+    help="Auto-seed detected sources on fresh init (default), force re-seeding (--seed), or skip (--no-seed)",
 )
 @click.pass_context
 def init(
@@ -143,13 +152,17 @@ def init(
             sqlmesh_dir=sqlmesh_dir,
             seed=seed,
         )
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         console.print(f"[red]Initialization failed:[/red] {exc}")
         raise SystemExit(1) from exc
 
     console.print(f"[bold]Initialized sqlkeeper in {result.project_root}[/bold]\n")
 
-    cfg_status = "[green]created[/green]" if result.config_created else "[dim]preserved (already exists)[/dim]"
+    cfg_status = (
+        "[green]created[/green]"
+        if result.config_created
+        else "[dim]preserved (already exists)[/dim]"
+    )
     kdir_status = (
         "[green]created[/green]"
         if result.knowledge_dir_created
@@ -179,35 +192,47 @@ def init(
             console.print(
                 f"  SQLMesh ({sources.sqlmesh_dir}): [green]{result.seeded_sqlmesh_models} model(s)[/green]"
             )
+    elif result.seeding_skipped_existing:
+        console.print(
+            "\n[dim]Existing knowledge preserved; pass --seed or run `sqlkeeper knowledge seed` to refresh catalogs.[/dim]"
+        )
     elif sources.any_found:
-        console.print("\n[dim]Detected local schema sources (skipped because --no-seed was set).[/dim]")
+        console.print(
+            "\n[dim]Detected local schema sources (skipped because --no-seed was set).[/dim]"
+        )
+
+    cfg_prefix = f"--config {result.config_path} " if config_path is not None else ""
+    seed_flags: list[str] = []
+    if schema_dir:
+        seed_flags.append(f"--schema-dir {schema_dir}")
+    if dbt_dir:
+        seed_flags.append(f"--dbt-dir {dbt_dir}")
+    if sqlmesh_dir:
+        seed_flags.append(f"--sqlmesh-dir {sqlmesh_dir}")
+    seed_flags_str = (" " + " ".join(seed_flags)) if seed_flags else ""
 
     console.print("\n[bold]Next steps:[/bold]")
     if not result.seeding_ran:
         console.print(
             "  1. Seed your knowledge catalog:\n"
-            "     sqlkeeper knowledge seed [--schema-dir ./schema] [--dbt-dir ./dbt] [--sqlmesh-dir ./sqlmesh/models]\n"
-            "     sqlkeeper --dsn <DSN> knowledge seed --from-db --dry-run"
+            f"     sqlkeeper {cfg_prefix}knowledge seed{seed_flags_str or ' [--schema-dir ./schema] [--dbt-dir ./dbt] [--sqlmesh-dir ./sqlmesh/models]'}\n"
+            f"     sqlkeeper {cfg_prefix}--dsn <DSN> knowledge seed --from-db --dry-run"
         )
-        step_check = 2
-        step_serve = 3
     else:
         console.print(
             "  1. Re-seed anytime after schema changes or validate offline:\n"
-            "     sqlkeeper knowledge seed\n"
-            "     sqlkeeper knowledge validate --offline"
+            f"     sqlkeeper {cfg_prefix}knowledge seed{seed_flags_str}\n"
+            f"     sqlkeeper {cfg_prefix}knowledge validate --offline"
         )
-        step_check = 2
-        step_serve = 3
 
     dialect_flag = f"--dialect {result.dialect} " if result.dialect else ""
     console.print(
-        f'  {step_check}. Check SQL offline against guardrails:\n'
-        f'     sqlkeeper {dialect_flag}check "SELECT 1" --json'
+        f"  2. Check SQL offline against guardrails:\n"
+        f'     sqlkeeper {cfg_prefix}{dialect_flag}check "SELECT 1" --json'
     )
     console.print(
-        f"  {step_serve}. Start the MCP server for your coding agent:\n"
-        "     sqlkeeper serve"
+        "  3. Start the MCP server for your coding agent:\n"
+        f"     sqlkeeper {cfg_prefix}serve"
     )
 
 
@@ -599,16 +624,14 @@ def knowledge_seed(
             console.print(f"\nKnowledge base: {config.knowledge_dir}")
             return
 
-    resolved_schema = schema_dir or str(repo_root / "schema")
-    resolved_sqlmesh = sqlmesh_dir or str(repo_root / "sqlmesh" / "models")
-    resolved_dbt = dbt_dir
-    if resolved_dbt is None:
-        for candidate in (repo_root / "dbt", repo_root):
-            if (candidate / "target" / "manifest.json").exists() or (
-                candidate / "dbt_project.yml"
-            ).exists():
-                resolved_dbt = str(candidate)
-                break
+    from sqlkeeper.init import detect_local_sources
+
+    detected = detect_local_sources(repo_root)
+    resolved_schema = schema_dir or str(detected.schema_dir or (repo_root / "schema"))
+    resolved_sqlmesh = sqlmesh_dir or str(
+        detected.sqlmesh_dir or (repo_root / "sqlmesh" / "models")
+    )
+    resolved_dbt = dbt_dir or (str(detected.dbt_dir) if detected.dbt_dir else None)
 
     console.print("[bold]Seeding knowledge base...[/bold]\n")
 
