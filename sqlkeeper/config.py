@@ -665,62 +665,49 @@ class _DuplicateYamlKeyError(ValueError):
 
 
 class _StrictSafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader that rejects duplicate keys within any mapping."""
+    """YAML SafeLoader that rejects duplicate keys across the raw YAML graph before flattening."""
 
+    def _validate_no_duplicate_keys(
+        self,
+        node: yaml.nodes.Node,
+        visited: set[int],
+    ) -> None:
+        node_id = id(node)
+        if node_id in visited:
+            return
+        visited.add(node_id)
 
-def _validate_mapping_node_no_duplicates(
-    loader: _StrictSafeLoader,
-    node: yaml.nodes.MappingNode,
-    *,
-    deep: bool = False,
-    visited: set[int] | None = None,
-) -> None:
-    """Reject duplicate keys within ``node`` and recursively within any ``<<`` merge sources."""
-    seen_nodes = visited if visited is not None else set()
-    node_id = id(node)
-    if node_id in seen_nodes:
-        return
-    seen_nodes.add(node_id)
+        if isinstance(node, yaml.nodes.MappingNode):
+            seen_keys: set[Any] = set()
+            seen_merge = False
+            for key_node, value_node in node.value:
+                self._validate_no_duplicate_keys(key_node, visited)
+                self._validate_no_duplicate_keys(value_node, visited)
+                if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
+                    if seen_merge:
+                        mark = getattr(key_node, "start_mark", None)
+                        loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+                        raise _DuplicateYamlKeyError(f"Duplicate YAML key{loc}")
+                    seen_merge = True
+                    continue
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    if key in seen_keys:
+                        mark = getattr(key_node, "start_mark", None)
+                        loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+                        raise _DuplicateYamlKeyError(f"Duplicate YAML key{loc}")
+                    seen_keys.add(key)
+                except TypeError:
+                    pass
+        elif isinstance(node, yaml.nodes.SequenceNode):
+            for item in node.value:
+                self._validate_no_duplicate_keys(item, visited)
 
-    seen_keys: set[Any] = set()
-    for key_node, value_node in node.value:
-        if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
-            if isinstance(value_node, yaml.nodes.MappingNode):
-                _validate_mapping_node_no_duplicates(
-                    loader, value_node, deep=deep, visited=seen_nodes
-                )
-            elif isinstance(value_node, yaml.nodes.SequenceNode):
-                for item in value_node.value:
-                    if isinstance(item, yaml.nodes.MappingNode):
-                        _validate_mapping_node_no_duplicates(
-                            loader, item, deep=deep, visited=seen_nodes
-                        )
-            continue
-        key = loader.construct_object(key_node, deep=deep)
-        try:
-            if key in seen_keys:
-                mark = getattr(key_node, "start_mark", None)
-                loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
-                raise _DuplicateYamlKeyError(f"Duplicate YAML key{loc}")
-            seen_keys.add(key)
-        except TypeError:
-            pass
-
-
-def _construct_mapping_no_duplicates(
-    loader: _StrictSafeLoader,
-    node: yaml.nodes.MappingNode,
-    deep: bool = False,
-) -> dict[Any, Any]:
-    _validate_mapping_node_no_duplicates(loader, node, deep=deep)
-    loader.flatten_mapping(node)
-    return loader.construct_mapping(node, deep=deep)
-
-
-_StrictSafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_mapping_no_duplicates,
-)
+    def construct_document(self, node: yaml.nodes.Node) -> Any:
+        # Validate the entire unflattened node graph ONCE before PyYAML's
+        # flatten_mapping() mutates MappingNode.value in place.
+        self._validate_no_duplicate_keys(node, set())
+        return super().construct_document(node)
 
 
 def _load_yaml_dict(path: Path) -> dict[str, Any]:

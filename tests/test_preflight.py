@@ -1419,6 +1419,29 @@ Fragment 0 [SINGLE]
         with pytest.raises(ValueError, match="Duplicate YAML key"):
             load_config(str(dup_seq_merge_yaml))
 
+        # 6. Repeated `<<` merge directives in the same mapping are rejected
+        dup_merge_key_yaml = tmp_path / "dup_merge_key.yaml"
+        dup_merge_key_yaml.write_text(
+            "preflight:\n"
+            "  <<: {enabled: true}\n"
+            "  <<: {enabled: false}\n"
+            "  block_rows: 10\n"
+        )
+        with pytest.raises(ValueError, match="Duplicate YAML key"):
+            load_config(str(dup_merge_key_yaml))
+
+        # 7. Reused anchor with legitimate merge override loads cleanly
+        reused_anchor_yaml = tmp_path / "reused_anchor.yaml"
+        reused_anchor_yaml.write_text(
+            "<<: {preflight: &policy {<<: {enabled: false}, enabled: true}}\n"
+            "preflight:\n"
+            "  <<: *policy\n"
+            "  block_rows: 10\n"
+        )
+        reused_cfg = load_config(str(reused_anchor_yaml))
+        assert reused_cfg.preflight.enabled is True
+        assert reused_cfg.preflight.block_rows == 10
+
     @pytest.mark.asyncio
     async def test_trino_http_401_403_errors_propagate_auth_and_block_execution(self, tmp_path):
         from sqlalchemy.exc import OperationalError
