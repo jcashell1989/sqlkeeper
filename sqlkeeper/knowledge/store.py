@@ -1463,7 +1463,7 @@ def _build_frontmatter(
     *,
     entry_type: str,
     domain: str,
-    created: str,
+    created: str | None,
     validated: str | None,
     status: str,
     confidence: str,
@@ -1477,12 +1477,13 @@ def _build_frontmatter(
     fm: dict[str, Any] = {
         "type": entry_type,
         "domain": domain,
-        "created": created,
-        "validated": validated,
-        "status": status,
-        "confidence": confidence,
-        "tables": list(tables),
     }
+    if created is not None:
+        fm["created"] = created
+    fm["validated"] = validated
+    fm["status"] = status
+    fm["confidence"] = confidence
+    fm["tables"] = list(tables)
     norm_aliases = _normalize_aliases(aliases)
     if norm_aliases:
         fm["aliases"] = norm_aliases

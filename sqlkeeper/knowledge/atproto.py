@@ -1182,7 +1182,11 @@ def atproto_record_to_entry_parts(
         record.get("columns"), expected_collection=verified_collection
     )
 
-    created = str(record.get("created") or date.today().isoformat()).strip()
+    created = (
+        str(record["created"]).strip()
+        if record.get("created") is not None and str(record.get("created")).strip()
+        else None
+    )
     validated = (
         str(record["validated"]).strip()
         if record.get("validated") is not None and str(record.get("validated")).strip()
@@ -1431,19 +1435,45 @@ class AtprotoXrpcClient:
             "com.atproto.server.createSession",
             json_body={"identifier": identifier.strip(), "password": app_password},
         )
+        invalid_session_msg = (
+            "ATProto authentication failed: server returned an invalid session response."
+        )
         raw_did = body.get("did")
         if not isinstance(raw_did, str):
-            raise AtprotoAuthError("ATProto createSession response did not include a valid DID.")
-        did = validate_did(raw_did)
+            raise AtprotoAuthError(invalid_session_msg)
+        try:
+            did = validate_did(raw_did)
+        except (AtprotoConfigError, ValueError, TypeError):
+            raise AtprotoAuthError(invalid_session_msg) from None
+
         raw_jwt = body.get("accessJwt")
         if not isinstance(raw_jwt, str) or not raw_jwt.strip() or _CONTROL_CHAR_RE.search(raw_jwt):
-            raise AtprotoAuthError("ATProto createSession response did not include a valid accessJwt.")
+            raise AtprotoAuthError(invalid_session_msg)
         access_jwt = raw_jwt.strip()
-        raw_refresh = body.get("refreshJwt", "")
-        refresh_jwt = raw_refresh.strip() if isinstance(raw_refresh, str) else ""
+
+        raw_refresh = body.get("refreshJwt")
+        if raw_refresh is None:
+            refresh_jwt = ""
+        elif isinstance(raw_refresh, str) and not _CONTROL_CHAR_RE.search(raw_refresh):
+            refresh_jwt = raw_refresh.strip()
+        else:
+            raise AtprotoAuthError(invalid_session_msg)
+
+        raw_handle = body.get("handle")
+        if raw_handle is None:
+            handle = identifier.strip()
+        elif (
+            isinstance(raw_handle, str)
+            and raw_handle.strip()
+            and not _CONTROL_CHAR_RE.search(raw_handle)
+        ):
+            handle = raw_handle.strip()
+        else:
+            raise AtprotoAuthError(invalid_session_msg)
+
         return AtprotoSession(
             did=did,
-            handle=str(body.get("handle", identifier.strip())),
+            handle=handle,
             access_jwt=access_jwt,
             refresh_jwt=refresh_jwt,
         )
@@ -1594,8 +1624,9 @@ class AtprotoXrpcClient:
         try:
             resp_did, resp_col, resp_rkey = parse_at_uri(raw_uri)
         except (ValueError, AtprotoConfigError) as exc:
+            safe_exc = _sanitize_error_text(str(exc), secrets=[access_jwt])
             raise AtprotoTransportError(
-                f"putRecord returned invalid 'uri': {exc}"
+                f"putRecord returned invalid 'uri': {safe_exc}"
             ) from None
         if (resp_did, resp_col, resp_rkey) != (
             validated_repo,
@@ -2138,10 +2169,66 @@ class AtprotoKnowledgeBackend:
             configured_did = validate_did(configured_did)
         session = client.create_session(identifier, self._config.app_password)
         if configured_did and session.did != configured_did:
+            safe_did = _sanitize_error_text(
+                session.did,
+                secrets=[self._config.app_password, session.access_jwt, session.refresh_jwt],
+            )
             raise AtprotoAuthError(
-                f"Authenticated DID '{session.did}' does not match configured DID '{configured_did}'."
+                f"Authenticated DID '{safe_did}' does not match configured DID '{configured_did}'."
             )
         return session, session.did
+
+    def _remove_cached_remote_record(
+        self,
+        pulled_state: dict[str, dict[str, Any]],
+        *,
+        pds_url: str,
+        repo_did: str,
+        collection: str,
+        rkey: str,
+        domain: str = "",
+        space: str | None = None,
+    ) -> None:
+        """Remove any cached remote markdown file and pulled-state entry for a deleted record."""
+        candidate_paths: list[Path] = []
+        for pkey, pmeta in list(pulled_state.items()):
+            if not isinstance(pmeta, dict):
+                continue
+            if (
+                pmeta.get("pds_url") == pds_url
+                and pmeta.get("authority") == repo_did
+                and pmeta.get("collection") == collection
+                and str(pmeta.get("rkey", "")) == rkey
+            ):
+                rel_cached = str(pmeta.get("filepath", ""))
+                if rel_cached:
+                    candidate_paths.append(self.root / rel_cached)
+                del pulled_state[pkey]
+
+        if domain:
+            try:
+                candidate_paths.append(
+                    self._remote_cache_path(
+                        pds_url=pds_url,
+                        repo_did=repo_did,
+                        collection=collection,
+                        domain=domain,
+                        rkey=rkey,
+                        space=space,
+                    )
+                )
+            except ValueError:
+                pass
+
+        for cached_path in candidate_paths:
+            try:
+                _assert_no_symlink_components(cached_path, stop_at=self.root)
+                resolved_cached = _ensure_within(cached_path, self.remotes_dir)
+                if resolved_cached.exists():
+                    resolved_cached.unlink()
+                    self._store._invalidate_path(resolved_cached)
+            except (ValueError, OSError):
+                pass
 
     # --- Remote sync operations ---
 
@@ -2158,6 +2245,7 @@ class AtprotoKnowledgeBackend:
         _exclude_rkeys: set[str] | None = None,
         _session: AtprotoSession | None = None,
         _remote_cids: dict[str, str] | None = None,
+        _remote_listing_complete: bool = False,
     ) -> SyncReport:
         """Push locally authored active knowledge entries from ``domains/`` to ATProto."""
         self._require_enabled()
@@ -2240,6 +2328,7 @@ class AtprotoKnowledgeBackend:
 
         state = self._load_sync_state()
         pushed_state: dict[str, dict[str, Any]] = state["pushed"]
+        pulled_state: dict[str, dict[str, Any]] = state["pulled"]
 
         session: AtprotoSession | None = _session
         repo_did = self._config.did.strip() if self._config.did else ""
@@ -2248,8 +2337,16 @@ class AtprotoKnowledgeBackend:
                 session, repo_did = self._authenticate_push_session()
             else:
                 if repo_did and session.did != validate_did(repo_did):
+                    safe_did = _sanitize_error_text(
+                        session.did,
+                        secrets=[
+                            self._config.app_password,
+                            session.access_jwt,
+                            session.refresh_jwt,
+                        ],
+                    )
                     raise AtprotoAuthError(
-                        f"Authenticated DID '{session.did}' does not match configured DID '{repo_did}'."
+                        f"Authenticated DID '{safe_did}' does not match configured DID '{repo_did}'."
                     )
                 repo_did = session.did
         elif repo_did:
@@ -2263,8 +2360,8 @@ class AtprotoKnowledgeBackend:
         )
         report.scope = push_scope
 
-        # Partition existing_by_path strictly by (pds_url, did, collection, space)
-        existing_by_path: dict[str, str] = {}
+        # Partition existing_by_space_and_path strictly by (pds_url, did, collection, effective_space, filepath)
+        existing_by_space_and_path: dict[tuple[str | None, str], str] = {}
         rkey_spaces_in_repo: dict[str, set[str | None]] = {}
         for meta in pushed_state.values():
             if not isinstance(meta, dict):
@@ -2278,14 +2375,16 @@ class AtprotoKnowledgeBackend:
                 meta_space = meta.get("space") or None
                 if meta_rkey:
                     rkey_spaces_in_repo.setdefault(meta_rkey, set()).add(meta_space)
-                if meta_space == push_scope.space and meta.get("filepath") and meta_rkey:
-                    existing_by_path[str(meta["filepath"])] = meta_rkey
+                if meta.get("filepath") and meta_rkey:
+                    existing_by_space_and_path[(meta_space, str(meta["filepath"]))] = meta_rkey
 
         exclude_paths = _exclude_paths or set()
         exclude_rkeys = _exclude_rkeys or set()
 
         # Phase 1: Validate all entries and detect duplicate/colliding rkeys BEFORE writing anything
-        planned_items: list[tuple[str, KnowledgeEntry, dict[str, Any], str, str, dict[str, Any] | None]] = []
+        planned_items: list[
+            tuple[str, KnowledgeEntry, dict[str, Any], str, str | None, str, dict[str, Any] | None]
+        ] = []
         present_local_paths: set[str] = {rel for rel, _ in local_entries}
         seen_rkeys: set[str] = set()
         rkey_to_path: dict[str, str] = {}
@@ -2362,11 +2461,16 @@ class AtprotoKnowledgeBackend:
                 )
                 continue
 
+            record_space = (
+                str(record["space"]).strip()
+                if isinstance(record.get("space"), str) and record["space"].strip()
+                else None
+            )
             explicit_rkey = entry.metadata.get("atproto_rkey")
             raw_rkey = (
                 explicit_rkey
-                or existing_by_path.get(rel_path)
-                or derive_rkey(rel_path, domain=record["domain"], space=push_scope.space)
+                or existing_by_space_and_path.get((record_space, rel_path))
+                or derive_rkey(rel_path, domain=record["domain"], space=record_space)
             )
             rkey = validate_rkey(str(raw_rkey))
 
@@ -2377,7 +2481,7 @@ class AtprotoKnowledgeBackend:
                 )
 
             existing_spaces = rkey_spaces_in_repo.get(rkey, set())
-            conflicting_spaces = {s for s in existing_spaces if s != push_scope.space}
+            conflicting_spaces = {s for s in existing_spaces if s != record_space}
             if conflicting_spaces:
                 raise ValueError(
                     f"ATProto rkey '{rkey}' for '{rel_path}' collides with another space "
@@ -2393,7 +2497,7 @@ class AtprotoKnowledgeBackend:
                     SyncItem(
                         rkey=rkey,
                         authority=push_scope.authority,
-                        space=push_scope.space,
+                        space=record_space,
                         domain=record["domain"],
                         title=record["title"],
                         filepath=rel_path,
@@ -2407,29 +2511,62 @@ class AtprotoKnowledgeBackend:
                 pds_url=pds_url,
                 did=effective_did,
                 collection=collection,
-                space=push_scope.space,
+                space=record_space,
                 rkey=rkey,
             )
             prev = pushed_state.get(skey)
-            planned_items.append((rel_path, entry, record, rkey, skey, prev))
+            planned_items.append((rel_path, entry, record, rkey, record_space, skey, prev))
 
         # Phase 2: Execute push (or dry-run)
-        for rel_path, _entry, record, rkey, skey, prev in planned_items:
+        for rel_path, _entry, record, rkey, record_space, skey, prev in planned_items:
             content_hash = record["contentHash"]
-            if (
+            is_tracked = (
                 isinstance(prev, dict)
-                and prev.get("content_hash") == content_hash
                 and prev.get("pds_url") == pds_url
                 and prev.get("authority") == effective_did
-                and (prev.get("space") or None) == push_scope.space
                 and prev.get("collection") == collection
+                and (prev.get("space") or None) == record_space
+            )
+            if (
+                is_tracked
+                and _remote_listing_complete
+                and _remote_cids is not None
+                and rkey not in _remote_cids
             ):
+                assert isinstance(prev, dict)
+                if prev.get("content_hash") == content_hash:
+                    conflict_reason = (
+                        "remote record was deleted externally while local file still exists (conflict)"
+                    )
+                else:
+                    conflict_reason = (
+                        "remote record was deleted externally while local file has "
+                        "unpushed modifications (conflict)"
+                    )
+                conflict_msg = f"Sync conflict for '{rel_path}' ({rkey}): {conflict_reason}."
+                report.warnings.append(conflict_msg)
                 report.skipped.append(
                     SyncItem(
                         rkey=rkey,
                         uri=str(prev.get("uri", "")),
                         authority=push_scope.authority,
-                        space=push_scope.space,
+                        space=record_space,
+                        domain=record["domain"],
+                        title=record["title"],
+                        filepath=rel_path,
+                        action="skipped",
+                        reason=conflict_reason,
+                    )
+                )
+                continue
+
+            if is_tracked and isinstance(prev, dict) and prev.get("content_hash") == content_hash:
+                report.skipped.append(
+                    SyncItem(
+                        rkey=rkey,
+                        uri=str(prev.get("uri", "")),
+                        authority=push_scope.authority,
+                        space=record_space,
                         domain=record["domain"],
                         title=record["title"],
                         filepath=rel_path,
@@ -2439,13 +2576,7 @@ class AtprotoKnowledgeBackend:
                 )
                 continue
 
-            is_update = (
-                isinstance(prev, dict)
-                and prev.get("pds_url") == pds_url
-                and prev.get("authority") == effective_did
-                and prev.get("collection") == collection
-                and (prev.get("space") or None) == push_scope.space
-            )
+            is_update = is_tracked
             if dry_run:
                 planned_uri = f"at://{effective_did}/{collection}/{rkey}"
                 report.pushed.append(
@@ -2453,7 +2584,7 @@ class AtprotoKnowledgeBackend:
                         rkey=rkey,
                         uri=planned_uri,
                         authority=push_scope.authority,
-                        space=push_scope.space,
+                        space=record_space,
                         domain=record["domain"],
                         title=record["title"],
                         filepath=rel_path,
@@ -2478,7 +2609,7 @@ class AtprotoKnowledgeBackend:
                             rkey=rkey,
                             uri=str(prev.get("uri", "")),
                             authority=repo_did,
-                            space=push_scope.space,
+                            space=record_space,
                             domain=record["domain"],
                             title=record["title"],
                             filepath=rel_path,
@@ -2513,7 +2644,7 @@ class AtprotoKnowledgeBackend:
                             rkey=rkey,
                             uri=str(prev.get("uri", "")) if isinstance(prev, dict) else "",
                             authority=repo_did,
-                            space=push_scope.space,
+                            space=record_space,
                             domain=record["domain"],
                             title=record["title"],
                             filepath=rel_path,
@@ -2532,8 +2663,9 @@ class AtprotoKnowledgeBackend:
             try:
                 resp_did, resp_col, resp_rkey = parse_at_uri(raw_resp_uri)
             except (ValueError, AtprotoConfigError) as exc:
+                safe_exc = _sanitize_error_text(str(exc), secrets=[session.access_jwt])
                 raise AtprotoTransportError(
-                    f"putRecord returned invalid 'uri': {exc}"
+                    f"putRecord returned invalid 'uri': {safe_exc}"
                 ) from None
             if (resp_did, resp_col, resp_rkey) != (repo_did, collection, rkey):
                 raise AtprotoTransportError(
@@ -2557,7 +2689,7 @@ class AtprotoKnowledgeBackend:
                 "pds_url": pds_url,
                 "collection": collection,
                 "authority": repo_did,
-                "space": push_scope.space,
+                "space": record_space,
                 "domain": record["domain"],
                 "title": record["title"],
                 "updated_at": record["updatedAt"],
@@ -2567,7 +2699,7 @@ class AtprotoKnowledgeBackend:
                     rkey=rkey,
                     uri=uri,
                     authority=repo_did,
-                    space=push_scope.space,
+                    space=record_space,
                     domain=record["domain"],
                     title=record["title"],
                     filepath=rel_path,
@@ -2591,8 +2723,9 @@ class AtprotoKnowledgeBackend:
                         meta.get("pds_url") != pds_url
                         or meta.get("authority") != effective_did
                         or meta.get("collection") != collection
-                        or (meta.get("space") or None) != push_scope.space
                     ):
+                        continue
+                    if push_scope.space and (meta.get("space") or None) != push_scope.space:
                         continue
                     rkey = str(meta.get("rkey", ""))
                     meta_filepath = str(meta.get("filepath", ""))
@@ -2704,6 +2837,15 @@ class AtprotoKnowledgeBackend:
                                 continue
                             raise
                         del pushed_state[skey]
+                        self._remove_cached_remote_record(
+                            pulled_state,
+                            pds_url=pds_url,
+                            repo_did=repo_did,
+                            collection=collection,
+                            rkey=rkey,
+                            domain=str(meta.get("domain", "")),
+                            space=meta.get("space") or None,
+                        )
                         report.deleted.append(
                             SyncItem(
                                 rkey=rkey,
@@ -2765,8 +2907,8 @@ class AtprotoKnowledgeBackend:
         access_jwt: str | None = None,
         _own_did: str | None = None,
         _for_sync: bool = False,
-    ) -> tuple[SyncReport, set[str], set[str], dict[str, dict[str, str]]]:
-        """Pull remote records and return ``(report, conflict_paths, conflict_rkeys, remote_cids)``."""
+    ) -> tuple[SyncReport, set[str], set[str], dict[str, dict[str, str]], set[str]]:
+        """Pull remote records and return ``(report, conflict_paths, conflict_rkeys, remote_cids, complete_dids)``."""
         self._require_enabled()
         pds_url = validate_pds_url(self._config.pds_url)
         collection = validate_collection(self._config.collection or LEXICON_ID)
@@ -2830,9 +2972,10 @@ class AtprotoKnowledgeBackend:
         conflict_paths: set[str] = set()
         conflict_rkeys: set[str] = set()
         remote_cids_by_did: dict[str, dict[str, str]] = {}
+        complete_listing_dids: set[str] = set()
 
         for target_did in target_dids:
-            raw_items, listing_complete = client.fetch_all_records(
+            raw_items, pagination_complete = client.fetch_all_records(
                 target_did, collection, access_jwt=access_jwt
             )
             remote_cids_for_did = remote_cids_by_did.setdefault(target_did, {})
@@ -2904,6 +3047,11 @@ class AtprotoKnowledgeBackend:
                     continue
 
                 if uri_did != target_did or (allowset and uri_did not in allowset):
+                    malformed_items += 1
+                    report.errors.append(
+                        f"Mismatched listRecords item '{raw_uri}' for {target_did}: "
+                        f"record DID '{uri_did}' rejected by authority/allowlist verification."
+                    )
                     report.skipped.append(
                         SyncItem(
                             rkey=rkey,
@@ -2919,6 +3067,11 @@ class AtprotoKnowledgeBackend:
                     continue
 
                 if uri_collection != collection:
+                    malformed_items += 1
+                    report.errors.append(
+                        f"Mismatched listRecords item '{raw_uri}' for {target_did}: "
+                        f"unexpected collection '{uri_collection}' (expected '{collection}')."
+                    )
                     report.skipped.append(
                         SyncItem(
                             rkey=rkey,
@@ -2975,6 +3128,36 @@ class AtprotoKnowledgeBackend:
 
                 remote_cids_for_did[rkey] = validated_cid
 
+                # Validate record schema BEFORE space filtering so invalid/corrupted values
+                # (e.g. value: {} or invalid timestamps) ALWAYS record an error and suppress
+                # cache pruning even when scoped to a specific space.
+                lex_errors = validate_lexicon_record(raw_value, expected_collection=collection)
+                if lex_errors:
+                    err_msg = "; ".join(lex_errors)
+                    malformed_items += 1
+                    report.errors.append(
+                        f"Invalid listRecords item '{raw_uri}' for {target_did}: {err_msg}"
+                    )
+                    raw_space_val = raw_value.get("space")
+                    err_space = (
+                        raw_space_val.strip()
+                        if isinstance(raw_space_val, str) and raw_space_val.strip()
+                        else None
+                    )
+                    report.skipped.append(
+                        SyncItem(
+                            rkey=rkey,
+                            uri=raw_uri,
+                            authority=uri_did,
+                            space=err_space,
+                            domain=str(raw_value.get("domain", "")),
+                            title=str(raw_value.get("title", "")),
+                            action="skipped",
+                            reason=f"invalid remote record: {err_msg}",
+                        )
+                    )
+                    continue
+
                 # Space filter when scoped to a specific ATProto Space
                 record_space = (
                     str(raw_value["space"]).strip()
@@ -3006,6 +3189,10 @@ class AtprotoKnowledgeBackend:
                         allow_staged=allow_staged,
                     )
                 except (ValueError, TypeError) as exc:
+                    malformed_items += 1
+                    report.errors.append(
+                        f"Invalid listRecords item '{raw_uri}' for {target_did}: {exc}"
+                    )
                     report.skipped.append(
                         SyncItem(
                             rkey=rkey,
@@ -3028,7 +3215,24 @@ class AtprotoKnowledgeBackend:
                     rkey=rkey,
                 )
                 seen_pulled_keys_for_did.add(skey)
-                remote_hash = compute_content_hash(raw_value)
+                try:
+                    canonical_remote_record = entry_to_atproto_record(
+                        KnowledgeEntry(
+                            filepath="",
+                            title=title,
+                            body=body,
+                            metadata=frontmatter,
+                        ),
+                        scope=KnowledgeScope(
+                            authority=uri_did,
+                            space=record_space,
+                            visibility=effective_scope.visibility,
+                        ),
+                        collection=collection,
+                    )
+                    remote_hash = canonical_remote_record["contentHash"]
+                except (ValueError, TypeError):
+                    remote_hash = compute_content_hash(raw_value)
                 safe_domain = frontmatter["domain"]
 
                 # Check locally-authored entry ONLY when (pds_url, did, collection, space, rkey) all match
@@ -3055,7 +3259,7 @@ class AtprotoKnowledgeBackend:
                                 local_entry,
                                 scope=KnowledgeScope(
                                     authority=uri_did,
-                                    space=record_space,
+                                    space=effective_scope.space,
                                     visibility=effective_scope.visibility,
                                 ),
                                 collection=collection,
@@ -3189,7 +3393,7 @@ class AtprotoKnowledgeBackend:
                             local_entry,
                             scope=KnowledgeScope(
                                 authority=uri_did,
-                                space=record_space,
+                                space=effective_scope.space,
                                 visibility=effective_scope.visibility,
                             ),
                             collection=collection,
@@ -3349,9 +3553,11 @@ class AtprotoKnowledgeBackend:
                     )
                 )
 
-            # Prune cached remote files ONLY when pagination completed cleanly AND zero malformed items occurred
-            if not listing_complete or malformed_items > 0:
-                if not listing_complete:
+            # Prune cached remote files ONLY when pagination completed cleanly AND zero
+            # malformed, invalid, or mismatched items occurred.
+            incomplete = (not pagination_complete) or (malformed_items > 0)
+            if incomplete:
+                if not pagination_complete:
                     incomplete_msg = (
                         f"Skipped remote cache pruning for {target_did}: remote listing "
                         "did not complete cleanly (truncated or cursor loop)."
@@ -3359,11 +3565,14 @@ class AtprotoKnowledgeBackend:
                 else:
                     incomplete_msg = (
                         f"Skipped remote cache pruning for {target_did}: encountered "
-                        f"{malformed_items} malformed record item(s) in listRecords response."
+                        f"{malformed_items} malformed, invalid, or mismatched record item(s) "
+                        "in listRecords response."
                     )
                 report.warnings.append(incomplete_msg)
                 logger.warning("{}", incomplete_msg)
                 continue
+
+            complete_listing_dids.add(target_did)
 
             for cached_key, meta in list(pulled_state.items()):
                 if not isinstance(meta, dict):
@@ -3421,7 +3630,7 @@ class AtprotoKnowledgeBackend:
         if not dry_run:
             self._save_sync_state(state)
 
-        return report, conflict_paths, conflict_rkeys, remote_cids_by_did
+        return report, conflict_paths, conflict_rkeys, remote_cids_by_did, complete_listing_dids
 
     def pull(
         self,
@@ -3431,7 +3640,7 @@ class AtprotoKnowledgeBackend:
         space: str | None = None,
     ) -> SyncReport:
         """Pull ATProto knowledge records into the offline local ``.sqlkeeper/`` cache."""
-        report, _, _, _ = self._pull_internal(dids=dids, dry_run=dry_run, space=space)
+        report, _, _, _, _ = self._pull_internal(dids=dids, dry_run=dry_run, space=space)
         return report
 
     def sync(
@@ -3484,9 +3693,16 @@ class AtprotoKnowledgeBackend:
         conflict_paths: set[str] = set()
         conflict_rkeys: set[str] = set()
         remote_cids_by_did: dict[str, dict[str, str]] = {}
+        complete_listing_dids: set[str] = set()
 
         if not push_only:
-            pull_report, conflict_paths, conflict_rkeys, remote_cids_by_did = self._pull_internal(
+            (
+                pull_report,
+                conflict_paths,
+                conflict_rkeys,
+                remote_cids_by_did,
+                complete_listing_dids,
+            ) = self._pull_internal(
                 dids=dids,
                 dry_run=dry_run,
                 space=space,
@@ -3510,6 +3726,7 @@ class AtprotoKnowledgeBackend:
                 _exclude_rkeys=conflict_rkeys,
                 _session=session,
                 _remote_cids=remote_cids_by_did.get(own_did) if own_did else None,
+                _remote_listing_complete=bool(own_did and own_did in complete_listing_dids),
             )
             combined.scope = push_report.scope
             combined.pushed.extend(push_report.pushed)
