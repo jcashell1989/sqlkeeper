@@ -946,18 +946,20 @@ def _extract_previously_seeded_columns(
     if not match:
         return {}
     section_text = match.group(1)
-    meta_match = _SEEDED_COLS_META_RE.search(section_text)
-    if meta_match:
+    merged_meta: dict[str, set[str]] = {}
+    found_meta = False
+    for meta_match in _SEEDED_COLS_META_RE.finditer(section_text):
         try:
             loaded = json.loads(meta_match.group(1))
             if isinstance(loaded, dict):
-                return {
-                    str(tbl): {str(c) for c in cols if isinstance(c, str)}
-                    for tbl, cols in loaded.items()
-                    if isinstance(cols, list)
-                }
+                found_meta = True
+                for tbl, cols in loaded.items():
+                    if isinstance(cols, list):
+                        merged_meta[str(tbl)] = {str(c) for c in cols if isinstance(c, str)}
         except (json.JSONDecodeError, TypeError):
             pass
+    if found_meta:
+        return merged_meta
     # Fallback for legacy catalogs seeded before metadata comment existed
     cols_by_table: dict[str, set[str]] = {}
     current_table: str | None = None

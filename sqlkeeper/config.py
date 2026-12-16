@@ -405,13 +405,19 @@ def load_config(config_path: str | None = None) -> Config:
         if candidate.exists():
             data = _load_yaml_dict(candidate)
             resolved_config_file = candidate
-        data.setdefault("repo_root", str(candidate.parent))
+        if not data.get("repo_root") or (
+            isinstance(data.get("repo_root"), str) and not data["repo_root"].strip()
+        ):
+            data["repo_root"] = str(candidate.parent)
     else:
         default_path = _find_repo_root() / CONFIG_FILENAME
         if default_path.exists():
             resolved_config_file = default_path.resolve()
             data = _load_yaml_dict(resolved_config_file)
-            data.setdefault("repo_root", str(resolved_config_file.parent))
+            if not data.get("repo_root") or (
+                isinstance(data.get("repo_root"), str) and not data["repo_root"].strip()
+            ):
+                data["repo_root"] = str(resolved_config_file.parent)
 
     # Join relative repo_root and knowledge_dir from YAML against the config file's directory
     # without collapsing `..` or following symlinks so downstream symlink guards see every segment.

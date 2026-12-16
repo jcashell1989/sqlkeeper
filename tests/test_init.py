@@ -850,3 +850,44 @@ class TestSqlkeeperInitExistingProject:
         )
         res_l1 = runner.invoke(cli, ["init", str(proj_l1)])
         assert res_l1.exit_code == 0, res_l1.output
+
+        # 4. Blank or null repo_root falls back to target project (never caller's symlinked .sqlkeeper)
+        caller_null = tmp_path / "caller_null_rr"
+        (caller_null / ".git").mkdir(parents=True)
+        (caller_null / ".sqlkeeper").symlink_to(outside)
+        monkeypatch.chdir(caller_null)
+        for rr_line in ("repo_root: null\n", 'repo_root: ""\n'):
+            p_null = tmp_path / f"proj_null_rr_{abs(hash(rr_line))}"
+            (p_null / "schema" / "sales").mkdir(parents=True)
+            (p_null / "schema" / "sales" / "orders.sql").write_text(
+                "CREATE TABLE sales.orders (id INT);"
+            )
+            (p_null / "sqlkeeper.yaml").write_text(rr_line)
+            res_n = runner.invoke(cli, ["init", str(p_null)])
+            assert res_n.exit_code == 0, res_n.output
+            assert list(outside.iterdir()) == []
+            assert (p_null / ".sqlkeeper" / "domains" / "sales.md").is_file()
+
+        # 5. Legacy duplicate seeded_columns comments merge in order (latest wins per table)
+        cat_path = proj_db / ".sqlkeeper" / "domains" / "default.md"
+        orig_cat = cat_path.read_text()
+        dup_cat = orig_cat.replace(
+            "<!-- sqlkeeper:section:database:end -->",
+            '<!-- sqlkeeper:seeded_columns:{"a":["id","legacy_col"],"b":["id","col_b"]} -->\n'
+            '<!-- sqlkeeper:seeded_columns:{"a":["id","renamed_col"],"b":["id","col_b"]} -->\n'
+            "<!-- sqlkeeper:section:database:end -->",
+        )
+        cat_parts = dup_cat.split("---", 2)
+        dup_fm = yaml.safe_load(cat_parts[1])
+        dup_fm["columns"]["a"] = ["id", "renamed_col"]
+        cat_path.write_text(f"---\n{yaml.safe_dump(dup_fm, sort_keys=False)}---{cat_parts[2]}")
+        assert (
+            runner.invoke(
+                cli,
+                ["--config", cfg_file, "--dsn", dsn, "knowledge", "seed", "--from-db", "--include", "a"],
+            ).exit_code
+            == 0
+        )
+        merged_fm = yaml.safe_load(cat_path.read_text().split("---", 2)[1])
+        assert merged_fm["columns"]["a"] == ["id"]
+        assert cat_path.read_text().count("sqlkeeper:seeded_columns:") == 1
