@@ -8065,3 +8065,170 @@ class TestCodexRound36PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound37PiiFixes:
+    """Regression tests for Codex round-37 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r37_findings_1_to_5_parens_is_true_and_bracket_subscripts(self):
+        """Preserve Binary/Not parens, exact IS [NOT] TRUE/FALSE canonicalization, and folded subscripts."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        cases = (
+            # Finding 1: ('a'||'b')[1] preserves concat parens
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT ('a'||'b')[1] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "(\'a\' || \'b\')[1]", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+            # Finding 2: [NOT (1 AND 2) OR 3] preserves grouping under NOT
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT [NOT (1 AND 2) OR 3] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "main.list_value(((NOT (1 AND 2)) OR 3))", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+            # Finding 3: IS TRUE mixed with IS DISTINCT FROM and nested boolean operand
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT 1 IS TRUE AND 2 IS DISTINCT FROM 3 "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "((CAST(1 AS BOOLEAN) IS NOT DISTINCT FROM true) AND (2 IS DISTINCT FROM 3))", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT (1 AND 2) IS TRUE "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "(CAST((1 AND 2) AS BOOLEAN) IS NOT DISTINCT FROM true)", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT NOT 1 IS TRUE "
+                    "  UNION ALL BY NAME "
+                    "  SELECT 1 IS NOT TRUE, email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            # Finding 4: unrecoverable folded subscript [NULL][1+0] matches alias via masked fallback
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT [NULL][1+0] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "main.list_value(NULL)[(1 + 0)]", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+            # Finding 5: cast arithmetic and unary-plus subscripts preserve distinct DuckDB names
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT [1][1::INT] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [1][1::INT+0], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT [1][+1] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [1][1], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT [1][+1+0] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [1][+(1+0)], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+        )
+        for col_name, sql in cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col_name], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(
+                [col_name], [[None], ["canary"]], None, a_hash, pii_hash
+            )
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r37_false_positives_is_true_vs_is_distinct_and_bracket_vs_list_value(self):
+        """`1 IS TRUE` does not match `IS DISTINCT FROM true`, and `[1]` does not match `list_value(1)`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        safe_cases = (
+            (
+                "SELECT b FROM ("
+                "  SELECT 1 IS TRUE "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "(CAST(1 AS BOOLEAN) IS DISTINCT FROM true)", email FROM users'
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT [1] "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "list_value(1)", email FROM users'
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in safe_cases:
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]
