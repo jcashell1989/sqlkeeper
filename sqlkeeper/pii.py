@@ -2641,6 +2641,15 @@ def _canonicalize_duckdb_ast(
                     expression=exp.Boolean(this=is_bool_rhs),
                 )
             )
+        if (
+            isinstance(cur, exp.Literal)
+            and not cur.is_string
+            and isinstance(cur.this, str)
+            and len(cur.this) > 1
+            and cur.this[0] == "0"
+            and cur.this.isdigit()
+        ):
+            return exp.Literal.number(str(int(cur.this)))
         if isinstance(cur, exp.Boolean):
             return exp.Cast(
                 this=exp.Literal.string("t" if cur.this else "f"),
@@ -2794,7 +2803,9 @@ def _canonicalize_duckdb_ast(
             if in_window_target:
                 return exp.Count()
             return exp.Anonymous(this="count_star", expressions=[])
-        if isinstance(cur, exp.Binary):
+        if isinstance(cur, exp.Binary) and not (
+            isinstance(cur, exp.Dot) and isinstance(cur.expression, exp.Func)
+        ):
             return exp.Paren(this=cur)
         return cur
 
@@ -2953,6 +2964,15 @@ def _restore_source_func_names(
     if not source_sql:
         return node
     sql_len = len(source_sql)
+    named_windows: dict[str, exp.Window] = {}
+    if dialect == "duckdb":
+        enclosing_sel = node.find_ancestor(exp.Select)
+        if enclosing_sel is not None:
+            for win_def in enclosing_sel.args.get("windows") or ():
+                if isinstance(win_def, exp.Window) and win_def.this is not None:
+                    w_name = win_def.this.name.lower()
+                    if w_name:
+                        named_windows[w_name] = win_def
 
     def _wrap_duckdb_uplus_at_offset(
         expr_node: exp.Expression, start_off: int | None
@@ -3104,9 +3124,20 @@ def _restore_source_func_names(
             dialect == "duckdb"
             and isinstance(cur, exp.Literal)
             and not cur.is_string
-            and not (isinstance(cur.parent, exp.Paren) and (cur.parent.meta or {}).get("duckdb_unary_plus"))
         ):
-            return _wrap_duckdb_uplus_at_offset(cur, (cur.meta or {}).get("start"))
+            if (
+                isinstance(cur.this, str)
+                and len(cur.this) > 1
+                and cur.this[0] == "0"
+                and cur.this.isdigit()
+            ):
+                cur.set("this", str(int(cur.this)))
+            if not (
+                isinstance(cur.parent, exp.Paren)
+                and (cur.parent.meta or {}).get("duckdb_unary_plus")
+            ):
+                return _wrap_duckdb_uplus_at_offset(cur, (cur.meta or {}).get("start"))
+            return cur
         if (
             dialect == "duckdb"
             and isinstance(cur, exp.Column)
@@ -3133,6 +3164,62 @@ def _restore_source_func_names(
                     if isinstance(s_off, int) and (dot_start is None or s_off < dot_start):
                         dot_start = s_off
                 return _wrap_duckdb_uplus_at_offset(cur, dot_start)
+            return cur
+        if dialect == "duckdb" and isinstance(cur, exp.Ordered) and cur.this is not None:
+            try:
+                from sqlglot.dialects.dialect import Dialect
+                from sqlglot.tokens import TokenType
+
+                r_end_o, _, _ = _find_rightmost_end(cur.this)
+                if r_end_o is not None and 0 <= r_end_o < sql_len:
+                    after_o = Dialect.get_or_raise(dialect).tokenize(source_sql[r_end_o + 1 :])
+                    p_do = 0
+                    b_do = 0
+                    explicit_nulls = ""
+                    oi = 0
+                    while oi < len(after_o):
+                        tok_o = after_o[oi]
+                        tt_o = tok_o.token_type
+                        if tt_o == TokenType.L_PAREN:
+                            p_do += 1
+                        elif tt_o == TokenType.R_PAREN:
+                            if p_do > 0:
+                                p_do -= 1
+                            else:
+                                break
+                        elif tt_o == TokenType.L_BRACKET:
+                            b_do += 1
+                        elif tt_o == TokenType.R_BRACKET:
+                            if b_do > 0:
+                                b_do -= 1
+                            else:
+                                break
+                        elif p_do == 0 and b_do == 0:
+                            up_o = tok_o.text.upper()
+                            if tt_o in (
+                                TokenType.COMMA,
+                                TokenType.SELECT,
+                                TokenType.FROM,
+                                TokenType.WHERE,
+                                TokenType.UNION,
+                                TokenType.INTERSECT,
+                                TokenType.EXCEPT,
+                                TokenType.LIMIT,
+                                TokenType.OFFSET,
+                                TokenType.SEMICOLON,
+                            ) or up_o in ("ROWS", "RANGE", "GROUPS", "WINDOW", "EXCLUDE"):
+                                break
+                            if up_o == "NULLS" and oi + 1 < len(after_o):
+                                nxt_o = after_o[oi + 1].text.upper()
+                                if nxt_o in ("FIRST", "LAST"):
+                                    explicit_nulls = f"NULLS {nxt_o}"
+                                    break
+                        oi += 1
+                    cur.meta["duckdb_explicit_nulls"] = explicit_nulls
+                else:
+                    cur.meta["duckdb_ordered_ambiguous"] = True
+            except Exception:
+                pass
             return cur
         if (
             dialect == "duckdb"
@@ -3176,6 +3263,44 @@ def _restore_source_func_names(
                                 cur.meta["duckdb_window_end"] = r_end_w + 1 + after_w[ti_w].end
             except Exception:
                 pass
+            if isinstance(cur, exp.Window) and cur.args.get("alias") is not None:
+                alias_w = cur.args.get("alias")
+                ref_name = (
+                    alias_w.name.lower()
+                    if isinstance(alias_w, exp.Expression)
+                    else str(alias_w).lower()
+                )
+                seen_refs: set[str] = set()
+                resolved_ok = False
+                while ref_name and ref_name not in seen_refs and len(seen_refs) < 8:
+                    seen_refs.add(ref_name)
+                    w_def = named_windows.get(ref_name)
+                    if w_def is None:
+                        break
+                    resolved_ok = True
+                    if not cur.args.get("partition_by") and w_def.args.get("partition_by"):
+                        pb_copy = [
+                            _rewrite_bottom_up(p.copy()) for p in w_def.args.get("partition_by")
+                        ]
+                        cur.set("partition_by", pb_copy)
+                    if cur.args.get("order") is None and w_def.args.get("order") is not None:
+                        cur.set("order", _rewrite_bottom_up(w_def.args["order"].copy()))
+                    if cur.args.get("spec") is None and w_def.args.get("spec") is not None:
+                        cur.set("spec", _rewrite_bottom_up(w_def.args["spec"].copy()))
+                    next_alias = w_def.args.get("alias")
+                    if next_alias is None:
+                        break
+                    ref_name = (
+                        next_alias.name.lower()
+                        if isinstance(next_alias, exp.Expression)
+                        else str(next_alias).lower()
+                    )
+                    resolved_ok = False
+                if resolved_ok:
+                    cur.set("alias", None)
+                    cur.meta["duckdb_expanded_named_window"] = True
+                else:
+                    cur.meta["duckdb_window_ambiguous"] = True
             return _hoist_duckdb_uplus_from_this(cur)
         if dialect == "duckdb" and isinstance(cur, exp.Neg) and cur.this is not None:
             n_start: int | None = None
@@ -3377,16 +3502,87 @@ def _restore_source_func_names(
                     after_toks_c = d_inst.tokenize(source_sql[start_after_c:])
                     ti_c = 0
                     n_toks_c = len(after_toks_c)
-                    while ti_c < n_toks_c:
+                    p_nest_c = 0
+                    b_nest_c = 0
+                    while ti_c < n_toks_c and (close_parens_c > 0 or close_brackets_c > 0):
                         tt_c = after_toks_c[ti_c].token_type
-                        if tt_c == TokenType.R_PAREN and close_parens_c > 0:
-                            close_parens_c -= 1
+                        if tt_c == TokenType.L_PAREN:
+                            p_nest_c += 1
                             ti_c += 1
-                        elif tt_c == TokenType.R_BRACKET and close_brackets_c > 0:
-                            close_brackets_c -= 1
+                        elif tt_c == TokenType.R_PAREN:
+                            if p_nest_c > 0:
+                                p_nest_c -= 1
+                                ti_c += 1
+                            elif close_parens_c > 0:
+                                close_parens_c -= 1
+                                ti_c += 1
+                            else:
+                                break
+                        elif tt_c == TokenType.L_BRACKET:
+                            b_nest_c += 1
                             ti_c += 1
-                        else:
+                        elif tt_c == TokenType.R_BRACKET:
+                            if b_nest_c > 0:
+                                b_nest_c -= 1
+                                ti_c += 1
+                            elif close_brackets_c > 0:
+                                close_brackets_c -= 1
+                                ti_c += 1
+                            else:
+                                break
+                        elif p_nest_c == 0 and b_nest_c == 0 and tt_c in (
+                            TokenType.SELECT,
+                            TokenType.UNION,
+                            TokenType.INTERSECT,
+                            TokenType.EXCEPT,
+                            TokenType.SEMICOLON,
+                        ):
                             break
+                        else:
+                            # Skip trailing offset-less subexpressions (e.g. `+ NULL`) inside parens/brackets.
+                            ti_c += 1
+                    if (
+                        close_parens_c == 0
+                        and close_brackets_c == 0
+                        and ti_c < n_toks_c
+                        and after_toks_c[ti_c].token_type not in (TokenType.DCOLON, TokenType.ALIAS)
+                    ):
+                        # Handle trailing offset-less operand before `AS` / `::` (e.g. `CAST(id + NULL AS INT)`).
+                        scan_c = ti_c
+                        p_sc = 0
+                        b_sc = 0
+                        while scan_c < n_toks_c:
+                            tt_sc = after_toks_c[scan_c].token_type
+                            if tt_sc == TokenType.L_PAREN:
+                                p_sc += 1
+                            elif tt_sc == TokenType.R_PAREN:
+                                if p_sc > 0:
+                                    p_sc -= 1
+                                else:
+                                    break
+                            elif tt_sc == TokenType.L_BRACKET:
+                                b_sc += 1
+                            elif tt_sc == TokenType.R_BRACKET:
+                                if b_sc > 0:
+                                    b_sc -= 1
+                                else:
+                                    break
+                            elif p_sc == 0 and b_sc == 0:
+                                if tt_sc in (TokenType.DCOLON, TokenType.ALIAS):
+                                    ti_c = scan_c
+                                    break
+                                if tt_sc in (
+                                    TokenType.COMMA,
+                                    TokenType.SELECT,
+                                    TokenType.FROM,
+                                    TokenType.WHERE,
+                                    TokenType.UNION,
+                                    TokenType.INTERSECT,
+                                    TokenType.EXCEPT,
+                                    TokenType.SEMICOLON,
+                                ):
+                                    break
+                            scan_c += 1
                     if (
                         close_parens_c == 0
                         and close_brackets_c == 0
@@ -4110,11 +4306,15 @@ def _restore_source_func_names(
                 return _wrap_duckdb_uplus_at_offset(out_fn, start)
         return out_fn
 
-    return _rewrite_bottom_up(node.copy())
+    cloned_root = node.copy()
+    for n_cm in cloned_root.walk():
+        if n_cm.comments:
+            n_cm.comments = None
+    return _rewrite_bottom_up(cloned_root)
 
 
 def _render_expr_sql(rnode: exp.Expression, dialect: str | None) -> str:
-    """Render ``rnode`` preserving restored infix ``**`` / ``^``, ``ARRAY[...]``, raw bracket indices, and unary ``+``."""
+    """Render ``rnode`` preserving restored infix ``**`` / ``^``, ``ARRAY[...]``, raw bracket indices, unary ``+``, and explicit ``NULLS``."""
     has_infix_pow = any(
         isinstance(p, exp.Pow) and "duckdb_pow_op" in (p.meta or {})
         for p in rnode.find_all(exp.Pow)
@@ -4131,12 +4331,42 @@ def _render_expr_sql(rnode: exp.Expression, dialect: str | None) -> str:
         isinstance(p, exp.Paren) and (p.meta or {}).get("duckdb_unary_plus")
         for p in rnode.find_all(exp.Paren)
     )
-    if not has_infix_pow and not has_array_kw and not has_raw_bracket and not has_unary_plus:
-        return rnode.sql(dialect=dialect) if dialect else rnode.sql()
+    has_explicit_ordered = any(
+        isinstance(o, exp.Ordered) and "duckdb_explicit_nulls" in (o.meta or {})
+        for o in rnode.find_all(exp.Ordered)
+    )
+    if (
+        not has_infix_pow
+        and not has_array_kw
+        and not has_raw_bracket
+        and not has_unary_plus
+        and not has_explicit_ordered
+    ):
+        return rnode.sql(dialect=dialect, comments=False) if dialect else rnode.sql(comments=False)
     from sqlglot.dialects.dialect import Dialect
 
-    gen = Dialect.get_or_raise(dialect).generator()
+    gen = Dialect.get_or_raise(dialect).generator(comments=False)
     transforms = dict(gen.TRANSFORMS)
+    if has_explicit_ordered:
+        orig_ord = gen.TRANSFORMS.get(exp.Ordered)
+        orig_ord_handler = getattr(gen, "ordered_sql", None)
+
+        def _render_ordered(self: Any, e: exp.Ordered) -> str:
+            if orig_ord is not None:
+                base_ord = orig_ord(self, e)
+            elif orig_ord_handler is not None:
+                base_ord = orig_ord_handler(e)
+            else:
+                base_ord = self.ordered_sql(e)
+            if "duckdb_explicit_nulls" not in (e.meta or {}):
+                return base_ord
+            exp_nulls = str((e.meta or {}).get("duckdb_explicit_nulls") or "")
+            cleaned = re.sub(
+                r"\s+NULLS\s+(?:FIRST|LAST)\s*$", "", base_ord, flags=re.IGNORECASE
+            )
+            return f"{cleaned} {exp_nulls}" if exp_nulls else cleaned
+
+        transforms[exp.Ordered] = _render_ordered
     if has_unary_plus:
         orig_paren = gen.TRANSFORMS.get(exp.Paren)
         orig_paren_handler = getattr(gen, "paren_sql", None)
@@ -4295,9 +4525,19 @@ def _unaliased_expr_name_groups(
                             p.meta["duckdb_pow_op"] = "**" if ((mask >> p_idx) & 1) else "^"
                             p_idx += 1
                     render_nodes.append(clone_pow)
-        if ambiguous_out is not None and any(
-            isinstance(b, exp.Bracket) and (b.meta or {}).get("duckdb_bracket_ambiguous")
-            for b in base_node.find_all(exp.Bracket)
+        if ambiguous_out is not None and (
+            any(
+                isinstance(b, exp.Bracket) and (b.meta or {}).get("duckdb_bracket_ambiguous")
+                for b in base_node.find_all(exp.Bracket)
+            )
+            or any(
+                isinstance(w, exp.Window) and (w.meta or {}).get("duckdb_window_ambiguous")
+                for w in base_node.find_all(exp.Window)
+            )
+            or any(
+                isinstance(o, exp.Ordered) and (o.meta or {}).get("duckdb_ordered_ambiguous")
+                for o in base_node.find_all(exp.Ordered)
+            )
         ):
             ambiguous_out.append(True)
         ambig_arr_count = sum(
@@ -4461,6 +4701,44 @@ def _unaliased_expr_name_groups(
     restored_expr = _restore_source_func_names(
         expr, source_sql, dialect, proj_tokens=proj_tokens
     )
+    if dialect == "duckdb" and proj_tokens is not None:
+        from sqlglot.tokens import TokenType
+
+        uplus_prev_chk = _duckdb_unary_plus_prev_tokens()
+        proj_uplus_count = sum(
+            1
+            for k_i in range(len(proj_tokens))
+            if proj_tokens[k_i].token_type == TokenType.PLUS
+            and (k_i == 0 or proj_tokens[k_i - 1].token_type in uplus_prev_chk)
+        )
+        restored_uplus_count = sum(
+            1
+            for p in restored_expr.find_all(exp.Paren)
+            if (p.meta or {}).get("duckdb_unary_plus")
+        )
+        if (
+            restored_uplus_count == 0
+            and proj_uplus_count > 0
+            and _node_source_span(expr) == (None, None)
+        ):
+            lead_n = 0
+            while lead_n < len(proj_tokens) and proj_tokens[lead_n].token_type == TokenType.PLUS:
+                lead_n += 1
+            if lead_n > 0 and (
+                not isinstance(restored_expr, exp.Binary)
+                or isinstance(restored_expr, exp.Dot)
+            ):
+                restored_expr = _wrap_duckdb_synthetic_uplus(restored_expr, lead_n)
+                restored_uplus_count = lead_n
+        expanded_win = any(
+            (w.meta or {}).get("duckdb_expanded_named_window")
+            for w in restored_expr.find_all(exp.Window)
+        )
+        if ambiguous_out is not None and (
+            restored_uplus_count < proj_uplus_count
+            or (restored_uplus_count > proj_uplus_count and not expanded_win)
+        ):
+            ambiguous_out.append(True)
     expanded = _add_sql_forms(restored_expr, already_restored=True)
 
     # Unwrap outer parentheses for engine-default naming rules (never strip DuckDB unary `+`).
@@ -5863,7 +6141,11 @@ class _PiiAnalyzer:
                         _projection_source_tokens(
                             expr, proj_idx, self._source_sql, self._dialect
                         )
-                        if self._source_sql and _node_source_span(target_expr) == (None, None)
+                        if self._source_sql
+                        and (
+                            _node_source_span(target_expr) == (None, None)
+                            or (self._dialect == "duckdb" and "+" in self._source_sql)
+                        )
                         else None
                     )
                     ambig_flag: list[bool] = []
