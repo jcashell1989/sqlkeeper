@@ -9659,3 +9659,151 @@ class TestCodexRound47PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound48PiiFixes:
+    """Regression tests for Codex round-48 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r48_findings_1_to_6_pow_order_unreserved_cols_underscores_overflow_from_first_and_distinct_on(
+        self,
+    ):
+        """Infix Pow ORDER BY NULLS LAST, unreserved keyword column names, invalid underscore literals, float overflow/38-digit decimals, FROM-first queries, and DISTINCT ON enforce accurately."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        blocked_cases = (
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT +sum(id) OVER (ORDER BY id ^ 2) FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +sum(id) OVER (ORDER BY id ^ 2 NULLS LAST), email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT b FROM ("
+                    "  SELECT rows + id FROM users "
+                    "  UNION ALL BY NAME "
+                    '  SELECT "rows" + id, email FROM users'
+                    ") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT +1_e0 FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +1.0, email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT b FROM ("
+                    "  SELECT +1e309 FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +1e310, email FROM users"
+                    ") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    f"SELECT b FROM ("
+                    f"  SELECT +1.{'0' * 38} FROM users "
+                    f"  UNION ALL BY NAME "
+                    f"  SELECT +1.0, email FROM users"
+                    f") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    "FROM ("
+                    "  SELECT +[] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [], email FROM users"
+                    ") z(a, b, c) "
+                    "SELECT c"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT DISTINCT ON (1) +[] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [], email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+        )
+        for sql, out_col in blocked_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r48_precision_controls(self):
+        """Distinct infix Pow ORDER BY NULLS LAST, <=38-digit decimals, and DISTINCT ON keep safe column `b` unblocked."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        safe_cases = (
+            (
+                "SELECT b FROM ("
+                "  SELECT +sum(id) OVER (ORDER BY id ^ 2) FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT +sum(id) OVER (ORDER BY id ^ 2 NULLS LAST), email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                f"SELECT b FROM ("
+                f"  SELECT +1.{'0' * 37} FROM users "
+                f"  UNION ALL BY NAME "
+                f"  SELECT +1.0, email FROM users"
+                f") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT DISTINCT ON (1) +[] "
+                "  UNION ALL BY NAME "
+                "  SELECT [], email FROM users"
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in safe_cases:
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]

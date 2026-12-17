@@ -2306,32 +2306,32 @@ def _projection_source_tokens(
     if proj_idx < 0 or proj_idx >= len(exprs):
         return None
 
-    # Find an anchor offset inside this SELECT (any sibling projection or FROM clause that
-    # does not contain a nested SELECT whose inner SELECT keyword would mislead the scan).
-    anchor_offset: int | None = None
-    for sib in exprs:
-        if sib.find(exp.Select) is not None:
-            continue
-        s, _ = _node_source_span(sib)
-        if s is not None:
-            anchor_offset = s
-            break
-    if anchor_offset is None and select_expr.args.get("from_") is not None:
-        from_node = select_expr.args["from_"]
-        if from_node.find(exp.Select) is None:
-            s, _ = _node_source_span(from_node)
-            if s is not None:
-                anchor_offset = s
+    def _select_anchor(sel_node: exp.Select) -> int | None:
+        for sib in sel_node.expressions:
+            if sib.find(exp.Select) is not None:
+                continue
+            s_off, _ = _node_source_span(sib)
+            if s_off is not None:
+                return s_off
+        from_n = sel_node.args.get("from_")
+        if from_n is not None and from_n.find(exp.Select) is None:
+            s_off, _ = _node_source_span(from_n)
+            if s_off is not None:
+                return s_off
+        return None
+
+    anchor_offset = _select_anchor(select_expr)
 
     try:
         from sqlglot.dialects.dialect import Dialect
         from sqlglot.tokens import TokenType
 
         d_inst = Dialect.get_or_raise(dialect)
-        sel_start_char: int | None = None
-        if anchor_offset is not None and 0 < anchor_offset <= len(source_sql):
-            # Walk backward from the anchor offset to find the enclosing SELECT keyword.
-            prefix_toks = d_inst.tokenize(source_sql[:anchor_offset])
+
+        def _enclosing_select_end(a_off: int) -> int | None:
+            if a_off <= 0 or a_off > len(source_sql):
+                return None
+            prefix_toks = d_inst.tokenize(source_sql[:a_off])
             p_depth = 0
             b_depth = 0
             c_depth = 0
@@ -2353,11 +2353,16 @@ def _projection_source_tokens(
                     if c_depth > 0:
                         c_depth -= 1
                 elif tt == TokenType.SELECT and p_depth == 0 and b_depth == 0 and c_depth == 0:
-                    sel_start_char = prefix_toks[idx].end + 1
-                    break
+                    return prefix_toks[idx].end + 1
+            return None
+
+        sel_start_char: int | None = None
+        if anchor_offset is not None and 0 < anchor_offset <= len(source_sql):
+            sel_start_char = _enclosing_select_end(anchor_offset)
         else:
             # FROM-less, offset-less SELECT (e.g. `SELECT +CAST(NULL AS INT)`): match
-            # 1-to-1 source-order AST Select ordinal to the corresponding SELECT token.
+            # 1-to-1 source-order AST Select ordinal to the corresponding SELECT token,
+            # verifying consistency against every anchored SELECT (rejects FROM-first syntax).
             root_expr: exp.Expression = select_expr
             while root_expr.parent is not None:
                 root_expr = root_expr.parent
@@ -2382,14 +2387,24 @@ def _projection_source_tokens(
                                 _collect_selects_source_order(item_n)
 
             _collect_selects_source_order(root_expr)
-            select_toks = [
-                t for t in d_inst.tokenize(source_sql) if t.token_type == TokenType.SELECT
-            ]
-            if len(all_selects) == len(select_toks):
+            all_src_toks = d_inst.tokenize(source_sql)
+            select_toks = [t for t in all_src_toks if t.token_type == TokenType.SELECT]
+            if (
+                len(all_selects) == len(select_toks)
+                and all_src_toks
+                and all_src_toks[0].token_type != TokenType.FROM
+            ):
+                ordinals_consistent = True
+                target_ord: int | None = None
                 for s_ord, s_node in enumerate(all_selects):
                     if s_node is select_expr:
-                        sel_start_char = select_toks[s_ord].end + 1
+                        target_ord = s_ord
+                    s_anc = _select_anchor(s_node)
+                    if s_anc is not None and _enclosing_select_end(s_anc) != select_toks[s_ord].end + 1:
+                        ordinals_consistent = False
                         break
+                if ordinals_consistent and target_ord is not None:
+                    sel_start_char = select_toks[target_ord].end + 1
         if sel_start_char is None or sel_start_char >= len(source_sql):
             return None
 
@@ -2397,9 +2412,22 @@ def _projection_source_tokens(
         after_toks = d_inst.tokenize(source_sql[sel_start_char:])
         i = 0
         n = len(after_toks)
-        # Skip optional DISTINCT / ALL modifiers immediately after SELECT.
+        # Skip optional DISTINCT [ON (...)] / ALL modifiers immediately after SELECT.
         while i < n and after_toks[i].token_type in (TokenType.DISTINCT, TokenType.ALL):
             i += 1
+        if i < n and after_toks[i].token_type == TokenType.ON:
+            i += 1
+            if i < n and after_toks[i].token_type == TokenType.L_PAREN:
+                on_dep = 0
+                while i < n:
+                    if after_toks[i].token_type == TokenType.L_PAREN:
+                        on_dep += 1
+                    elif after_toks[i].token_type == TokenType.R_PAREN:
+                        on_dep -= 1
+                        if on_dep == 0:
+                            i += 1
+                            break
+                    i += 1
         stop_after = {
             TokenType.FROM,
             TokenType.WHERE,
@@ -2890,6 +2918,12 @@ _SKIP_SOURCE_FUNC_RESTORE_TYPES = (
 )
 
 
+_DUCKDB_VALID_NUM_LITERAL_RE = re.compile(
+    r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$"
+)
+_DUCKDB_MAX_UHUGEINT = (1 << 128) - 1
+
+
 def _normalize_duckdb_numeric_literal(raw: str) -> tuple[str, bool]:
     """Normalize a DuckDB numeric literal to match DuckDB's column-name formatting.
 
@@ -2902,6 +2936,8 @@ def _normalize_duckdb_numeric_literal(raw: str) -> tuple[str, bool]:
     if "e" in cleaned or "E" in cleaned:
         try:
             fval = float(cleaned)
+            if math.isinf(fval):
+                return "1e1000", False
             if math.isfinite(fval):
                 return str(fval), (fval == 0.0)
         except Exception:
@@ -2911,13 +2947,36 @@ def _normalize_duckdb_numeric_literal(raw: str) -> tuple[str, bool]:
         int_part, frac_part = cleaned.split(".", 1)
         if (not int_part or int_part.isdigit()) and (not frac_part or frac_part.isdigit()):
             if not frac_part:
-                return (str(int(int_part)) if int_part else "0"), False
+                if int_part:
+                    ival = int(int_part)
+                    if ival > _DUCKDB_MAX_UHUGEINT:
+                        try:
+                            fval = float(int_part)
+                            return ("1e1000" if math.isinf(fval) else str(fval)), False
+                        except Exception:
+                            return str(ival), False
+                    return str(ival), False
+                return "0", False
+            if len(int_part) + len(frac_part) > 38:
+                # DuckDB promotes >38-digit decimals to DOUBLE.
+                try:
+                    fval = float(cleaned)
+                    return ("1e1000" if math.isinf(fval) else str(fval)), False
+                except Exception:
+                    pass
             if not int_part:
                 return f".{frac_part}", False
             return f"{int(int_part)}.{frac_part}", False
         return cleaned, False
     if cleaned.isdigit():
-        return str(int(cleaned)), False
+        ival = int(cleaned)
+        if ival > _DUCKDB_MAX_UHUGEINT:
+            try:
+                fval = float(cleaned)
+                return ("1e1000" if math.isinf(fval) else str(fval)), False
+            except Exception:
+                return str(ival), False
+        return str(ival), False
     return cleaned, False
 
 
@@ -2937,7 +2996,6 @@ def _duckdb_unary_plus_prev_tokens() -> frozenset[Any]:
             TokenType.SLASH,
             TokenType.DIV,
             TokenType.PERCENT,
-            TokenType.MOD,
             TokenType.CARET,
             TokenType.DSTAR,
             TokenType.DPIPE,
@@ -2946,7 +3004,6 @@ def _duckdb_unary_plus_prev_tokens() -> frozenset[Any]:
             TokenType.TILDE,
             TokenType.SIMILAR_TO,
             TokenType.GLOB,
-            TokenType.RLIKE,
             TokenType.EQ,
             TokenType.NEQ,
             TokenType.LT,
@@ -2972,20 +3029,13 @@ def _duckdb_unary_plus_prev_tokens() -> frozenset[Any]:
             TokenType.CLUSTER_BY,
             TokenType.DISTRIBUTE_BY,
             TokenType.SORT_BY,
-            TokenType.ROWS,
-            TokenType.RANGE,
             TokenType.WINDOW,
-            TokenType.OVER,
-            TokenType.FILTER,
             TokenType.LIMIT,
             TokenType.OFFSET,
-            TokenType.VALUES,
             TokenType.RETURNING,
-            TokenType.SET,
             TokenType.DEFAULT,
             TokenType.AND,
             TokenType.OR,
-            TokenType.XOR,
             TokenType.NOT,
             TokenType.WHEN,
             TokenType.THEN,
@@ -2995,7 +3045,6 @@ def _duckdb_unary_plus_prev_tokens() -> frozenset[Any]:
             TokenType.IN,
             TokenType.LIKE,
             TokenType.ILIKE,
-            TokenType.ESCAPE,
             TokenType.BETWEEN,
         }
     )
@@ -3054,6 +3103,27 @@ def _restore_source_func_names(
                     if w_name:
                         named_windows[w_name] = win_def
 
+    def _is_add_rhs(expr_node: exp.Expression) -> bool:
+        """True if ``expr_node`` sits at the left edge of the RHS of an enclosing ``exp.Add``."""
+        child = expr_node
+        parent = child.parent
+        while parent is not None:
+            if isinstance(parent, exp.Add) and parent.expression is child:
+                return True
+            if isinstance(
+                parent,
+                (exp.Cast, exp.TryCast, exp.Bracket, exp.Dot, exp.Window, exp.Filter, exp.WithinGroup),
+            ) and parent.this is child:
+                child = parent
+                parent = parent.parent
+                continue
+            if isinstance(parent, exp.Paren) and (parent.meta or {}).get("duckdb_synthetic_uplus"):
+                child = parent
+                parent = parent.parent
+                continue
+            break
+        return False
+
     def _wrap_duckdb_uplus_at_offset(
         expr_node: exp.Expression, start_off: int | None
     ) -> exp.Expression:
@@ -3066,11 +3136,20 @@ def _restore_source_func_names(
             return expr_node
         try:
             from sqlglot.dialects.dialect import Dialect
+            from sqlglot.tokens import TokenType
 
             pre_toks = Dialect.get_or_raise(dialect).tokenize(source_sql[:start_off])
-            uplus_n = _count_leading_unary_plus(
-                pre_toks, len(pre_toks) - 1, _duckdb_unary_plus_prev_tokens()
-            )
+            if _is_add_rhs(expr_node):
+                run_len = 0
+                k = len(pre_toks) - 1
+                while k >= 0 and pre_toks[k].token_type == TokenType.PLUS:
+                    run_len += 1
+                    k -= 1
+                uplus_n = max(0, run_len - 1)
+            else:
+                uplus_n = _count_leading_unary_plus(
+                    pre_toks, len(pre_toks) - 1, _duckdb_unary_plus_prev_tokens()
+                )
             if uplus_n > 0:
                 return _wrap_duckdb_synthetic_uplus(expr_node, uplus_n)
         except Exception:
@@ -3207,7 +3286,21 @@ def _restore_source_func_names(
         ):
             if isinstance(cur.this, str):
                 l_s = (cur.meta or {}).get("start")
-                if l_s is None and cur.this.startswith("0.") and "e" not in cur.this.lower():
+                l_e = (cur.meta or {}).get("end")
+                raw_src = (
+                    source_sql[l_s : l_e + 1]
+                    if isinstance(l_s, int) and isinstance(l_e, int) and 0 <= l_s <= l_e < sql_len
+                    else None
+                )
+                if (
+                    raw_src is not None
+                    and "_" in raw_src
+                    and _DUCKDB_VALID_NUM_LITERAL_RE.match(raw_src) is None
+                ):
+                    # DuckDB parses invalid underscore placement (e.g. `1_e0`, `1._0`, `1e_0`)
+                    # as an implicit alias (`1 AS _e0`), whereas SQLGlot parses it as a number.
+                    cur.meta["duckdb_literal_ambiguous"] = True
+                elif l_s is None and cur.this.startswith("0.") and "e" not in cur.this.lower():
                     # SQLGlot parses leading-dot decimals like `.5` as `0.5` with no `start` offset.
                     cur.set("this", cur.this[1:])
                 else:
@@ -3278,7 +3371,7 @@ def _restore_source_func_names(
                         ):
                             close_brackets_o += 1
                         elif isinstance(p_cur_o, exp.Func) and not isinstance(
-                            p_cur_o, (exp.Cast, exp.TryCast)
+                            p_cur_o, (exp.Cast, exp.TryCast, exp.Binary, exp.Unary)
                         ):
                             close_parens_o += 1
                         if p_cur_o is cur.this:
@@ -3613,7 +3706,7 @@ def _restore_source_func_names(
                             ):
                                 close_brackets_c += 1
                             elif isinstance(p_cur_c, exp.Func) and not isinstance(
-                                p_cur_c, (exp.Cast, exp.TryCast)
+                                p_cur_c, (exp.Cast, exp.TryCast, exp.Binary, exp.Unary)
                             ):
                                 close_parens_c += 1
                             if p_cur_c is cur.this:
@@ -4659,6 +4752,10 @@ def _unaliased_expr_name_groups(
             or any(
                 isinstance(o, exp.Ordered) and (o.meta or {}).get("duckdb_ordered_ambiguous")
                 for o in base_node.find_all(exp.Ordered)
+            )
+            or any(
+                isinstance(lit, exp.Literal) and (lit.meta or {}).get("duckdb_literal_ambiguous")
+                for lit in base_node.find_all(exp.Literal)
             )
         ):
             ambiguous_out.append(True)
