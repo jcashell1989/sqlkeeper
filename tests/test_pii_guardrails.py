@@ -10306,3 +10306,106 @@ class TestCodexRound52PiiFixes:
             hash_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_hash, pii_hash)
             assert "canary" not in str(hash_rows)
             assert str(hash_rows[1][0]).startswith("sha256:")
+
+
+class TestCodexRound53PiiFixes:
+    """Regression tests for Codex round-53 leading-dot source-span precision fixes."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r53_leading_dot_all_binary_ops_and_prefixed_right_operands_precision(self):
+        """Leading-dot unary `+` preserves exact spans across all DuckDB binary operators and right operands."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        pairs = (
+            ("+.1 % id", ".1 % id"),
+            ("+.1 < id", ".1 < id"),
+            ("+.1 ^ id", ".1 ^ id"),
+            ("+.1 ** id", ".1 ** id"),
+            ("+.1 + (id)", ".1 + (id)"),
+            ("+.1 + +id", ".1 + +id"),
+            ("+.1 + -id", ".1 + -id"),
+            ("+.1 + CAST(id AS INT)", ".1 + CAST(id AS INT)"),
+            ("+.1 + CAST(+id AS INT)", ".1 + CAST(+id AS INT)"),
+            ("+.1 + id::INT", ".1 + id::INT"),
+            ("1 + CAST(+id AS INT)", "1 + CAST(id AS INT)"),
+            ("1 % +id", "1 % id"),
+            ("+.1 + .2", ".1 + .2"),
+            ("+.1 + +.2", ".1 + +.2"),
+            ("+.1 + (.2 + id)", ".1 + (.2 + id)"),
+            ("+.1 + CASE WHEN id > 0 THEN 1 ELSE 0 END", ".1 + CASE WHEN id > 0 THEN 1 ELSE 0 END"),
+            ("+.1 + ~id", ".1 + ~id"),
+            ("+.1 + (SELECT 1)", ".1 + (SELECT 1)"),
+            ("+.1 IS DISTINCT FROM id", ".1 IS DISTINCT FROM id"),
+        )
+        for lhs, rhs in pairs:
+            safe_sql = (
+                f"SELECT b FROM (SELECT {lhs} FROM users UNION ALL BY NAME "
+                f"SELECT {rhs}, email FROM users) z(a, b, c)"
+            )
+            restr_sql = (
+                f"SELECT c FROM (SELECT {lhs} FROM users UNION ALL BY NAME "
+                f"SELECT {rhs}, email FROM users) z(a, b, c)"
+            )
+            assert len(analyze_sql_pii(safe_sql, pii_config=pii_block, dialect="duckdb").violations) == 0
+            assert len(analyze_sql_pii(restr_sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(restr_sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(restr_sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["c"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        win_safe = (
+            "SELECT b FROM ("
+            "  SELECT sum(id) OVER w FROM users "
+            "  WINDOW w AS (ORDER BY id ROWS +.1 + (id) PRECEDING) "
+            "  UNION ALL BY NAME "
+            "  SELECT sum(id) OVER v, email FROM users "
+            "  WINDOW v AS (ORDER BY id ROWS .1 + (id) PRECEDING)"
+            ") z(a, b, c)"
+        )
+        win_restr = win_safe.replace("SELECT b FROM", "SELECT c FROM", 1)
+        assert len(analyze_sql_pii(win_safe, pii_config=pii_block, dialect="duckdb").violations) == 0
+        assert len(analyze_sql_pii(win_restr, pii_config=pii_block, dialect="duckdb").violations) == 1
+        # Also verify direct `analyze_query_pii` path (pre-parsed AST + source_sql).
+        import sqlglot
+
+        from sqlkeeper.pii import analyze_query_pii
+
+        stmt_safe = sqlglot.parse_one(win_safe, read="duckdb")
+        stmt_restr = sqlglot.parse_one(win_restr, read="duckdb")
+        assert (
+            len(
+                analyze_query_pii(
+                    stmt_safe, pii_config=pii_block, dialect="duckdb", source_sql=win_safe
+                ).violations
+            )
+            == 0
+        )
+        assert (
+            len(
+                analyze_query_pii(
+                    stmt_restr, pii_config=pii_block, dialect="duckdb", source_sql=win_restr
+                ).violations
+            )
+            == 1
+        )

@@ -3027,6 +3027,7 @@ def _duckdb_unary_plus_prev_tokens() -> frozenset[Any]:
             TokenType.STAR,
             TokenType.SLASH,
             TokenType.DIV,
+            TokenType.MOD,
             TokenType.PERCENT,
             TokenType.CARET,
             TokenType.DSTAR,
@@ -3034,6 +3035,8 @@ def _duckdb_unary_plus_prev_tokens() -> frozenset[Any]:
             TokenType.AMP,
             TokenType.PIPE,
             TokenType.TILDE,
+            TokenType.XOR,
+            TokenType.ESCAPE,
             TokenType.SIMILAR_TO,
             TokenType.GLOB,
             TokenType.EQ,
@@ -3225,7 +3228,11 @@ def _restore_source_func_names(
                 while k >= 0 and pre_toks[k].token_type == TokenType.PLUS:
                     run_len += 1
                     k -= 1
-                uplus_n = max(0, run_len - 1)
+                uplus_n = (
+                    run_len
+                    if (k >= 0 and pre_toks[k].token_type == TokenType.L_PAREN)
+                    else max(0, run_len - 1)
+                )
             else:
                 uplus_n = _count_leading_unary_plus(
                     pre_toks,
@@ -3378,6 +3385,9 @@ def _restore_source_func_names(
                     if isinstance(l_s, int) and isinstance(l_e, int) and 0 <= l_s <= l_e < sql_len
                     else None
                 )
+                is_leading_dot = bool((cur.meta or {}).get("duckdb_leading_dot")) or (
+                    l_s is None and cur.this.startswith("0.")
+                )
                 if (
                     raw_src is not None
                     and "_" in raw_src
@@ -3386,11 +3396,13 @@ def _restore_source_func_names(
                     # DuckDB parses invalid underscore placement (e.g. `1_e0`, `1._0`, `1e_0`)
                     # as an implicit alias (`1 AS _e0`), whereas SQLGlot parses it as a number.
                     cur.meta["duckdb_literal_ambiguous"] = True
-                elif l_s is None and cur.this.startswith("0.") and "e" not in cur.this.lower():
-                    # SQLGlot parses leading-dot decimals like `.5` as `0.5` with no `start` offset.
-                    cur.set("this", cur.this[1:])
                 else:
-                    norm_lit, is_fzero = _normalize_duckdb_numeric_literal(cur.this)
+                    lit_input = (
+                        cur.this[1:]
+                        if is_leading_dot and cur.this.startswith("0.")
+                        else cur.this
+                    )
+                    norm_lit, is_fzero = _normalize_duckdb_numeric_literal(lit_input)
                     if norm_lit != cur.this:
                         cur.set("this", norm_lit)
                     if is_fzero:
@@ -3399,46 +3411,7 @@ def _restore_source_func_names(
                 isinstance(cur.parent, exp.Paren)
                 and (cur.parent.meta or {}).get("duckdb_unary_plus")
             ):
-                eff_lit_start = (cur.meta or {}).get("start")
-                if (
-                    eff_lit_start is None
-                    and isinstance(cur.this, str)
-                    and cur.this.startswith(".")
-                    and isinstance(cur.parent, exp.Binary)
-                    and cur.parent.this is cur
-                    and cur.parent.expression is not None
-                    and "+" in source_sql
-                ):
-                    r_sib_s, _ = _node_source_span(cur.parent.expression)
-                    if r_sib_s is not None and 0 < r_sib_s <= sql_len:
-                        try:
-                            from sqlglot.dialects.dialect import Dialect
-                            from sqlglot.tokens import TokenType
-
-                            bin_op_tt = {
-                                exp.Add: TokenType.PLUS,
-                                exp.Sub: TokenType.DASH,
-                                exp.Mul: TokenType.STAR,
-                                exp.Div: TokenType.SLASH,
-                                exp.IntDiv: TokenType.DIV,
-                                exp.Mod: TokenType.PERCENT,
-                            }.get(type(cur.parent))
-                            if bin_op_tt is not None:
-                                pre_sib = Dialect.get_or_raise(dialect).tokenize(
-                                    source_sql[:r_sib_s]
-                                )
-                                frac_target = cur.this[1:]
-                                if (
-                                    len(pre_sib) >= 3
-                                    and pre_sib[-1].token_type == bin_op_tt
-                                    and pre_sib[-2].token_type == TokenType.NUMBER
-                                    and pre_sib[-2].text == frac_target
-                                    and pre_sib[-3].token_type == TokenType.DOT
-                                ):
-                                    eff_lit_start = pre_sib[-3].start
-                        except Exception:
-                            pass
-                return _wrap_duckdb_uplus_at_offset(cur, eff_lit_start)
+                return _wrap_duckdb_uplus_at_offset(cur, (cur.meta or {}).get("start"))
             return cur
         if (
             dialect == "duckdb"
@@ -4575,8 +4548,13 @@ def _restore_source_func_names(
                                             or inner_toks[k_i - 1].token_type in sub_uplus_prev
                                         )
                                     )
+                                    parsed_raw_ix = (
+                                        _parse_duckdb_with_dot_spans(raw_inner)[0]
+                                        if dialect == "duckdb" and "." in raw_inner
+                                        else sqlglot.parse_one(raw_inner, read=dialect)
+                                    )
                                     parsed_ix = _shift_offsets(
-                                        sqlglot.parse_one(raw_inner, read=dialect),
+                                        parsed_raw_ix,
                                         raw_start,
                                     )
                                     parsed_ix = _restore_source_func_names(
@@ -8244,6 +8222,37 @@ class _PiiAnalyzer:
 # ---------------------------------------------------------------------------
 
 
+def _parse_duckdb_with_dot_spans(sql: str) -> list[exp.Expression]:
+    """Parse DuckDB SQL while attaching exact source spans to leading-dot numeric literals."""
+    from sqlglot.dialects.dialect import Dialect
+    from sqlglot.tokens import TokenType
+
+    dialect_obj = Dialect.get_or_raise("duckdb")
+    tokens = dialect_obj.tokenize(sql)
+    parser = dialect_obj.parser()
+    orig_parse_primary = parser._parse_primary
+
+    def _parse_primary_with_dot_span() -> Any:
+        curr_tok = parser._curr
+        next_tok = parser._next
+        if (
+            curr_tok is not None
+            and curr_tok.token_type == TokenType.DOT
+            and next_tok is not None
+            and next_tok.token_type == TokenType.NUMBER
+        ):
+            node = orig_parse_primary()
+            if isinstance(node, exp.Literal):
+                node.meta["start"] = curr_tok.start
+                node.meta["end"] = next_tok.end
+                node.meta["duckdb_leading_dot"] = True
+            return node
+        return orig_parse_primary()
+
+    parser._parse_primary = _parse_primary_with_dot_span  # type: ignore[method-assign]
+    return [stmt for stmt in parser.parse(tokens, sql) if stmt is not None]
+
+
 def analyze_query_pii(
     stmt: exp.Expression,
     *,
@@ -8255,6 +8264,23 @@ def analyze_query_pii(
     """Analyze a parsed SQL statement for PII / restricted-column exposures."""
     if not pii_config.enabled:
         return PiiAnalysis()
+
+    norm_dialect = dialect.strip().lower() if dialect and dialect.strip() else None
+    if (
+        norm_dialect == "duckdb"
+        and source_sql
+        and "." in source_sql
+        and any(
+            isinstance(n, exp.Literal) and n.is_number and (n.meta or {}).get("start") is None
+            for n in stmt.walk()
+        )
+    ):
+        try:
+            reparsed = _parse_duckdb_with_dot_spans(source_sql)
+            if len(reparsed) == 1 and reparsed[0] == stmt:
+                stmt = reparsed[0]
+        except Exception:
+            pass
 
     rules_list = list(table_rules or [])
     referenced_restricted: set[str] = set()
@@ -8270,7 +8296,6 @@ def analyze_query_pii(
             use_fallback_name_matching=bool(referenced_restricted),
         )
 
-    norm_dialect = dialect.strip().lower() if dialect and dialect.strip() else None
     analyzer = _PiiAnalyzer(
         root_scope,
         pii_config,
@@ -8296,10 +8321,13 @@ def analyze_sql_pii(
 
     norm_dialect = dialect.strip().lower() if dialect and dialect.strip() else None
     try:
-        parsed = sqlglot.parse(sql, dialect=norm_dialect)
+        if norm_dialect == "duckdb" and "." in sql:
+            statements = _parse_duckdb_with_dot_spans(sql)
+        else:
+            parsed = sqlglot.parse(sql, dialect=norm_dialect)
+            statements = [s for s in parsed if s is not None]
     except Exception:
         return PiiAnalysis()
-    statements = [s for s in parsed if s is not None]
     if not statements:
         return PiiAnalysis()
     return analyze_query_pii(
