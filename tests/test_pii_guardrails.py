@@ -9009,3 +9009,162 @@ class TestCodexRound43PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound44PiiFixes:
+    """Regression tests for Codex round-44 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r44_findings_1_to_4_leading_zeros_func_cast_nested_cast_and_distinct_from(self):
+        """Leading zeros in subscript offsets, unary `+` on funcs/cols/cases before `::`, nested cast boundaries, and `IS [NOT] DISTINCT FROM +2` align."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        aligned_cases = (
+            (
+                "SELECT b FROM ("
+                "  SELECT [1][[1][1]+2+00] "
+                "  UNION ALL BY NAME "
+                "  SELECT [1][[1][1]+2+0], email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT [1][[1][1]+02+00] "
+                "  UNION ALL BY NAME "
+                "  SELECT [1][[1][1]+2+0], email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +abs(1)::INT "
+                "  UNION ALL BY NAME "
+                "  SELECT +CAST(abs(1) AS INT), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +main.abs(1)::INT "
+                "  UNION ALL BY NAME "
+                "  SELECT +CAST(main.abs(1) AS INT), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +id::INT FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT +CAST(id AS INT), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +[1][1]::INT "
+                "  UNION ALL BY NAME "
+                "  SELECT +CAST([1][1] AS INT), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +(1+2::INT)::INT "
+                "  UNION ALL BY NAME "
+                "  SELECT +((1+2::INT)::INT), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +(1+CASE WHEN 1=1 THEN 2 END)::INT "
+                "  UNION ALL BY NAME "
+                "  SELECT +((1+CASE WHEN 1=1 THEN 2 END)::INT), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT 1 IS NOT DISTINCT FROM +2 "
+                "  UNION ALL BY NAME "
+                "  SELECT 1 IS NOT DISTINCT FROM (+2), email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT 1 IS DISTINCT FROM +2 "
+                "  UNION ALL BY NAME "
+                "  SELECT 1 IS DISTINCT FROM (+2), email FROM users"
+                ") z(a, b)"
+            ),
+        )
+        for sql in aligned_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r44_finding5_stacked_unary_plus_does_not_unwrap_to_inner_literal(self):
+        """DuckDB unary `+` wrappers are not unwrapped into bare inner literals or lower-depth unary `+`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        safe_cases = (
+            (
+                "SELECT b FROM ("
+                "  SELECT ++(1) "
+                "  UNION ALL BY NAME "
+                "  SELECT +(1), email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +(1) "
+                "  UNION ALL BY NAME "
+                "  SELECT 1, email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +abs(1) "
+                "  UNION ALL BY NAME "
+                "  SELECT abs(1), email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT CAST(+abs(1) AS INT) "
+                "  UNION ALL BY NAME "
+                "  SELECT +abs(1)::INT, email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT 1 IS NOT DISTINCT FROM +2 "
+                "  UNION ALL BY NAME "
+                "  SELECT 1 IS NOT DISTINCT FROM 2, email FROM users"
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in safe_cases:
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]
