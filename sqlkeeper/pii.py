@@ -1681,8 +1681,7 @@ def _expr_alias_could_match(
     cmp_alias_funcs = alias_funcs
     cmp_expr_funcs = expr_funcs
     if (
-        not allow_ambiguous_ops
-        and "list_value" in cmp_alias_funcs
+        "list_value" in cmp_alias_funcs
         and "list_value" in cmp_expr_funcs
         and ("main.list_value(" in _ascii_lower(alias_key))
         != ("main.list_value(" in _ascii_lower(expr_sql))
@@ -2434,14 +2433,52 @@ def _has_infix_is_not_bool(
 
         d_inst = Dialect.get_or_raise(dialect)
         if lhs_end is not None and 0 <= lhs_end < len(source_sql):
+            skip_is_bool = 0
+            for sub in lhs.find_all(exp.Is):
+                if isinstance(sub.expression, exp.Boolean):
+                    _, sub_end = _node_source_span(sub.this) if sub.this is not None else (None, None)
+                    if sub_end is None:
+                        return None
+                    if sub_end == lhs_end:
+                        skip_is_bool += 1
             after_toks = d_inst.tokenize(source_sql[lhs_end + 1 :])
-            for ti, tok in enumerate(after_toks):
-                if tok.token_type == TokenType.R_PAREN:
-                    continue
-                if tok.token_type == TokenType.IS:
-                    return ti + 1 < len(after_toks) and after_toks[ti + 1].token_type == TokenType.NOT
-                return False
-            return False
+            stop_toks = {
+                TokenType.COMMA,
+                TokenType.SEMICOLON,
+                TokenType.FROM,
+                TokenType.WHERE,
+                TokenType.UNION,
+                TokenType.INTERSECT,
+                TokenType.EXCEPT,
+                TokenType.ORDER_BY,
+                TokenType.LIMIT,
+            }
+            bool_toks = {TokenType.TRUE, TokenType.FALSE}
+            n_after = len(after_toks)
+            ti = 0
+            while ti < n_after:
+                tt = after_toks[ti].token_type
+                if tt in stop_toks:
+                    break
+                if tt == TokenType.IS:
+                    if (
+                        ti + 2 < n_after
+                        and after_toks[ti + 1].token_type == TokenType.NOT
+                        and after_toks[ti + 2].token_type in bool_toks
+                    ):
+                        if skip_is_bool > 0:
+                            skip_is_bool -= 1
+                            ti += 3
+                            continue
+                        return True
+                    if ti + 1 < n_after and after_toks[ti + 1].token_type in bool_toks:
+                        if skip_is_bool > 0:
+                            skip_is_bool -= 1
+                            ti += 2
+                            continue
+                        return False
+                ti += 1
+            return None
         if proj_tokens:
             is_indices = [i for i, t in enumerate(proj_tokens) if t.token_type == TokenType.IS]
             if len(is_indices) == 1:
@@ -2616,11 +2653,6 @@ def _canonicalize_duckdb_ast(
                 expression=exp.Anonymous(this="list_value", expressions=list(cur.expressions)),
             )
         if isinstance(cur, exp.Bracket):
-            raw_br = (cur.meta or {}).get("duckdb_raw_bracket_exprs")
-            if raw_br:
-                cur.meta["duckdb_raw_bracket_exprs"] = [
-                    _rewrite(item.copy(), in_window_target=False) for item in raw_br
-                ]
             return cur
         if isinstance(cur, exp.Not) and cur.this is not None:
             inner = cur.this
@@ -2848,6 +2880,10 @@ def _restore_source_func_names(
                     cur.meta["duckdb_array_ambiguous"] = True
             return cur
         if isinstance(cur, exp.Bracket) and cur.this is not None and cur.expressions:
+            # SQLGlot preserves slice bounds (`'ab'[1:2]`, `[1][1+0:1]`) natively without
+            # index-offset folding; leave exp.Slice untouched.
+            if any(isinstance(ix, exp.Slice) for ix in cur.expressions):
+                return cur
             restored_br = False
             try:
                 from sqlglot.dialects.dialect import Dialect
@@ -2919,58 +2955,135 @@ def _restore_source_func_names(
                             and close_tok_end is not None
                             and open_end <= close_tok_start <= sql_len
                         ):
-                            raw_inner = source_sql[open_end:close_tok_start].strip()
+                            raw_slice = source_sql[open_end:close_tok_start]
+                            raw_inner = raw_slice.strip()
+                            raw_start = open_end + (len(raw_slice) - len(raw_slice.lstrip()))
                             if raw_inner:
                                 inner_toks = d_inst.tokenize(raw_inner)
-                                # Detect unary `+` tokens (which SQLGlot strips, e.g. `[1][+1]`).
-                                has_leading_uplus = (
-                                    bool(inner_toks)
-                                    and inner_toks[0].token_type == TokenType.PLUS
-                                )
-                                has_nested_uplus = False
-                                for k_i in range(1, len(inner_toks)):
-                                    if inner_toks[k_i].token_type == TokenType.PLUS and inner_toks[
-                                        k_i - 1
-                                    ].token_type not in (
-                                        TokenType.VAR,
-                                        TokenType.IDENTIFIER,
-                                        TokenType.NUMBER,
-                                        TokenType.STRING,
-                                        TokenType.R_PAREN,
-                                        TokenType.R_BRACKET,
-                                    ):
-                                        has_nested_uplus = True
-                                        break
-                                if has_nested_uplus:
-                                    cur.meta["duckdb_bracket_ambiguous"] = True
-                                elif has_leading_uplus:
-                                    body_sql = raw_inner[inner_toks[0].end + 1 :].strip()
-                                    simple_uplus = len(inner_toks) == 2 or (
-                                        len(inner_toks) >= 3
-                                        and inner_toks[1].token_type == TokenType.L_PAREN
-                                        and inner_toks[-1].token_type == TokenType.R_PAREN
-                                        and _unwrap_outer_parens(body_sql) != body_sql
-                                    )
-                                    if body_sql and simple_uplus:
-                                        parsed_ix = _restore_source_func_names(
-                                            sqlglot.parse_one(body_sql, read=dialect),
-                                            body_sql,
-                                            dialect,
+                                # Never recursively reparse nested `[` subscripts (prevents O(2^n)
+                                # blowup on `[1][[1][...]]`). Instead unwrap SQLGlot's `-1` offset
+                                # directly on the already-restored AST child when unambiguous.
+                                if any(t.token_type == TokenType.L_BRACKET for t in inner_toks):
+                                    has_top_level_op = False
+                                    bd = 0
+                                    pd = 0
+                                    for t in inner_toks:
+                                        tt2 = t.token_type
+                                        if tt2 == TokenType.L_BRACKET:
+                                            bd += 1
+                                        elif tt2 == TokenType.R_BRACKET and bd > 0:
+                                            bd -= 1
+                                        elif tt2 == TokenType.L_PAREN:
+                                            pd += 1
+                                        elif tt2 == TokenType.R_PAREN and pd > 0:
+                                            pd -= 1
+                                        elif bd == 0 and pd == 0 and tt2 in (
+                                            TokenType.PLUS,
+                                            TokenType.DASH,
+                                            TokenType.STAR,
+                                            TokenType.SLASH,
+                                            TokenType.PERCENT,
+                                            TokenType.COLON,
+                                        ):
+                                            has_top_level_op = True
+                                            break
+                                    if (
+                                        not has_top_level_op
+                                        and len(cur.expressions) == 1
+                                        and isinstance(cur.expressions[0], exp.Add)
+                                        and isinstance(cur.expressions[0].expression, exp.Neg)
+                                        and isinstance(
+                                            cur.expressions[0].expression.this, exp.Literal
                                         )
-                                        uplus_node = exp.Paren(this=parsed_ix)
-                                        uplus_node.meta["duckdb_unary_plus"] = True
-                                        cur.meta["duckdb_raw_bracket_exprs"] = [uplus_node]
+                                        and cur.expressions[0].expression.this.this == "1"
+                                        and cur.expressions[0].this is not None
+                                    ):
+                                        cur.set("expressions", [cur.expressions[0].this])
+                                        cur.meta["duckdb_raw_bracket"] = True
                                         cur.meta["duckdb_bracket_close_end"] = close_tok_end
                                         restored_br = True
-                                    else:
-                                        cur.meta["duckdb_bracket_ambiguous"] = True
                                 else:
-                                    parsed_ix = sqlglot.parse_one(raw_inner, read=dialect)
-                                    cur.meta["duckdb_raw_bracket_exprs"] = [
-                                        _restore_source_func_names(parsed_ix, raw_inner, dialect)
-                                    ]
-                                    cur.meta["duckdb_bracket_close_end"] = close_tok_end
-                                    restored_br = True
+                                    def _shift_offsets(
+                                        expr_node: exp.Expression, delta: int
+                                    ) -> exp.Expression:
+                                        for n_sub in expr_node.walk():
+                                            m = n_sub.meta
+                                            if not m:
+                                                continue
+                                            if isinstance(m.get("start"), int):
+                                                m["start"] += delta
+                                            if isinstance(m.get("end"), int):
+                                                m["end"] += delta
+                                        return expr_node
+
+                                    # Detect unary `+` tokens (which SQLGlot strips, e.g. `[1][+1]`).
+                                    has_leading_uplus = (
+                                        bool(inner_toks)
+                                        and inner_toks[0].token_type == TokenType.PLUS
+                                    )
+                                    has_nested_uplus = False
+                                    for k_i in range(1, len(inner_toks)):
+                                        if inner_toks[k_i].token_type == TokenType.PLUS and inner_toks[
+                                            k_i - 1
+                                        ].token_type not in (
+                                            TokenType.VAR,
+                                            TokenType.IDENTIFIER,
+                                            TokenType.NUMBER,
+                                            TokenType.STRING,
+                                            TokenType.R_PAREN,
+                                            TokenType.R_BRACKET,
+                                        ):
+                                            has_nested_uplus = True
+                                            break
+                                    if has_nested_uplus:
+                                        cur.meta["duckdb_bracket_ambiguous"] = True
+                                    elif has_leading_uplus:
+                                        body_raw = raw_inner[inner_toks[0].end + 1 :]
+                                        body_sql = body_raw.strip()
+                                        body_start = (
+                                            raw_start
+                                            + inner_toks[0].end
+                                            + 1
+                                            + (len(body_raw) - len(body_raw.lstrip()))
+                                        )
+                                        simple_uplus = len(inner_toks) == 2 or (
+                                            len(inner_toks) >= 3
+                                            and inner_toks[1].token_type == TokenType.L_PAREN
+                                            and inner_toks[-1].token_type == TokenType.R_PAREN
+                                            and _unwrap_outer_parens(body_sql) != body_sql
+                                        )
+                                        if body_sql and simple_uplus:
+                                            parsed_ix = _shift_offsets(
+                                                sqlglot.parse_one(body_sql, read=dialect),
+                                                body_start,
+                                            )
+                                            parsed_ix = _restore_source_func_names(
+                                                parsed_ix, source_sql, dialect
+                                            )
+                                            uplus_node = exp.Paren(this=parsed_ix)
+                                            uplus_node.meta["duckdb_unary_plus"] = True
+                                            cur.set("expressions", [uplus_node])
+                                            cur.meta["duckdb_raw_bracket"] = True
+                                            cur.meta["duckdb_bracket_close_end"] = close_tok_end
+                                            restored_br = True
+                                        else:
+                                            cur.meta["duckdb_bracket_ambiguous"] = True
+                                    else:
+                                        parsed_ix = _shift_offsets(
+                                            sqlglot.parse_one(raw_inner, read=dialect),
+                                            raw_start,
+                                        )
+                                        cur.set(
+                                            "expressions",
+                                            [
+                                                _restore_source_func_names(
+                                                    parsed_ix, source_sql, dialect
+                                                )
+                                            ],
+                                        )
+                                        cur.meta["duckdb_raw_bracket"] = True
+                                        cur.meta["duckdb_bracket_close_end"] = close_tok_end
+                                        restored_br = True
             except Exception:
                 restored_br = False
             if not restored_br:
@@ -3096,17 +3209,12 @@ def _render_expr_sql(rnode: exp.Expression, dialect: str | None) -> str:
         for a in rnode.find_all(exp.Array)
     )
     has_raw_bracket = any(
-        isinstance(b, exp.Bracket) and bool((b.meta or {}).get("duckdb_raw_bracket_exprs"))
+        isinstance(b, exp.Bracket) and bool((b.meta or {}).get("duckdb_raw_bracket"))
         for b in rnode.find_all(exp.Bracket)
     )
     has_unary_plus = any(
         isinstance(p, exp.Paren) and (p.meta or {}).get("duckdb_unary_plus")
         for p in rnode.find_all(exp.Paren)
-    ) or any(
-        isinstance(p, exp.Paren) and (p.meta or {}).get("duckdb_unary_plus")
-        for b in rnode.find_all(exp.Bracket)
-        for item in ((b.meta or {}).get("duckdb_raw_bracket_exprs") or ())
-        for p in item.find_all(exp.Paren)
     )
     if not has_infix_pow and not has_array_kw and not has_raw_bracket and not has_unary_plus:
         return rnode.sql(dialect=dialect) if dialect else rnode.sql()
@@ -3163,9 +3271,8 @@ def _render_expr_sql(rnode: exp.Expression, dialect: str | None) -> str:
         orig_br_handler = getattr(gen, "bracket_sql", None)
 
         def _render_bracket(self: Any, e: exp.Bracket) -> str:
-            raw_exprs = (e.meta or {}).get("duckdb_raw_bracket_exprs")
-            if raw_exprs:
-                idxs = ", ".join(self.sql(item) for item in raw_exprs)
+            if (e.meta or {}).get("duckdb_raw_bracket"):
+                idxs = ", ".join(self.sql(item) for item in e.expressions)
                 return f"{self.sql(e, 'this')}[{idxs}]"
             if orig_br is not None:
                 return orig_br(self, e)

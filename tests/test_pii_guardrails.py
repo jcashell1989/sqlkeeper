@@ -8232,3 +8232,135 @@ class TestCodexRound37PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound38PiiFixes:
+    """Regression tests for Codex round-38 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r38_findings_1_to_3_slices_cast_is_not_true_and_subscript_offsets(self):
+        """Slices preserve names, cast/bracket/nested IS NOT TRUE separate, and subscript offsets shift."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        cases = (
+            # Finding 1: slice expression
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT 'ab'[1:2] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "\'ab\'[1:2]", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+            # Finding 2: cast, bracket, and nested predicate operands with IS NOT TRUE vs NOT ... IS TRUE
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT 1::INT IS NOT TRUE "
+                    "  UNION ALL BY NAME "
+                    "  SELECT NOT 1::INT IS TRUE, email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT [1][1] IS NOT TRUE "
+                    "  UNION ALL BY NAME "
+                    "  SELECT NOT [1][1] IS TRUE, email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT (1 IS TRUE) IS NOT TRUE "
+                    "  UNION ALL BY NAME "
+                    "  SELECT NOT (1 IS TRUE) IS TRUE, email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            # Finding 3: restored subscript expressions keep exact source_sql offsets
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT [1][(1 IS NOT TRUE)::INT] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [1][(NOT 1 IS TRUE)::INT], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+        )
+        for col_name, sql in cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col_name], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(
+                [col_name], [[None], ["canary"]], None, a_hash, pii_hash
+            )
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r38_finding4_masked_subscript_preserves_list_value_qualification(self):
+        """`[NULL][1+0]` does not falsely match unqualified `list_value(NULL)[(1 + 0)]`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+        sql = (
+            "SELECT b FROM ("
+            "  SELECT [NULL][1+0] "
+            "  UNION ALL BY NAME "
+            '  SELECT id AS "list_value(NULL)[(1 + 0)]", email FROM users'
+            ") z(a, b, c)"
+        )
+        assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+        a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+        red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+        assert red_rows == [[None], [1]]
+        a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+        hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+        assert hash_rows == [[None], [1]]
+
+    def test_r38_finding5_nested_subscripts_stay_linear(self, monkeypatch):
+        """Deeply nested brackets `[1][[1][...]]` do not cause exponential re-parsing or copying."""
+        import sqlkeeper.pii as pii_mod
+
+        pii_block, _, _ = self._configs()
+        orig_restore = pii_mod._restore_source_func_names
+
+        for depth in (5, 8, 16):
+            calls = 0
+
+            def _counted(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig_restore(*args, **kwargs)
+
+            monkeypatch.setattr(pii_mod, "_restore_source_func_names", _counted)
+            sql = "SELECT " + "[1][" * depth + "1" + "]" * depth
+            analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb")
+            assert calls <= 4, f"depth {depth} triggered {calls} _restore_source_func_names calls"
