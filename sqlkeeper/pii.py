@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -2321,40 +2322,74 @@ def _projection_source_tokens(
             s, _ = _node_source_span(from_node)
             if s is not None:
                 anchor_offset = s
-    if anchor_offset is None or anchor_offset <= 0 or anchor_offset > len(source_sql):
-        return None
 
     try:
         from sqlglot.dialects.dialect import Dialect
         from sqlglot.tokens import TokenType
 
         d_inst = Dialect.get_or_raise(dialect)
-        # Walk backward from the anchor offset to find the enclosing SELECT keyword.
-        prefix_toks = d_inst.tokenize(source_sql[:anchor_offset])
-        p_depth = 0
-        b_depth = 0
-        c_depth = 0
         sel_start_char: int | None = None
-        for idx in range(len(prefix_toks) - 1, -1, -1):
-            tt = prefix_toks[idx].token_type
-            if tt == TokenType.R_PAREN:
-                p_depth += 1
-            elif tt == TokenType.L_PAREN:
-                if p_depth > 0:
-                    p_depth -= 1
-            elif tt == TokenType.R_BRACKET:
-                b_depth += 1
-            elif tt == TokenType.L_BRACKET:
-                if b_depth > 0:
-                    b_depth -= 1
-            elif tt == TokenType.R_BRACE:
-                c_depth += 1
-            elif tt == TokenType.L_BRACE:
-                if c_depth > 0:
-                    c_depth -= 1
-            elif tt == TokenType.SELECT and p_depth == 0 and b_depth == 0 and c_depth == 0:
-                sel_start_char = prefix_toks[idx].end + 1
-                break
+        if anchor_offset is not None and 0 < anchor_offset <= len(source_sql):
+            # Walk backward from the anchor offset to find the enclosing SELECT keyword.
+            prefix_toks = d_inst.tokenize(source_sql[:anchor_offset])
+            p_depth = 0
+            b_depth = 0
+            c_depth = 0
+            for idx in range(len(prefix_toks) - 1, -1, -1):
+                tt = prefix_toks[idx].token_type
+                if tt == TokenType.R_PAREN:
+                    p_depth += 1
+                elif tt == TokenType.L_PAREN:
+                    if p_depth > 0:
+                        p_depth -= 1
+                elif tt == TokenType.R_BRACKET:
+                    b_depth += 1
+                elif tt == TokenType.L_BRACKET:
+                    if b_depth > 0:
+                        b_depth -= 1
+                elif tt == TokenType.R_BRACE:
+                    c_depth += 1
+                elif tt == TokenType.L_BRACE:
+                    if c_depth > 0:
+                        c_depth -= 1
+                elif tt == TokenType.SELECT and p_depth == 0 and b_depth == 0 and c_depth == 0:
+                    sel_start_char = prefix_toks[idx].end + 1
+                    break
+        else:
+            # FROM-less, offset-less SELECT (e.g. `SELECT +CAST(NULL AS INT)`): match
+            # 1-to-1 source-order AST Select ordinal to the corresponding SELECT token.
+            root_expr: exp.Expression = select_expr
+            while root_expr.parent is not None:
+                root_expr = root_expr.parent
+            all_selects: list[exp.Select] = []
+
+            def _collect_selects_source_order(cur_n: exp.Expression) -> None:
+                with_n = (
+                    cur_n.args.get("with_") if isinstance(cur_n, (exp.Select, exp.Union)) else None
+                )
+                if isinstance(with_n, exp.Expression):
+                    _collect_selects_source_order(with_n)
+                if isinstance(cur_n, exp.Select):
+                    all_selects.append(cur_n)
+                for k_n, v_n in cur_n.args.items():
+                    if k_n == "with_":
+                        continue
+                    if isinstance(v_n, exp.Expression):
+                        _collect_selects_source_order(v_n)
+                    elif isinstance(v_n, list):
+                        for item_n in v_n:
+                            if isinstance(item_n, exp.Expression):
+                                _collect_selects_source_order(item_n)
+
+            _collect_selects_source_order(root_expr)
+            select_toks = [
+                t for t in d_inst.tokenize(source_sql) if t.token_type == TokenType.SELECT
+            ]
+            if len(all_selects) == len(select_toks):
+                for s_ord, s_node in enumerate(all_selects):
+                    if s_node is select_expr:
+                        sel_start_char = select_toks[s_ord].end + 1
+                        break
         if sel_start_char is None or sel_start_char >= len(source_sql):
             return None
 
@@ -2603,6 +2638,7 @@ def _canonicalize_duckdb_ast(
                 and not inner_neg.is_string
                 and isinstance(inner_neg.this, str)
                 and "e" not in inner_neg.this.lower()
+                and not (inner_neg.meta or {}).get("duckdb_float_zero")
             ):
                 try:
                     if Decimal(inner_neg.this) == 0:
@@ -2645,11 +2681,13 @@ def _canonicalize_duckdb_ast(
             isinstance(cur, exp.Literal)
             and not cur.is_string
             and isinstance(cur.this, str)
-            and len(cur.this) > 1
-            and cur.this[0] == "0"
-            and cur.this.isdigit()
         ):
-            return exp.Literal.number(str(int(cur.this)))
+            norm_lit, is_fzero = _normalize_duckdb_numeric_literal(cur.this)
+            if norm_lit != cur.this:
+                out_lit = exp.Literal.number(norm_lit)
+                if is_fzero or (cur.meta or {}).get("duckdb_float_zero"):
+                    out_lit.meta["duckdb_float_zero"] = True
+                return out_lit
         if isinstance(cur, exp.Boolean):
             return exp.Cast(
                 this=exp.Literal.string("t" if cur.this else "f"),
@@ -2852,6 +2890,37 @@ _SKIP_SOURCE_FUNC_RESTORE_TYPES = (
 )
 
 
+def _normalize_duckdb_numeric_literal(raw: str) -> tuple[str, bool]:
+    """Normalize a DuckDB numeric literal to match DuckDB's column-name formatting.
+
+    Returns ``(normalized_text, is_float_zero)`` where ``is_float_zero`` tracks
+    scientific-notation zeros (e.g. ``0e0``) whose negation keeps ``-0.0`` in DuckDB.
+    """
+    cleaned = raw.replace("_", "")
+    if not cleaned:
+        return raw, False
+    if "e" in cleaned or "E" in cleaned:
+        try:
+            fval = float(cleaned)
+            if math.isfinite(fval):
+                return str(fval), (fval == 0.0)
+        except Exception:
+            pass
+        return cleaned, False
+    if "." in cleaned:
+        int_part, frac_part = cleaned.split(".", 1)
+        if (not int_part or int_part.isdigit()) and (not frac_part or frac_part.isdigit()):
+            if not frac_part:
+                return (str(int(int_part)) if int_part else "0"), False
+            if not int_part:
+                return f".{frac_part}", False
+            return f"{int(int_part)}.{frac_part}", False
+        return cleaned, False
+    if cleaned.isdigit():
+        return str(int(cleaned)), False
+    return cleaned, False
+
+
 def _duckdb_unary_plus_prev_tokens() -> frozenset[Any]:
     from sqlglot.tokens import TokenType
 
@@ -2895,8 +2964,19 @@ def _duckdb_unary_plus_prev_tokens() -> frozenset[Any]:
             TokenType.FROM,
             TokenType.WHERE,
             TokenType.ON,
+            TokenType.GROUP_BY,
             TokenType.HAVING,
             TokenType.QUALIFY,
+            TokenType.ORDER_BY,
+            TokenType.PARTITION_BY,
+            TokenType.CLUSTER_BY,
+            TokenType.DISTRIBUTE_BY,
+            TokenType.SORT_BY,
+            TokenType.ROWS,
+            TokenType.RANGE,
+            TokenType.WINDOW,
+            TokenType.OVER,
+            TokenType.FILTER,
             TokenType.LIMIT,
             TokenType.OFFSET,
             TokenType.VALUES,
@@ -3125,13 +3205,17 @@ def _restore_source_func_names(
             and isinstance(cur, exp.Literal)
             and not cur.is_string
         ):
-            if (
-                isinstance(cur.this, str)
-                and len(cur.this) > 1
-                and cur.this[0] == "0"
-                and cur.this.isdigit()
-            ):
-                cur.set("this", str(int(cur.this)))
+            if isinstance(cur.this, str):
+                l_s = (cur.meta or {}).get("start")
+                if l_s is None and cur.this.startswith("0.") and "e" not in cur.this.lower():
+                    # SQLGlot parses leading-dot decimals like `.5` as `0.5` with no `start` offset.
+                    cur.set("this", cur.this[1:])
+                else:
+                    norm_lit, is_fzero = _normalize_duckdb_numeric_literal(cur.this)
+                    if norm_lit != cur.this:
+                        cur.set("this", norm_lit)
+                    if is_fzero:
+                        cur.meta["duckdb_float_zero"] = True
             if not (
                 isinstance(cur.parent, exp.Paren)
                 and (cur.parent.meta or {}).get("duckdb_unary_plus")
@@ -3170,8 +3254,37 @@ def _restore_source_func_names(
                 from sqlglot.dialects.dialect import Dialect
                 from sqlglot.tokens import TokenType
 
-                r_end_o, _, _ = _find_rightmost_end(cur.this)
-                if r_end_o is not None and 0 <= r_end_o < sql_len:
+                r_end_o, r_node_o, r_is_closed_o = _find_rightmost_end(cur.this)
+                if r_end_o is not None and r_node_o is not None and 0 <= r_end_o < sql_len:
+                    close_parens_o = 0
+                    close_brackets_o = 0
+                    if r_is_closed_o:
+                        prev_no: exp.Expression = r_node_o
+                        p_cur_o: exp.Expression | None = (
+                            None if r_node_o is cur.this else r_node_o.parent
+                        )
+                    else:
+                        prev_no = r_node_o
+                        p_cur_o = r_node_o
+                    while p_cur_o is not None:
+                        if isinstance(p_cur_o, exp.Paren) and not (p_cur_o.meta or {}).get(
+                            "duckdb_synthetic_uplus"
+                        ) or isinstance(p_cur_o, (exp.Cast, exp.TryCast)) and (
+                            p_cur_o.meta or {}
+                        ).get("duckdb_prefix_cast"):
+                            close_parens_o += 1
+                        elif isinstance(p_cur_o, exp.Array) or (
+                            isinstance(p_cur_o, exp.Bracket) and prev_no is not p_cur_o.this
+                        ):
+                            close_brackets_o += 1
+                        elif isinstance(p_cur_o, exp.Func) and not isinstance(
+                            p_cur_o, (exp.Cast, exp.TryCast)
+                        ):
+                            close_parens_o += 1
+                        if p_cur_o is cur.this:
+                            break
+                        prev_no = p_cur_o
+                        p_cur_o = p_cur_o.parent
                     after_o = Dialect.get_or_raise(dialect).tokenize(source_sql[r_end_o + 1 :])
                     p_do = 0
                     b_do = 0
@@ -3185,6 +3298,8 @@ def _restore_source_func_names(
                         elif tt_o == TokenType.R_PAREN:
                             if p_do > 0:
                                 p_do -= 1
+                            elif close_parens_o > 0:
+                                close_parens_o -= 1
                             else:
                                 break
                         elif tt_o == TokenType.L_BRACKET:
@@ -3192,9 +3307,16 @@ def _restore_source_func_names(
                         elif tt_o == TokenType.R_BRACKET:
                             if b_do > 0:
                                 b_do -= 1
+                            elif close_brackets_o > 0:
+                                close_brackets_o -= 1
                             else:
                                 break
-                        elif p_do == 0 and b_do == 0:
+                        elif (
+                            p_do == 0
+                            and b_do == 0
+                            and close_parens_o == 0
+                            and close_brackets_o == 0
+                        ):
                             up_o = tok_o.text.upper()
                             if tt_o in (
                                 TokenType.COMMA,
@@ -4616,6 +4738,7 @@ def _unaliased_expr_name_groups(
             or base_node.find(exp.Array) is not None
             or base_node.find(exp.Bracket) is not None
             or base_node.find(exp.Is) is not None
+            or base_node.find(exp.Neg) is not None
         )
 
         expanded_forms: list[str] = []
@@ -4739,6 +4862,15 @@ def _unaliased_expr_name_groups(
             or (restored_uplus_count > proj_uplus_count and not expanded_win)
         ):
             ambiguous_out.append(True)
+    elif (
+        dialect == "duckdb"
+        and proj_tokens is None
+        and source_sql
+        and "+" in source_sql
+        and _node_source_span(expr) == (None, None)
+        and ambiguous_out is not None
+    ):
+        ambiguous_out.append(True)
     expanded = _add_sql_forms(restored_expr, already_restored=True)
 
     # Unwrap outer parentheses for engine-default naming rules (never strip DuckDB unary `+`).

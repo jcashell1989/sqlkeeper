@@ -9485,3 +9485,177 @@ class TestCodexRound46PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound47PiiFixes:
+    """Regression tests for Codex round-47 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r47_findings_1_to_4_paren_order_window_uplus_numeric_literals_and_fromless_selects(
+        self,
+    ):
+        """Parenthesized ORDER BY NULLS LAST, ORDER/PARTITION BY +id, decimal/scientific literals, and FROM-less offset-less unary `+` enforce accurately."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        blocked_cases = (
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT +sum(id) OVER (ORDER BY (id)) FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +sum(id) OVER (ORDER BY (id) NULLS LAST), email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT +sum(id) OVER (ORDER BY id) FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +sum(id) OVER (ORDER BY +id), email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT +sum(id) OVER (PARTITION BY id) FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +sum(id) OVER (PARTITION BY +id), email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT b FROM ("
+                    "  SELECT +01.0 FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +1.0, email FROM users"
+                    ") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    "SELECT b FROM ("
+                    "  SELECT +1e2 FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +100.0, email FROM users"
+                    ") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT -0e0 FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT -0.0, email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT +.5 FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +0.5, email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT +CAST(NULL AS INT) "
+                    "  UNION ALL BY NAME "
+                    "  SELECT CAST(NULL AS INT), email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT +[] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [], email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+        )
+        for sql, out_col in blocked_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r47_precision_controls(self):
+        """Distinct parenthesized NULLS LAST, ORDER/PARTITION BY +id, leading-dot decimals, and FROM-less `+CAST` keep safe column `b` unblocked."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        safe_cases = (
+            (
+                "SELECT b FROM ("
+                "  SELECT +sum(id) OVER (ORDER BY (id)) FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT +sum(id) OVER (ORDER BY (id) NULLS LAST), email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +sum(id) OVER (ORDER BY id) FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT +sum(id) OVER (ORDER BY +id), email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +CAST(NULL AS INT) "
+                "  UNION ALL BY NAME "
+                "  SELECT CAST(NULL AS INT), email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +.5 FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT +0.5, email FROM users"
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in safe_cases:
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]
