@@ -2921,6 +2921,9 @@ _SKIP_SOURCE_FUNC_RESTORE_TYPES = (
 _DUCKDB_VALID_NUM_LITERAL_RE = re.compile(
     r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$"
 )
+_DUCKDB_INVALID_UNDERSCORE_NUM_RE = re.compile(
+    r"(?:\d|\.)[0-9_]*_(?:[eE.]|[+-])|(?:[eE][+-]?|\.)_[0-9A-Za-z_]*"
+)
 _DUCKDB_MAX_UHUGEINT = (1 << 128) - 1
 
 
@@ -2928,7 +2931,8 @@ def _normalize_duckdb_numeric_literal(raw: str) -> tuple[str, bool]:
     """Normalize a DuckDB numeric literal to match DuckDB's column-name formatting.
 
     Returns ``(normalized_text, is_float_zero)`` where ``is_float_zero`` tracks
-    scientific-notation zeros (e.g. ``0e0``) whose negation keeps ``-0.0`` in DuckDB.
+    floating-point zeros (e.g. ``0e0``, ``>38``-digit zero decimals) whose negation
+    keeps ``-0.0`` in DuckDB.
     """
     cleaned = raw.replace("_", "")
     if not cleaned:
@@ -2946,37 +2950,37 @@ def _normalize_duckdb_numeric_literal(raw: str) -> tuple[str, bool]:
     if "." in cleaned:
         int_part, frac_part = cleaned.split(".", 1)
         if (not int_part or int_part.isdigit()) and (not frac_part or frac_part.isdigit()):
-            if not frac_part:
-                if int_part:
-                    ival = int(int_part)
-                    if ival > _DUCKDB_MAX_UHUGEINT:
-                        try:
-                            fval = float(int_part)
-                            return ("1e1000" if math.isinf(fval) else str(fval)), False
-                        except Exception:
-                            return str(ival), False
-                    return str(ival), False
-                return "0", False
             if len(int_part) + len(frac_part) > 38:
-                # DuckDB promotes >38-digit decimals to DOUBLE.
+                # DuckDB promotes >38-digit decimals (including trailing-dot `100...0.`) to DOUBLE.
+                int_sig = int_part.lstrip("0")
+                if len(int_sig) > 309:
+                    return "1e1000", False
                 try:
                     fval = float(cleaned)
-                    return ("1e1000" if math.isinf(fval) else str(fval)), False
+                    if math.isinf(fval):
+                        return "1e1000", False
+                    return str(fval), (fval == 0.0)
                 except Exception:
                     pass
+            if not frac_part:
+                return (int_part.lstrip("0") or "0"), False
             if not int_part:
                 return f".{frac_part}", False
-            return f"{int(int_part)}.{frac_part}", False
+            return f"{int_part.lstrip('0') or '0'}.{frac_part}", False
         return cleaned, False
     if cleaned.isdigit():
-        ival = int(cleaned)
-        if ival > _DUCKDB_MAX_UHUGEINT:
+        stripped = cleaned.lstrip("0") or "0"
+        if len(stripped) > 309:
+            return "1e1000", False
+        if len(stripped) > 39 or (len(stripped) == 39 and int(stripped) > _DUCKDB_MAX_UHUGEINT):
             try:
-                fval = float(cleaned)
-                return ("1e1000" if math.isinf(fval) else str(fval)), False
+                fval = float(stripped)
+                if math.isinf(fval):
+                    return "1e1000", False
+                return str(fval), (fval == 0.0)
             except Exception:
-                return str(ival), False
-        return str(ival), False
+                return stripped, False
+        return stripped, False
     return cleaned, False
 
 
@@ -3051,7 +3055,11 @@ def _duckdb_unary_plus_prev_tokens() -> frozenset[Any]:
 
 
 def _count_leading_unary_plus(
-    pre_toks: list[Any], idx_end: int, unary_plus_prev: frozenset[Any]
+    pre_toks: list[Any],
+    idx_end: int,
+    unary_plus_prev: frozenset[Any],
+    *,
+    allow_window_frame: bool = False,
 ) -> int:
     from sqlglot.tokens import TokenType
 
@@ -3063,6 +3071,11 @@ def _count_leading_unary_plus(
     if run_len == 0:
         return 0
     if k < 0 or pre_toks[k].token_type in unary_plus_prev:
+        return run_len
+    if allow_window_frame and (
+        pre_toks[k].token_type in (TokenType.ROWS, TokenType.RANGE)
+        or pre_toks[k].text.upper() == "GROUPS"
+    ):
         return run_len
     return run_len - 1
 
@@ -3124,6 +3137,27 @@ def _restore_source_func_names(
             break
         return False
 
+    def _is_window_spec_bound(expr_node: exp.Expression) -> bool:
+        """True if ``expr_node`` sits at the left edge of a ``ROWS``/``RANGE``/``GROUPS`` frame bound."""
+        child = expr_node
+        parent = child.parent
+        while parent is not None:
+            if isinstance(parent, exp.WindowSpec):
+                return True
+            if isinstance(
+                parent,
+                (exp.Cast, exp.TryCast, exp.Bracket, exp.Dot, exp.Window, exp.Filter, exp.WithinGroup),
+            ) and parent.this is child:
+                child = parent
+                parent = parent.parent
+                continue
+            if isinstance(parent, exp.Paren) and (parent.meta or {}).get("duckdb_synthetic_uplus"):
+                child = parent
+                parent = parent.parent
+                continue
+            break
+        return False
+
     def _wrap_duckdb_uplus_at_offset(
         expr_node: exp.Expression, start_off: int | None
     ) -> exp.Expression:
@@ -3148,7 +3182,10 @@ def _restore_source_func_names(
                 uplus_n = max(0, run_len - 1)
             else:
                 uplus_n = _count_leading_unary_plus(
-                    pre_toks, len(pre_toks) - 1, _duckdb_unary_plus_prev_tokens()
+                    pre_toks,
+                    len(pre_toks) - 1,
+                    _duckdb_unary_plus_prev_tokens(),
+                    allow_window_frame=_is_window_spec_bound(expr_node),
                 )
             if uplus_n > 0:
                 return _wrap_duckdb_synthetic_uplus(expr_node, uplus_n)
@@ -3268,7 +3305,10 @@ def _restore_source_func_names(
                                 skip_lp -= 1
                             else:
                                 uplus_n = _count_leading_unary_plus(
-                                    pre_toks, idx_p - 1, unary_plus_prev
+                                    pre_toks,
+                                    idx_p - 1,
+                                    unary_plus_prev,
+                                    allow_window_frame=_is_window_spec_bound(cur),
                                 )
                                 if uplus_n > 0:
                                     cur.meta["duckdb_unary_plus"] = True
@@ -3296,8 +3336,12 @@ def _restore_source_func_names(
                     raw_src is not None
                     and "_" in raw_src
                     and _DUCKDB_VALID_NUM_LITERAL_RE.match(raw_src) is None
+                ) or (
+                    l_s is None
+                    and "_" in source_sql
+                    and _DUCKDB_INVALID_UNDERSCORE_NUM_RE.search(source_sql) is not None
                 ):
-                    # DuckDB parses invalid underscore placement (e.g. `1_e0`, `1._0`, `1e_0`)
+                    # DuckDB parses invalid underscore placement (e.g. `1_e0`, `.1_e0`, `.1e_0`, `1._0`)
                     # as an implicit alias (`1 AS _e0`), whereas SQLGlot parses it as a number.
                     cur.meta["duckdb_literal_ambiguous"] = True
                 elif l_s is None and cur.this.startswith("0.") and "e" not in cur.this.lower():
@@ -4300,6 +4344,7 @@ def _restore_source_func_names(
                                                     and not rhs_ix.is_string
                                                     and isinstance(rhs_ix.this, str)
                                                     and rhs_ix.this.isdigit()
+                                                    and len(rhs_ix.this) <= 38
                                                 ):
                                                     folded_val = int(rhs_ix.this)
                                                 elif (
@@ -4308,9 +4353,14 @@ def _restore_source_func_names(
                                                     and not rhs_ix.this.is_string
                                                     and isinstance(rhs_ix.this.this, str)
                                                     and rhs_ix.this.this.isdigit()
+                                                    and len(rhs_ix.this.this) <= 38
                                                 ):
                                                     folded_val = -int(rhs_ix.this.this)
-                                            expected_folded = sum(int(k) for k in peeled_ks) - 1
+                                            expected_folded = (
+                                                sum(int(k) for k in peeled_ks) - 1
+                                                if all(len(k) <= 38 for k in peeled_ks)
+                                                else None
+                                            )
                                             lhs_inner = lhs_node
                                             while (
                                                 isinstance(lhs_inner, exp.Paren)
@@ -4320,6 +4370,7 @@ def _restore_source_func_names(
                                             if (
                                                 lhs_node is not None
                                                 and not isinstance(lhs_inner, exp.Add)
+                                                and expected_folded is not None
                                                 and folded_val == expected_folded
                                             ):
                                                 rebuilt: exp.Expression = lhs_node
@@ -4327,7 +4378,7 @@ def _restore_source_func_names(
                                                     rebuilt = exp.Add(
                                                         this=rebuilt,
                                                         expression=exp.Literal.number(
-                                                            str(int(k_str))
+                                                            k_str.lstrip("0") or "0"
                                                         ),
                                                     )
                                                 cur.set("expressions", [rebuilt])
@@ -4925,12 +4976,27 @@ def _unaliased_expr_name_groups(
         from sqlglot.tokens import TokenType
 
         uplus_prev_chk = _duckdb_unary_plus_prev_tokens()
-        proj_uplus_count = sum(
-            1
-            for k_i in range(len(proj_tokens))
-            if proj_tokens[k_i].token_type == TokenType.PLUS
-            and (k_i == 0 or proj_tokens[k_i - 1].token_type in uplus_prev_chk)
-        )
+        has_win_spec = restored_expr.find(exp.WindowSpec) is not None
+        proj_uplus_count = 0
+        p_dep_chk = 0
+        for k_i, tok_chk in enumerate(proj_tokens):
+            if tok_chk.token_type == TokenType.L_PAREN:
+                p_dep_chk += 1
+            elif tok_chk.token_type == TokenType.R_PAREN and p_dep_chk > 0:
+                p_dep_chk -= 1
+            elif tok_chk.token_type == TokenType.PLUS and (
+                k_i == 0
+                or proj_tokens[k_i - 1].token_type in uplus_prev_chk
+                or (
+                    has_win_spec
+                    and p_dep_chk > 0
+                    and (
+                        proj_tokens[k_i - 1].token_type in (TokenType.ROWS, TokenType.RANGE)
+                        or proj_tokens[k_i - 1].text.upper() == "GROUPS"
+                    )
+                )
+            ):
+                proj_uplus_count += 1
         restored_uplus_count = sum(
             1
             for p in restored_expr.find_all(exp.Paren)
