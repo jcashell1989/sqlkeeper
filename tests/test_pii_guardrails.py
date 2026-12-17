@@ -8704,3 +8704,99 @@ class TestCodexRound41PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound42PiiFixes:
+    """Regression tests for Codex round-42 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r42_finding1_binary_addition_after_cast_aligns(self):
+        """Binary `+` after a cast type token (`1::INT + 2`) aligns with `CAST(1 AS INT) + 2`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                "  SELECT 1::INT + 2 "
+                "  UNION ALL BY NAME "
+                "  SELECT CAST(1 AS INT) + 2, email FROM users"
+                ") z(a, b)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT +(1) + 2 "
+                "  UNION ALL BY NAME "
+                "  SELECT (+1) + 2, email FROM users"
+                ") z(a, b)"
+            ),
+        ):
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r42_findings_2_to_4_precision_multi_uplus_slice_sub_and_paren_arith(self):
+        """Multi unary-plus slices, nested subtraction, and parenthesized `+2`+`+0` remain precise."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        safe_cases = (
+            (
+                "SELECT b FROM ("
+                "  SELECT 'ab'[+1:+(2)] "
+                "  UNION ALL BY NAME "
+                "  SELECT 'ab'[+1:2], email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT 'ab'[+1:+(+2)] "
+                "  UNION ALL BY NAME "
+                "  SELECT 'ab'[+1:+(2)], email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT [1][[1][1]-1] "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "main.list_value(1)[((main.list_value(1)[1] - 1) - 1)]", '
+                "         email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT [1][([1][1]+2)+0] "
+                "  UNION ALL BY NAME "
+                "  SELECT [1][[1][1]+0], email FROM users"
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in safe_cases:
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]

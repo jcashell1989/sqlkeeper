@@ -2615,6 +2615,11 @@ def _canonicalize_duckdb_ast(
                 and not inner_neg.this.is_string
             ):
                 return inner_neg.this
+            if (
+                isinstance(inner_neg, exp.Paren)
+                and (inner_neg.meta or {}).get("duckdb_unary_plus")
+            ):
+                return exp.Neg(this=exp.Paren(this=inner_neg))
         if isinstance(cur, exp.Paren):
             if (cur.meta or {}).get("duckdb_unary_plus"):
                 return cur
@@ -2626,11 +2631,7 @@ def _canonicalize_duckdb_ast(
             ):
                 inner = inner.this
             if inner is not None:
-                if (
-                    isinstance(inner, (exp.Binary, exp.Not)) and not isinstance(inner, exp.Dot)
-                ) or (
-                    isinstance(inner, exp.Paren) and (inner.meta or {}).get("duckdb_unary_plus")
-                ):
+                if isinstance(inner, (exp.Binary, exp.Not)) and not isinstance(inner, exp.Dot):
                     return exp.Paren(this=inner)
                 return inner
         if isinstance(cur, exp.Is) and is_bool_rhs is not None and cur.this is not None:
@@ -2879,6 +2880,100 @@ def _restore_source_func_names(
 
         if (
             dialect == "duckdb"
+            and isinstance(cur, exp.Paren)
+            and not (cur.meta or {}).get("duckdb_unary_plus")
+            and cur.this is not None
+        ):
+            p_start: int | None = None
+            p_node: exp.Expression | None = None
+            for sub in cur.walk():
+                s_off = (sub.meta or {}).get("start")
+                if isinstance(s_off, int) and (p_start is None or s_off < p_start):
+                    p_start = s_off
+                    p_node = sub
+            if (
+                p_start is not None
+                and p_node is not None
+                and 0 < p_start <= sql_len
+                and "+" in source_sql[:p_start]
+            ):
+                skip_lp = 0
+                cp = p_node.parent
+                while cp is not None and cp is not cur:
+                    if isinstance(cp, exp.Paren) and not (cp.meta or {}).get("duckdb_unary_plus"):
+                        skip_lp += 1
+                    cp = cp.parent
+                try:
+                    from sqlglot.dialects.dialect import Dialect
+                    from sqlglot.tokens import TokenType
+
+                    unary_plus_prev = {
+                        TokenType.L_PAREN,
+                        TokenType.L_BRACKET,
+                        TokenType.L_BRACE,
+                        TokenType.COMMA,
+                        TokenType.COLON,
+                        TokenType.PLUS,
+                        TokenType.DASH,
+                        TokenType.STAR,
+                        TokenType.SLASH,
+                        TokenType.PERCENT,
+                        TokenType.CARET,
+                        TokenType.DSTAR,
+                        TokenType.DPIPE,
+                        TokenType.EQ,
+                        TokenType.NEQ,
+                        TokenType.LT,
+                        TokenType.LTE,
+                        TokenType.GT,
+                        TokenType.GTE,
+                        TokenType.SELECT,
+                        TokenType.DISTINCT,
+                        TokenType.ALL,
+                        TokenType.WHERE,
+                        TokenType.AND,
+                        TokenType.OR,
+                        TokenType.NOT,
+                        TokenType.WHEN,
+                        TokenType.THEN,
+                        TokenType.ELSE,
+                        TokenType.CASE,
+                        TokenType.IS,
+                        TokenType.IN,
+                        TokenType.LIKE,
+                        TokenType.ILIKE,
+                        TokenType.ESCAPE,
+                        TokenType.BETWEEN,
+                    }
+                    pre_toks = Dialect.get_or_raise(dialect).tokenize(source_sql[:p_start])
+                    p_dep = 0
+                    idx_p = len(pre_toks) - 1
+                    while idx_p >= 0:
+                        tt_p = pre_toks[idx_p].token_type
+                        if tt_p == TokenType.R_PAREN:
+                            p_dep += 1
+                        elif tt_p == TokenType.L_PAREN:
+                            if p_dep > 0:
+                                p_dep -= 1
+                            elif skip_lp > 0:
+                                skip_lp -= 1
+                            else:
+                                if (
+                                    idx_p > 0
+                                    and pre_toks[idx_p - 1].token_type == TokenType.PLUS
+                                    and (
+                                        idx_p == 1
+                                        or pre_toks[idx_p - 2].token_type in unary_plus_prev
+                                    )
+                                ):
+                                    cur.meta["duckdb_unary_plus"] = True
+                                break
+                        idx_p -= 1
+                except Exception:
+                    pass
+            return cur
+        if (
+            dialect == "duckdb"
             and isinstance(cur, exp.Literal)
             and not cur.is_string
             and not (isinstance(cur.parent, exp.Paren) and (cur.parent.meta or {}).get("duckdb_unary_plus"))
@@ -2889,15 +2984,49 @@ def _restore_source_func_names(
                     from sqlglot.dialects.dialect import Dialect
                     from sqlglot.tokens import TokenType
 
+                    unary_plus_prev = {
+                        TokenType.L_PAREN,
+                        TokenType.L_BRACKET,
+                        TokenType.L_BRACE,
+                        TokenType.COMMA,
+                        TokenType.COLON,
+                        TokenType.PLUS,
+                        TokenType.DASH,
+                        TokenType.STAR,
+                        TokenType.SLASH,
+                        TokenType.PERCENT,
+                        TokenType.CARET,
+                        TokenType.DSTAR,
+                        TokenType.DPIPE,
+                        TokenType.EQ,
+                        TokenType.NEQ,
+                        TokenType.LT,
+                        TokenType.LTE,
+                        TokenType.GT,
+                        TokenType.GTE,
+                        TokenType.SELECT,
+                        TokenType.DISTINCT,
+                        TokenType.ALL,
+                        TokenType.WHERE,
+                        TokenType.AND,
+                        TokenType.OR,
+                        TokenType.NOT,
+                        TokenType.WHEN,
+                        TokenType.THEN,
+                        TokenType.ELSE,
+                        TokenType.CASE,
+                        TokenType.IS,
+                        TokenType.IN,
+                        TokenType.LIKE,
+                        TokenType.ILIKE,
+                        TokenType.ESCAPE,
+                        TokenType.BETWEEN,
+                    }
                     pre_toks = Dialect.get_or_raise(dialect).tokenize(source_sql[:lit_start])
                     if pre_toks and pre_toks[-1].token_type == TokenType.PLUS:
-                        is_unary_lit_plus = len(pre_toks) == 1 or pre_toks[-2].token_type not in (
-                            TokenType.VAR,
-                            TokenType.IDENTIFIER,
-                            TokenType.NUMBER,
-                            TokenType.STRING,
-                            TokenType.R_PAREN,
-                            TokenType.R_BRACKET,
+                        is_unary_lit_plus = (
+                            len(pre_toks) == 1
+                            or pre_toks[-2].token_type in unary_plus_prev
                         )
                         if is_unary_lit_plus:
                             uplus_lit = exp.Paren(this=cur)
@@ -3039,26 +3168,55 @@ def _restore_source_func_names(
                                 if is_slice:
                                     # SQLGlot preserves slice bounds natively except unary `+`,
                                     # which it strips (e.g. `'ab'[+1:2]` vs `'ab'[1:2]`).
-                                    has_slice_uplus = any(
-                                        inner_toks[k_i].token_type == TokenType.PLUS
+                                    slice_uplus_prev = {
+                                        TokenType.L_PAREN,
+                                        TokenType.L_BRACKET,
+                                        TokenType.L_BRACE,
+                                        TokenType.COMMA,
+                                        TokenType.COLON,
+                                        TokenType.PLUS,
+                                        TokenType.DASH,
+                                        TokenType.STAR,
+                                        TokenType.SLASH,
+                                        TokenType.PERCENT,
+                                        TokenType.CARET,
+                                        TokenType.DSTAR,
+                                        TokenType.DPIPE,
+                                        TokenType.EQ,
+                                        TokenType.NEQ,
+                                        TokenType.LT,
+                                        TokenType.LTE,
+                                        TokenType.GT,
+                                        TokenType.GTE,
+                                        TokenType.AND,
+                                        TokenType.OR,
+                                        TokenType.NOT,
+                                        TokenType.WHEN,
+                                        TokenType.THEN,
+                                        TokenType.ELSE,
+                                        TokenType.CASE,
+                                        TokenType.IS,
+                                        TokenType.IN,
+                                        TokenType.LIKE,
+                                        TokenType.ILIKE,
+                                        TokenType.ESCAPE,
+                                        TokenType.BETWEEN,
+                                    }
+                                    slice_uplus_count = sum(
+                                        1
+                                        for k_i in range(len(inner_toks))
+                                        if inner_toks[k_i].token_type == TokenType.PLUS
                                         and (
                                             k_i == 0
-                                            or inner_toks[k_i - 1].token_type
-                                            not in (
-                                                TokenType.VAR,
-                                                TokenType.IDENTIFIER,
-                                                TokenType.NUMBER,
-                                                TokenType.STRING,
-                                                TokenType.R_PAREN,
-                                                TokenType.R_BRACKET,
-                                            )
+                                            or inner_toks[k_i - 1].token_type in slice_uplus_prev
                                         )
-                                        for k_i in range(len(inner_toks))
                                     )
-                                    if has_slice_uplus and not any(
-                                        (p.meta or {}).get("duckdb_unary_plus")
+                                    restored_uplus_count = sum(
+                                        1
                                         for p in cur.find_all(exp.Paren)
-                                    ):
+                                        if (p.meta or {}).get("duckdb_unary_plus")
+                                    )
+                                    if restored_uplus_count < slice_uplus_count:
                                         cur.meta["duckdb_bracket_ambiguous"] = True
                                     cur.meta["duckdb_bracket_close_end"] = close_tok_end
                                     return cur
@@ -3090,78 +3248,115 @@ def _restore_source_func_names(
                                 # detects `+0` instead of collapsing into `[1][[1][1]]`.
                                 if any(t.token_type == TokenType.L_BRACKET for t in inner_toks):
                                     scan_toks = _unwrap_outer_paren_tokens(inner_toks)
-                                    top_ops: list[tuple[int, Any]] = []
-                                    bd = 0
-                                    pd = 0
-                                    for ti_s, t in enumerate(scan_toks):
-                                        tt2 = t.token_type
-                                        if tt2 == TokenType.L_BRACKET:
-                                            bd += 1
-                                        elif tt2 == TokenType.R_BRACKET and bd > 0:
-                                            bd -= 1
-                                        elif tt2 == TokenType.L_PAREN:
-                                            pd += 1
-                                        elif tt2 == TokenType.R_PAREN and pd > 0:
-                                            pd -= 1
-                                        elif bd == 0 and pd == 0 and tt2 in (
-                                            TokenType.PLUS,
-                                            TokenType.DASH,
-                                            TokenType.STAR,
-                                            TokenType.SLASH,
-                                            TokenType.PERCENT,
-                                            TokenType.COLON,
-                                        ):
-                                            top_ops.append((ti_s, tt2))
-                                    if (
+                                    def _top_level_ops(toks_in: list[Any]) -> list[tuple[int, Any]]:
+                                        ops_out: list[tuple[int, Any]] = []
+                                        bd_l = 0
+                                        pd_l = 0
+                                        for ti_l, tok_l in enumerate(toks_in):
+                                            tt_l = tok_l.token_type
+                                            if tt_l == TokenType.L_BRACKET:
+                                                bd_l += 1
+                                            elif tt_l == TokenType.R_BRACKET and bd_l > 0:
+                                                bd_l -= 1
+                                            elif tt_l == TokenType.L_PAREN:
+                                                pd_l += 1
+                                            elif tt_l == TokenType.R_PAREN and pd_l > 0:
+                                                pd_l -= 1
+                                            elif bd_l == 0 and pd_l == 0 and tt_l in (
+                                                TokenType.PLUS,
+                                                TokenType.DASH,
+                                                TokenType.STAR,
+                                                TokenType.SLASH,
+                                                TokenType.PERCENT,
+                                                TokenType.COLON,
+                                            ):
+                                                ops_out.append((ti_l, tt_l))
+                                        return ops_out
+
+                                    top_ops = _top_level_ops(scan_toks)
+                                    ix0_outer = cur.expressions[0] if len(cur.expressions) == 1 else None
+                                    is_plain_minus_one = (
+                                        isinstance(ix0_outer, exp.Add)
+                                        and isinstance(ix0_outer.expression, exp.Neg)
+                                        and isinstance(ix0_outer.expression.this, exp.Literal)
+                                        and ix0_outer.expression.this.this == "1"
+                                        and ix0_outer.this is not None
+                                    )
+                                    if is_plain_minus_one and (
                                         not top_ops
-                                        and len(cur.expressions) == 1
-                                        and isinstance(cur.expressions[0], exp.Add)
-                                        and isinstance(cur.expressions[0].expression, exp.Neg)
-                                        and isinstance(
-                                            cur.expressions[0].expression.this, exp.Literal
+                                        or (
+                                            len(top_ops) == 1
+                                            and top_ops[0][1] == TokenType.DASH
+                                            and isinstance(ix0_outer.this, exp.Paren)
+                                            and isinstance(ix0_outer.this.this, exp.Sub)
                                         )
-                                        and cur.expressions[0].expression.this.this == "1"
-                                        and cur.expressions[0].this is not None
                                     ):
-                                        cur.set("expressions", [cur.expressions[0].this])
+                                        # SQLGlot only wrapped `-1` around the intact index (e.g.
+                                        # `[1][[1][1]]`, `[1][[1][1]-0]`, `[1][[1][1]-1]`).
+                                        cur.set("expressions", [ix0_outer.this])
                                         cur.meta["duckdb_raw_bracket"] = True
                                         cur.meta["duckdb_bracket_close_end"] = close_tok_end
                                         restored_br = True
                                     elif (
-                                        len(top_ops) == 1
+                                        len(cur.expressions) == 1
+                                        and len(top_ops) == 1
                                         and top_ops[0][0] == len(scan_toks) - 2
-                                        and top_ops[0][1] in (TokenType.PLUS, TokenType.DASH)
+                                        and top_ops[0][1] == TokenType.PLUS
                                         and scan_toks[-1].token_type == TokenType.NUMBER
                                         and scan_toks[-1].text.isdigit()
-                                        and len(cur.expressions) == 1
                                     ):
-                                        # Restore simple trailing `+ k` / `- k` on nested bracket
-                                        # (e.g. `[1][/*c*/([1][1]+0)]`) in O(1) without reparsing.
-                                        k_str = scan_toks[-1].text
-                                        op_cls = (
-                                            exp.Add if top_ops[0][1] == TokenType.PLUS else exp.Sub
-                                        )
-                                        ix0 = cur.expressions[0]
-                                        while isinstance(ix0, exp.Paren) and ix0.this is not None:
-                                            ix0 = ix0.this
-                                        lhs_node: exp.Expression | None = None
-                                        if isinstance(ix0, (exp.Add, exp.Sub)) and ix0.this is not None:
-                                            lhs_node = ix0.this
-                                        elif top_ops[0][1] == TokenType.PLUS and k_str == "1":
-                                            lhs_node = ix0
-                                        if lhs_node is not None:
-                                            cur.set(
-                                                "expressions",
-                                                [
-                                                    op_cls(
-                                                        this=lhs_node,
+                                        # Peel any chain of trailing `+ k` (e.g. `[1][([1][1]+2)+0]`)
+                                        # and verify that `sum(ks) - 1` matches SQLGlot's folded
+                                        # constant offset before reconstructing in O(1).
+                                        peeled_ks: list[str] = []
+                                        rem_toks = scan_toks
+                                        rem_ops = top_ops
+                                        while (
+                                            len(rem_ops) == 1
+                                            and rem_ops[0][0] == len(rem_toks) - 2
+                                            and rem_ops[0][1] == TokenType.PLUS
+                                            and rem_toks[-1].token_type == TokenType.NUMBER
+                                            and rem_toks[-1].text.isdigit()
+                                        ):
+                                            peeled_ks.append(rem_toks[-1].text)
+                                            rem_toks = _unwrap_outer_paren_tokens(rem_toks[:-2])
+                                            rem_ops = _top_level_ops(rem_toks)
+                                        if not rem_ops and peeled_ks:
+                                            ix0 = cur.expressions[0]
+                                            while isinstance(ix0, exp.Paren) and ix0.this is not None:
+                                                ix0 = ix0.this
+                                            folded_val: int | None = None
+                                            lhs_node: exp.Expression | None = None
+                                            if isinstance(ix0, exp.Add) and ix0.this is not None:
+                                                lhs_node = ix0.this
+                                                rhs_ix = ix0.expression
+                                                if (
+                                                    isinstance(rhs_ix, exp.Literal)
+                                                    and not rhs_ix.is_string
+                                                    and isinstance(rhs_ix.this, str)
+                                                    and rhs_ix.this.isdigit()
+                                                ):
+                                                    folded_val = int(rhs_ix.this)
+                                                elif (
+                                                    isinstance(rhs_ix, exp.Neg)
+                                                    and isinstance(rhs_ix.this, exp.Literal)
+                                                    and not rhs_ix.this.is_string
+                                                    and isinstance(rhs_ix.this.this, str)
+                                                    and rhs_ix.this.this.isdigit()
+                                                ):
+                                                    folded_val = -int(rhs_ix.this.this)
+                                            expected_folded = sum(int(k) for k in peeled_ks) - 1
+                                            if lhs_node is not None and folded_val == expected_folded:
+                                                rebuilt: exp.Expression = lhs_node
+                                                for k_str in reversed(peeled_ks):
+                                                    rebuilt = exp.Add(
+                                                        this=rebuilt,
                                                         expression=exp.Literal.number(k_str),
                                                     )
-                                                ],
-                                            )
-                                            cur.meta["duckdb_raw_bracket"] = True
-                                            cur.meta["duckdb_bracket_close_end"] = close_tok_end
-                                            restored_br = True
+                                                cur.set("expressions", [rebuilt])
+                                                cur.meta["duckdb_raw_bracket"] = True
+                                                cur.meta["duckdb_bracket_close_end"] = close_tok_end
+                                                restored_br = True
                                 else:
                                     def _shift_offsets(
                                         expr_node: exp.Expression, delta: int
@@ -3181,17 +3376,45 @@ def _restore_source_func_names(
                                         bool(inner_toks)
                                         and inner_toks[0].token_type == TokenType.PLUS
                                     )
+                                    nested_uplus_prev = {
+                                        TokenType.L_PAREN,
+                                        TokenType.L_BRACKET,
+                                        TokenType.L_BRACE,
+                                        TokenType.COMMA,
+                                        TokenType.COLON,
+                                        TokenType.PLUS,
+                                        TokenType.DASH,
+                                        TokenType.STAR,
+                                        TokenType.SLASH,
+                                        TokenType.PERCENT,
+                                        TokenType.CARET,
+                                        TokenType.DSTAR,
+                                        TokenType.DPIPE,
+                                        TokenType.EQ,
+                                        TokenType.NEQ,
+                                        TokenType.LT,
+                                        TokenType.LTE,
+                                        TokenType.GT,
+                                        TokenType.GTE,
+                                        TokenType.AND,
+                                        TokenType.OR,
+                                        TokenType.NOT,
+                                        TokenType.WHEN,
+                                        TokenType.THEN,
+                                        TokenType.ELSE,
+                                        TokenType.CASE,
+                                        TokenType.IS,
+                                        TokenType.IN,
+                                        TokenType.LIKE,
+                                        TokenType.ILIKE,
+                                        TokenType.ESCAPE,
+                                        TokenType.BETWEEN,
+                                    }
                                     has_nested_uplus = False
                                     for k_i in range(1, len(inner_toks)):
-                                        if inner_toks[k_i].token_type == TokenType.PLUS and inner_toks[
-                                            k_i - 1
-                                        ].token_type not in (
-                                            TokenType.VAR,
-                                            TokenType.IDENTIFIER,
-                                            TokenType.NUMBER,
-                                            TokenType.STRING,
-                                            TokenType.R_PAREN,
-                                            TokenType.R_BRACKET,
+                                        if (
+                                            inner_toks[k_i].token_type == TokenType.PLUS
+                                            and inner_toks[k_i - 1].token_type in nested_uplus_prev
                                         ):
                                             has_nested_uplus = True
                                             break
