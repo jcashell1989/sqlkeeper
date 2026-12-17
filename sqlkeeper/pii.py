@@ -1681,7 +1681,7 @@ def _expr_alias_could_match(
     # while tolerating DuckDB operator<->function rewrites (`**`/`^` <-> `power`, `LIKE ... ESCAPE` <-> `like_escape`).
     cmp_alias_funcs = alias_funcs
     cmp_expr_funcs = expr_funcs
-    if "list_value" in cmp_alias_funcs and "list_value" in cmp_expr_funcs:
+    if "list_value" in cmp_alias_funcs or "list_value" in cmp_expr_funcs:
         alias_lv_quals = tuple(bool(m.group(1)) for m in _LIST_VALUE_QUAL_RE.finditer(alias_key))
         expr_lv_quals = tuple(bool(m.group(1)) for m in _LIST_VALUE_QUAL_RE.finditer(expr_sql))
         has_array_kw = (
@@ -1691,7 +1691,7 @@ def _expr_alias_could_match(
         if not (allow_ambiguous_ops and has_array_kw):
             if alias_lv_quals != expr_lv_quals:
                 return False
-        elif any(not q for q in alias_lv_quals) != any(not q for q in expr_lv_quals):
+        elif sum(1 for q in alias_lv_quals if not q) != sum(1 for q in expr_lv_quals if not q):
             return False
     if pow_bridge:
         cmp_alias_funcs = tuple(f for f in cmp_alias_funcs if f not in ("pow", "power"))
@@ -2579,6 +2579,26 @@ def _canonicalize_duckdb_ast(
                 if changed:
                     cur.set(arg_key, new_list)
 
+        if isinstance(cur, exp.Neg) and cur.this is not None:
+            inner_neg = cur.this
+            while isinstance(inner_neg, exp.Paren) and inner_neg.this is not None:
+                inner_neg = inner_neg.this
+            if (
+                isinstance(inner_neg, exp.Literal)
+                and not inner_neg.is_string
+                and isinstance(inner_neg.this, str)
+            ):
+                try:
+                    if Decimal(inner_neg.this) == 0:
+                        return inner_neg
+                except Exception:
+                    pass
+            if (
+                isinstance(inner_neg, exp.Neg)
+                and isinstance(inner_neg.this, exp.Literal)
+                and not inner_neg.this.is_string
+            ):
+                return inner_neg.this
         if isinstance(cur, exp.Paren):
             if (cur.meta or {}).get("duckdb_unary_plus"):
                 return cur
@@ -2986,16 +3006,34 @@ def _restore_source_func_names(
                                         cur.meta["duckdb_bracket_ambiguous"] = True
                                     cur.meta["duckdb_bracket_close_end"] = close_tok_end
                                     return cur
+                                def _unwrap_outer_paren_tokens(toks: list[Any]) -> list[Any]:
+                                    out = toks
+                                    while (
+                                        len(out) >= 2
+                                        and out[0].token_type == TokenType.L_PAREN
+                                        and out[-1].token_type == TokenType.R_PAREN
+                                    ):
+                                        depth = 0
+                                        encloses_all = True
+                                        for ti_p, tok_p in enumerate(out):
+                                            if tok_p.token_type == TokenType.L_PAREN:
+                                                depth += 1
+                                            elif tok_p.token_type == TokenType.R_PAREN:
+                                                depth -= 1
+                                                if depth == 0 and ti_p < len(out) - 1:
+                                                    encloses_all = False
+                                                    break
+                                        if not encloses_all or depth != 0:
+                                            break
+                                        out = out[1:-1]
+                                    return out
+
                                 # Never recursively reparse nested `[` subscripts (prevents O(2^n)
-                                # blowup on `[1][[1][...]]`). Unwrap outer balanced parens first
-                                # so `[1][([1][1]+0)]` detects `+0` instead of collapsing into `[1][[1][1]]`.
+                                # blowup on `[1][[1][...]]`). Unwrap outer balanced parens on tokens
+                                # (stripping comments before/after parens) so `[1][/*c*/([1][1]+0)]`
+                                # detects `+0` instead of collapsing into `[1][[1][1]]`.
                                 if any(t.token_type == TokenType.L_BRACKET for t in inner_toks):
-                                    unwrapped_inner = _unwrap_outer_parens(raw_inner)
-                                    scan_toks = (
-                                        d_inst.tokenize(unwrapped_inner)
-                                        if unwrapped_inner != raw_inner
-                                        else inner_toks
-                                    )
+                                    scan_toks = _unwrap_outer_paren_tokens(inner_toks)
                                     has_top_level_op = False
                                     bd = 0
                                     pd = 0
@@ -3080,9 +3118,8 @@ def _restore_source_func_names(
                                         )
                                         simple_uplus = len(inner_toks) == 2 or (
                                             len(inner_toks) >= 3
-                                            and inner_toks[1].token_type == TokenType.L_PAREN
-                                            and inner_toks[-1].token_type == TokenType.R_PAREN
-                                            and _unwrap_outer_parens(body_sql) != body_sql
+                                            and _unwrap_outer_paren_tokens(inner_toks[1:])
+                                            != inner_toks[1:]
                                         )
                                         if body_sql and simple_uplus:
                                             parsed_ix = _shift_offsets(
