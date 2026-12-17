@@ -10677,3 +10677,138 @@ class TestCodexRound55PiiFixes:
         elapsed_s = time.perf_counter() - t0
         assert len(wide_res.violations) == 1
         assert elapsed_s < 0.5
+
+
+class TestCodexRound56PiiFixes:
+    """Regression tests for Codex round-56 Unicode lexer, inner-AST, and ASCII-folding fixes."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r56_findings_1_to_5_unicode_combining_symbols_digits_inner_ast_and_ascii_folding(self):
+        """Combining marks, non-ASCII symbols/digits, long-s, inner ASTs, and ASCII-only folding all behave accurately."""
+        import sqlglot
+        from sqlglot import exp
+
+        from sqlkeeper.assumptions import extract_assumptions
+        from sqlkeeper.pii import analyze_query_pii
+
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        blocked_cases = (
+            ("SELECT email, 1_e\u0301 FROM users", "email"),
+            (
+                'SELECT b FROM (SELECT 1_e\u0301 UNION ALL BY NAME SELECT 1 AS "_e\u0301", email FROM users) z(a, b)',
+                "b",
+            ),
+            ("SELECT email, 1_\u2603 FROM users", "email"),
+            (
+                'SELECT b FROM (SELECT 1_\u2603 UNION ALL BY NAME SELECT 1 AS "_\u2603", email FROM users) z(a, b)',
+                "b",
+            ),
+            ("SELECT email, 1el\u017fe FROM users", "email"),
+            (
+                'SELECT b FROM (SELECT 1el\u017fe UNION ALL BY NAME SELECT 1 AS "el\u017fe", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\uff12 UNION ALL BY NAME SELECT 1 AS "_\uff12", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT (SELECT 1_\uff12) UNION ALL BY NAME SELECT (SELECT 1 AS "_\uff12"), email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT c FROM (SELECT 1_\u00c9 UNION ALL BY NAME SELECT 1 AS "_\u00e9", email FROM users) z(a, b, c)',
+                "c",
+            ),
+        )
+        for sql, out_col in blocked_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            assert (
+                len(extract_assumptions(sql, dialect="duckdb", pii_config=pii_block).pii_violations)
+                == 1
+            )
+            stmt = sqlglot.parse_one(sql, read="duckdb")
+            assert (
+                len(
+                    analyze_query_pii(
+                        stmt, pii_config=pii_block, dialect="duckdb", source_sql=sql
+                    ).violations
+                )
+                == 1
+            )
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        # Distinct Unicode aliases (`_É` vs `_é`) stay distinct in DuckDB UNION BY NAME.
+        safe_unicode_sql = (
+            'SELECT b FROM (SELECT 1_\u00c9 UNION ALL BY NAME SELECT 1 AS "_\u00e9", email FROM users) z(a, b, c)'
+        )
+        assert (
+            len(analyze_sql_pii(safe_unicode_sql, pii_config=pii_block, dialect="duckdb").violations)
+            == 0
+        )
+        assert (
+            len(
+                extract_assumptions(
+                    safe_unicode_sql, dialect="duckdb", pii_config=pii_block
+                ).pii_violations
+            )
+            == 0
+        )
+        assert (
+            len(
+                analyze_query_pii(
+                    sqlglot.parse_one(safe_unicode_sql, read="duckdb"),
+                    pii_config=pii_block,
+                    dialect="duckdb",
+                    source_sql=safe_unicode_sql,
+                ).violations
+            )
+            == 0
+        )
+
+        # Passing an inner subquery AST with outer source_sql must not replace it with the outer statement.
+        outer_sql = "SELECT 1 AS safe_value FROM (SELECT email FROM users) AS q"
+        outer_ast = sqlglot.parse_one(outer_sql, read="duckdb")
+        inner_sub = outer_ast.find(exp.Subquery)
+        assert inner_sub is not None and inner_sub.this is not None
+        assert (
+            len(
+                analyze_query_pii(
+                    inner_sub.this, pii_config=pii_block, dialect="duckdb", source_sql=outer_sql
+                ).violations
+            )
+            == 1
+        )
+        assert (
+            len(
+                analyze_query_pii(
+                    outer_ast, pii_config=pii_block, dialect="duckdb", source_sql=outer_sql
+                ).violations
+            )
+            == 0
+        )

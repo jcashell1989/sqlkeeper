@@ -2949,24 +2949,40 @@ _SKIP_SOURCE_FUNC_RESTORE_TYPES = (
 
 
 _DUCKDB_VALID_NUM_LITERAL_RE = re.compile(
-    r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$"
+    r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$",
+    re.ASCII,
 )
 _DUCKDB_NUM_PREFIX_RE = re.compile(
-    r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?"
+    r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?",
+    re.ASCII,
 )
-_DUCKDB_NEEDS_META_REPARSE_RE = re.compile(r"[.+_]|\d(?:[^\W\d]|\$)")
+_DUCKDB_NEEDS_META_REPARSE_RE = re.compile(r"[.+_]|[0-9](?:[A-Za-z_$]|[^\x00-\x7f])")
 _DUCKDB_MAX_NEG_HUGEINT = 1 << 127
 _DUCKDB_MAX_UHUGEINT = (1 << 128) - 1
 
 
+def _is_duckdb_ident_start(ch: str) -> bool:
+    """Return True if ``ch`` can start an unquoted DuckDB/PostgreSQL identifier."""
+    return ch == "_" or ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ord(ch) >= 128
+
+
+def _is_duckdb_ident_cont(ch: str) -> bool:
+    """Return True if ``ch`` can continue an unquoted DuckDB/PostgreSQL identifier."""
+    return (
+        ch == "_"
+        or ch == "$"
+        or ("a" <= ch <= "z")
+        or ("A" <= ch <= "Z")
+        or ("0" <= ch <= "9")
+        or ord(ch) >= 128
+    )
+
+
 def _is_duckdb_ident(text: str) -> bool:
-    """Return True if ``text`` is a valid unquoted DuckDB identifier (Unicode letters, ``_``, ``$``)."""
+    """Return True if ``text`` is a valid unquoted DuckDB identifier (ASCII letters/_, $, or non-ASCII)."""
     if not text:
         return False
-    c0 = text[0]
-    if not (c0 == "_" or c0.isalpha()):
-        return False
-    return all(c == "_" or c == "$" or c.isalnum() for c in text[1:])
+    return _is_duckdb_ident_start(text[0]) and all(_is_duckdb_ident_cont(c) for c in text[1:])
 
 
 def _normalize_duckdb_num_tokens(
@@ -3021,7 +3037,7 @@ def _normalize_duckdb_num_tokens(
             if not (0 <= nxt.start <= nxt.end < sql_len):
                 break
             nxt_raw = sql[nxt.start : nxt.end + 1]
-            if not all(c == "_" or c == "$" or c.isalnum() for c in nxt_raw):
+            if not all(_is_duckdb_ident_cont(c) for c in nxt_raw):
                 break
             end_idx += 1
         s_off = tokens[start_idx].start
@@ -3076,7 +3092,7 @@ def _normalize_duckdb_num_tokens(
                 )
             )
         rem_start = num_end + 1
-        rem_tt = keywords.get(rem.upper(), TokenType.VAR)
+        rem_tt = keywords.get(rem.upper(), TokenType.VAR) if rem.isascii() else TokenType.VAR
         out.append(
             Token(
                 rem_tt,
@@ -7264,9 +7280,10 @@ class _PiiAnalyzer:
                                         next_slot_states.append(st)
                                         continue
                                     cand_ords: list[int] = []
-                                    for cand in st.by_explicit_unicode.get(exp_key.lower(), []):
-                                        if cand not in cand_ords:
-                                            cand_ords.append(cand)
+                                    if self._dialect != "duckdb":
+                                        for cand in st.by_explicit_unicode.get(exp_key.lower(), []):
+                                            if cand not in cand_ords:
+                                                cand_ords.append(cand)
                                     for cand in st.by_unaliased.get(exp_key, []):
                                         if cand not in cand_ords:
                                             cand_ords.append(cand)
@@ -8420,43 +8437,49 @@ def _parse_duckdb_with_dot_spans(sql: str) -> list[exp.Expression]:
     from sqlglot.tokens import TokenType
 
     dialect_obj = Dialect.get_or_raise("duckdb")
-    tokens = _normalize_duckdb_num_tokens(
-        dialect_obj.tokenize(sql), sql, dialect_obj.tokenizer_class.KEYWORDS
-    )
-    parser = dialect_obj.parser()
-    orig_parse_primary = parser._parse_primary
-    orig_parse_unary = parser._parse_unary
+    raw_tokens = dialect_obj.tokenize(sql)
+    tokens = _normalize_duckdb_num_tokens(raw_tokens, sql, dialect_obj.tokenizer_class.KEYWORDS)
 
-    def _parse_primary_with_dot_span() -> Any:
-        curr_tok = parser._curr
-        next_tok = parser._next
-        if (
-            curr_tok is not None
-            and curr_tok.token_type == TokenType.DOT
-            and next_tok is not None
-            and next_tok.token_type == TokenType.NUMBER
-        ):
-            node = orig_parse_primary()
-            if isinstance(node, exp.Literal):
-                node.meta["start"] = curr_tok.start
-                node.meta["end"] = next_tok.end
-                node.meta["duckdb_leading_dot"] = True
+    def _run_parse(tok_stream: list[Any]) -> list[exp.Expression]:
+        parser = dialect_obj.parser()
+        orig_parse_primary = parser._parse_primary
+        orig_parse_unary = parser._parse_unary
+
+        def _parse_primary_with_dot_span() -> Any:
+            curr_tok = parser._curr
+            next_tok = parser._next
+            if (
+                curr_tok is not None
+                and curr_tok.token_type == TokenType.DOT
+                and next_tok is not None
+                and next_tok.token_type == TokenType.NUMBER
+            ):
+                node = orig_parse_primary()
+                if isinstance(node, exp.Literal):
+                    node.meta["start"] = curr_tok.start
+                    node.meta["end"] = next_tok.end
+                    node.meta["duckdb_leading_dot"] = True
+                return node
+            return orig_parse_primary()
+
+        def _parse_unary_with_uplus() -> Any:
+            uplus_n = 0
+            while parser._curr is not None and parser._curr.token_type == TokenType.PLUS:
+                parser._advance()
+                uplus_n += 1
+            node = orig_parse_unary()
+            if uplus_n > 0 and isinstance(node, exp.Expression):
+                node.meta["duckdb_parsed_uplus"] = node.meta.get("duckdb_parsed_uplus", 0) + uplus_n
             return node
-        return orig_parse_primary()
 
-    def _parse_unary_with_uplus() -> Any:
-        uplus_n = 0
-        while parser._curr is not None and parser._curr.token_type == TokenType.PLUS:
-            parser._advance()
-            uplus_n += 1
-        node = orig_parse_unary()
-        if uplus_n > 0 and isinstance(node, exp.Expression):
-            node.meta["duckdb_parsed_uplus"] = node.meta.get("duckdb_parsed_uplus", 0) + uplus_n
-        return node
+        parser._parse_primary = _parse_primary_with_dot_span  # type: ignore[method-assign]
+        parser._parse_unary = _parse_unary_with_uplus  # type: ignore[method-assign]
+        return [stmt for stmt in parser.parse(tok_stream, sql) if stmt is not None]
 
-    parser._parse_primary = _parse_primary_with_dot_span  # type: ignore[method-assign]
-    parser._parse_unary = _parse_unary_with_uplus  # type: ignore[method-assign]
-    stmts = [stmt for stmt in parser.parse(tokens, sql) if stmt is not None]
+    try:
+        stmts = _run_parse(tokens)
+    except Exception:
+        stmts = _run_parse(raw_tokens)
     for st in stmts:
         st.meta["duckdb_parsed_with_meta"] = True
     return stmts
@@ -8484,7 +8507,14 @@ def analyze_query_pii(
         try:
             reparsed = _parse_duckdb_with_dot_spans(source_sql)
             if len(reparsed) == 1:
-                stmt = reparsed[0]
+                if reparsed[0] == stmt:
+                    stmt = reparsed[0]
+                else:
+                    raw_parsed = [
+                        s for s in sqlglot.parse(source_sql, dialect="duckdb") if s is not None
+                    ]
+                    if len(raw_parsed) == 1 and raw_parsed[0] == stmt:
+                        stmt = reparsed[0]
         except Exception:
             pass
 
