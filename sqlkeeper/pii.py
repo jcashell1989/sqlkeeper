@@ -3013,22 +3013,25 @@ def _is_duckdb_ident(text: str) -> bool:
 
 
 def _normalize_duckdb_num_tokens(
-    tokens: list[Any], sql: str, keywords: dict[str, Any]
+    tokens: list[Any], sql: str, dialect_obj: Any
 ) -> list[Any]:
     """Normalize DuckDB Unicode whitespace and split numeric + identifier/keyword token runs.
 
     - Splits non-string/non-quoted tokens on DuckDB's non-ASCII whitespace characters
-      (e.g. U+200B, U+2060, U+FEFF) that SQLGlot treats as identifier characters.
-    - Bridges gaps containing characters that SQLGlot skips as whitespace but DuckDB retains
-      in identifiers (U+0085, U+1680, U+2028, U+2029).
+      (e.g. U+200B, U+2060, U+FEFF) and re-tokenizes each fragment with DuckDB's tokenizer.
+    - Reconstructs identifiers containing characters that SQLGlot skips as whitespace but
+      DuckDB retains in identifiers (U+0085, U+1680, U+2028, U+2029), including keyword-prefixed
+      and standalone identifier runs.
     - Splits adjacent DuckDB numeric + identifier/keyword token runs (e.g. ``.1_e0`` -> ``.1``,
       ``_e0``; ``1_é`` -> ``1``, ``_é``; ``1_$abc`` -> ``1``, ``_$abc``; ``1email`` -> ``1``,
       ``email``; ``1_２`` -> ``1``, ``_２``).
     """
     from sqlglot.tokens import Token, TokenType
 
+    keywords = dialect_obj.tokenizer_class.KEYWORDS
     sql_len = len(sql)
-    # Pass 1: Strip/split DuckDB non-ASCII whitespace out of unquoted non-string tokens.
+    # Pass 1: Strip/split DuckDB non-ASCII whitespace out of unquoted non-string tokens
+    # and re-tokenize each non-empty fragment with DuckDB's tokenizer while preserving spans.
     if any(ch in sql for ch in _DUCKDB_NON_ASCII_WHITESPACE):
         skip_ws_split_types = {
             TokenType.STRING,
@@ -3061,27 +3064,87 @@ def _normalize_duckdb_num_tokens(
                     sub = raw_t[ps : pe + 1]
                     abs_s = tok.start + ps
                     abs_e = tok.start + pe
-                    sub_tt = (
-                        keywords.get(sub.upper(), TokenType.VAR)
-                        if sub.isascii()
-                        else TokenType.VAR
-                    )
-                    cleaned_tokens.append(
-                        Token(
-                            sub_tt,
-                            sub,
-                            line=tok.line,
-                            col=tok.col + ps,
-                            start=abs_s,
-                            end=abs_e,
-                            comments=tok.comments if p_idx == len(parts) - 1 else None,
+                    is_last_part = p_idx == len(parts) - 1
+                    try:
+                        sub_toks = dialect_obj.tokenize(sub)
+                    except Exception:
+                        sub_toks = []
+                    if sub_toks:
+                        for st_idx, st in enumerate(sub_toks):
+                            cleaned_tokens.append(
+                                Token(
+                                    st.token_type,
+                                    st.text,
+                                    line=tok.line,
+                                    col=tok.col + ps + st.start,
+                                    start=abs_s + st.start,
+                                    end=abs_s + st.end,
+                                    comments=(
+                                        tok.comments
+                                        if (is_last_part and st_idx == len(sub_toks) - 1)
+                                        else None
+                                    ),
+                                )
+                            )
+                    else:
+                        sub_tt = (
+                            keywords.get(sub.upper(), TokenType.VAR)
+                            if sub.isascii()
+                            else TokenType.VAR
                         )
-                    )
+                        cleaned_tokens.append(
+                            Token(
+                                sub_tt,
+                                sub,
+                                line=tok.line,
+                                col=tok.col + ps,
+                                start=abs_s,
+                                end=abs_e,
+                                comments=tok.comments if is_last_part else None,
+                            )
+                        )
             else:
                 cleaned_tokens.append(tok)
         tokens = cleaned_tokens
 
     has_sg_ws_ident = any(ch in sql for ch in _SQLGLOT_WS_DUCKDB_IDENT)
+
+    def _emit_standalone_sg_ws_idents(gap_s: int, gap_e: int, line_no: int) -> None:
+        """Emit standalone VAR tokens for SQLGlot-ws/DuckDB-ident runs strictly inside a gap."""
+        if not has_sg_ws_ident or gap_s > gap_e or gap_s < 0 or gap_e >= sql_len:
+            return
+        gap_txt = sql[gap_s : gap_e + 1]
+        if "--" in gap_txt or "/*" in gap_txt:
+            return
+        run_s: int | None = None
+        for rel, ch in enumerate(gap_txt):
+            if ch in _SQLGLOT_WS_DUCKDB_IDENT:
+                if run_s is None:
+                    run_s = gap_s + rel
+            elif run_s is not None:
+                run_e = gap_s + rel - 1
+                out.append(
+                    Token(
+                        TokenType.VAR,
+                        sql[run_s : run_e + 1],
+                        line=line_no,
+                        col=run_s,
+                        start=run_s,
+                        end=run_e,
+                    )
+                )
+                run_s = None
+        if run_s is not None:
+            out.append(
+                Token(
+                    TokenType.VAR,
+                    sql[run_s : gap_e + 1],
+                    line=line_no,
+                    col=run_s,
+                    start=run_s,
+                    end=gap_e,
+                )
+            )
 
     n = len(tokens)
     out: list[Any] = []
@@ -3094,6 +3157,15 @@ def _normalize_duckdb_num_tokens(
         TokenType.NUMBER,
         TokenType.STRING,
     }
+    non_ident_types = {
+        TokenType.STRING,
+        TokenType.IDENTIFIER,
+        TokenType.RAW_STRING,
+        TokenType.BIT_STRING,
+        TokenType.HEX_STRING,
+        TokenType.BYTE_STRING,
+    }
+    last_consumed_end = -1
     while i < n:
         tok = tokens[i]
         is_leading_dot = (
@@ -3110,18 +3182,25 @@ def _normalize_duckdb_num_tokens(
         if not (tok.token_type == TokenType.NUMBER or is_leading_dot):
             if (
                 has_sg_ws_ident
-                and tok.token_type == TokenType.VAR
+                and tok.token_type not in non_ident_types
                 and 0 <= tok.start <= tok.end < sql_len
+                and _is_duckdb_ident(sql[tok.start : tok.end + 1])
             ):
-                # Merge VAR runs bridged or bounded by SQLGlot-ws/DuckDB-ident chars (e.g. a\u2028b).
+                # Merge any identifier-shaped token (including keywords like `date` or `time`)
+                # with adjacent or bridging SQLGlot-ws/DuckDB-ident chars (e.g. `date\u2028`, `\u2028date`).
                 v_start = tok.start
-                while v_start > 0 and sql[v_start - 1] in _SQLGLOT_WS_DUCKDB_IDENT:
+                while (
+                    v_start > last_consumed_end + 1
+                    and sql[v_start - 1] in _SQLGLOT_WS_DUCKDB_IDENT
+                ):
                     v_start -= 1
+                _emit_standalone_sg_ws_idents(last_consumed_end + 1, v_start - 1, tok.line)
+                last_consumed_end = max(last_consumed_end, v_start - 1)
                 v_end_idx = i
                 v_end = tok.end
                 while v_end_idx + 1 < n:
                     nxt = tokens[v_end_idx + 1]
-                    if nxt.token_type in (TokenType.STRING, TokenType.IDENTIFIER):
+                    if nxt.token_type in non_ident_types:
                         break
                     if not (0 <= nxt.start <= nxt.end < sql_len):
                         break
@@ -3148,11 +3227,18 @@ def _normalize_duckdb_num_tokens(
                             comments=tokens[v_end_idx].comments,
                         )
                     )
+                    last_consumed_end = v_end
                     i = v_end_idx + 1
                     continue
+            if has_sg_ws_ident and isinstance(tok.start, int):
+                _emit_standalone_sg_ws_idents(last_consumed_end + 1, tok.start - 1, tok.line)
             out.append(tok)
+            if isinstance(tok.end, int):
+                last_consumed_end = max(last_consumed_end, tok.end)
             i += 1
             continue
+        if has_sg_ws_ident and isinstance(tok.start, int):
+            _emit_standalone_sg_ws_idents(last_consumed_end + 1, tok.start - 1, tok.line)
         start_idx = i
         end_idx = i + 1 if is_leading_dot else i
         while end_idx + 1 < n:
@@ -3164,7 +3250,7 @@ def _normalize_duckdb_num_tokens(
                 and all(c in _SQLGLOT_WS_DUCKDB_IDENT for c in sql[gap_start : nxt.start])
             ):
                 break
-            if nxt.token_type in (TokenType.STRING, TokenType.IDENTIFIER):
+            if nxt.token_type in non_ident_types:
                 break
             if not (0 <= nxt.start <= nxt.end < sql_len):
                 break
@@ -3179,18 +3265,21 @@ def _normalize_duckdb_num_tokens(
                 e_off += 1
         if not (0 <= s_off <= e_off < sql_len):
             out.extend(tokens[start_idx : end_idx + 1])
+            last_consumed_end = max(last_consumed_end, e_off)
             i = end_idx + 1
             continue
         chunk = sql[s_off : e_off + 1]
         m = _DUCKDB_NUM_PREFIX_RE.match(chunk)
         if m is None or m.end() == len(chunk):
             out.extend(tokens[start_idx : end_idx + 1])
+            last_consumed_end = max(last_consumed_end, e_off)
             i = end_idx + 1
             continue
         num_part = chunk[: m.end()]
         rem = chunk[m.end() :]
         if not _is_duckdb_ident(rem):
             out.extend(tokens[start_idx : end_idx + 1])
+            last_consumed_end = max(last_consumed_end, e_off)
             i = end_idx + 1
             continue
         num_end = s_off + len(num_part) - 1
@@ -3239,7 +3328,10 @@ def _normalize_duckdb_num_tokens(
                 comments=tokens[end_idx].comments,
             )
         )
+        last_consumed_end = max(last_consumed_end, e_off)
         i = end_idx + 1
+    if has_sg_ws_ident and last_consumed_end + 1 < sql_len:
+        _emit_standalone_sg_ws_idents(last_consumed_end + 1, sql_len - 1, tokens[-1].line if tokens else 1)
     return out
 
 
@@ -8575,7 +8667,7 @@ def _parse_duckdb_with_dot_spans(sql: str) -> list[exp.Expression]:
 
     dialect_obj = Dialect.get_or_raise("duckdb")
     raw_tokens = dialect_obj.tokenize(sql)
-    tokens = _normalize_duckdb_num_tokens(raw_tokens, sql, dialect_obj.tokenizer_class.KEYWORDS)
+    tokens = _normalize_duckdb_num_tokens(raw_tokens, sql, dialect_obj)
 
     def _run_parse(tok_stream: list[Any]) -> list[exp.Expression]:
         parser = dialect_obj.parser()
@@ -8675,6 +8767,43 @@ def _follow_subtree_path(
     return cur if isinstance(cur, exp.Expression) else None
 
 
+def _find_matching_subtree_by_span(
+    root: exp.Expression,
+    target: exp.Expression,
+    *,
+    exclude_root: bool = False,
+) -> exp.Expression | None:
+    """Locate the normalized counterpart of ``target`` inside ``root`` using source spans."""
+    ts, te = _node_source_span(target)
+    if ts is None or te is None:
+        return None
+    exact_match: exp.Expression | None = None
+    best_contain: exp.Expression | None = None
+    best_width: int | None = None
+    target_is_select = isinstance(target, exp.Select)
+    target_proj_n = len(target.expressions) if target_is_select else -1
+
+    for cand in root.walk(bfs=False):
+        if exclude_root and cand is root:
+            continue
+        if type(cand) is not type(target):
+            continue
+        cs, ce = _node_source_span(cand)
+        if cs is None or ce is None:
+            continue
+        if cs == ts and ce == te:
+            exact_match = cand
+            break
+        if cs <= ts and te <= ce:
+            if target_is_select and len(cand.expressions) != target_proj_n:
+                continue
+            width = ce - cs
+            if best_width is None or width < best_width:
+                best_width = width
+                best_contain = cand
+    return exact_match if exact_match is not None else best_contain
+
+
 def analyze_query_pii(
     stmt: exp.Expression,
     *,
@@ -8710,6 +8839,10 @@ def analyze_query_pii(
                             sub_path = _find_matching_subtree_path(raw_parsed[0], stmt)
                             if sub_path is not None:
                                 reparsed_sub = _follow_subtree_path(reparsed[0], sub_path)
+                                if reparsed_sub is None or type(reparsed_sub) is not type(stmt):
+                                    reparsed_sub = _find_matching_subtree_by_span(
+                                        reparsed[0], stmt, exclude_root=bool(sub_path)
+                                    )
                                 if reparsed_sub is not None and type(reparsed_sub) is type(stmt):
                                     reparsed_sub.meta["duckdb_parsed_with_meta"] = True
                                     stmt = reparsed_sub
