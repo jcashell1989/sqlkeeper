@@ -10409,3 +10409,130 @@ class TestCodexRound53PiiFixes:
             )
             == 1
         )
+
+
+class TestCodexRound54PiiFixes:
+    """Regression tests for Codex round-54 subquery unary-plus and trailing numeric alias fixes."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r54_findings_1_to_3_subquery_unary_plus_and_trailing_num_aliases(self):
+        """Parser-level unary `+` handles FROM-first and scalar subqueries; trailing numeric aliases match DuckDB."""
+        import sqlglot
+
+        from sqlkeeper.pii import analyze_query_pii
+
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        blocked_cases = (
+            (
+                "FROM (SELECT +(SELECT .1) UNION ALL BY NAME SELECT (SELECT .1), email FROM users) z(a, b, c) SELECT c",
+                "c",
+            ),
+            (
+                "FROM (SELECT +(SELECT 1) UNION ALL BY NAME SELECT (SELECT 1), email FROM users) z(a, b, c) SELECT c",
+                "c",
+            ),
+            (
+                "FROM (SELECT ++(SELECT .1) UNION ALL BY NAME SELECT +(SELECT .1), email FROM users) z(a, b, c) SELECT c",
+                "c",
+            ),
+            (
+                "SELECT c FROM (SELECT +(SELECT .1) UNION ALL BY NAME SELECT (SELECT .1), email FROM users) z(a, b, c)",
+                "c",
+            ),
+            (
+                "SELECT b FROM (SELECT .1_e0 UNION ALL BY NAME SELECT 1 AS _e0, email FROM users) z(a, b)",
+                "b",
+            ),
+            (
+                "SELECT b FROM (SELECT 1_e0 UNION ALL BY NAME SELECT 1 AS _e0, email FROM users) z(a, b)",
+                "b",
+            ),
+            (
+                "SELECT b FROM (SELECT 1._0 UNION ALL BY NAME SELECT 1 AS _0, email FROM users) z(a, b)",
+                "b",
+            ),
+            (
+                "SELECT b FROM (SELECT 1e_0 UNION ALL BY NAME SELECT 1 AS e_0, email FROM users) z(a, b)",
+                "b",
+            ),
+            (
+                "SELECT b FROM (SELECT 1__2 UNION ALL BY NAME SELECT 1 AS __2, email FROM users) z(a, b)",
+                "b",
+            ),
+            (
+                "SELECT b FROM (SELECT 1_a UNION ALL BY NAME SELECT 1 AS _a, email FROM users) z(a, b)",
+                "b",
+            ),
+            (
+                "SELECT a FROM (SELECT 1email UNION ALL BY NAME SELECT email FROM users) z(a)",
+                "a",
+            ),
+            (
+                "SELECT b FROM (SELECT +.1_e0 UNION ALL BY NAME SELECT 1 AS _e0, email FROM users) z(a, b)",
+                "b",
+            ),
+            (
+                "SELECT b FROM (SELECT 1 + .1_e0 UNION ALL BY NAME SELECT 1 AS _e0, email FROM users) z(a, b)",
+                "b",
+            ),
+            (
+                "FROM (SELECT .1_e0 UNION ALL BY NAME SELECT 1 AS _e0, email FROM users) z(a, b) SELECT b",
+                "b",
+            ),
+        )
+        for sql, out_col in blocked_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            stmt = sqlglot.parse_one(sql, read="duckdb")
+            assert (
+                len(
+                    analyze_query_pii(
+                        stmt, pii_config=pii_block, dialect="duckdb", source_sql=sql
+                    ).violations
+                )
+                == 1
+            )
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        safe_cases = (
+            "SELECT b FROM (SELECT +(SELECT .1) UNION ALL BY NAME SELECT (SELECT .1), email FROM users) z(a, b, c)",
+            "FROM (SELECT +(SELECT .1) UNION ALL BY NAME SELECT (SELECT .1), email FROM users) z(a, b, c) SELECT b",
+            "SELECT b FROM (SELECT +(SELECT 1) UNION ALL BY NAME SELECT (SELECT 1), email FROM users) z(a, b, c)",
+            "SELECT a FROM (SELECT .1_e0 UNION ALL BY NAME SELECT 1 AS _e0, email FROM users) z(a, b)",
+            "FROM (SELECT .1_e0 UNION ALL BY NAME SELECT 1 AS _e0, email FROM users) z(a, b) SELECT a",
+        )
+        for sql in safe_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 0
+            stmt = sqlglot.parse_one(sql, read="duckdb")
+            assert (
+                len(
+                    analyze_query_pii(
+                        stmt, pii_config=pii_block, dialect="duckdb", source_sql=sql
+                    ).violations
+                )
+                == 0
+            )

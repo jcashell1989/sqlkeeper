@@ -2951,8 +2951,116 @@ _SKIP_SOURCE_FUNC_RESTORE_TYPES = (
 _DUCKDB_VALID_NUM_LITERAL_RE = re.compile(
     r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$"
 )
+_DUCKDB_NUM_PREFIX_RE = re.compile(
+    r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?"
+)
+_DUCKDB_IDENT_ALIAS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 _DUCKDB_MAX_NEG_HUGEINT = 1 << 127
 _DUCKDB_MAX_UHUGEINT = (1 << 128) - 1
+
+
+def _duckdb_trailing_num_alias(
+    proj: exp.Expression,
+    select_expr: exp.Expression,
+    proj_idx: int,
+    source_sql: str,
+    proj_tokens: list[Any] | None = None,
+) -> str | None:
+    """Detect DuckDB implicit identifier aliases attached to trailing numeric literals.
+
+    DuckDB's lexer splits e.g. ``.1_e0`` -> ``.1 AS _e0``, ``1._0`` -> ``1. AS _0``,
+    ``1email`` -> ``1 AS email``, and ``1 + .1_e0`` -> ``1 + .1 AS _e0``, whereas
+    SQLGlot either parses them as a single numeric literal or splits ``1email`` as
+    ``1e AS mail``.
+    """
+    if isinstance(proj, exp.Alias):
+        alias_node = proj.args.get("alias")
+        if bool(getattr(alias_node, "quoted", False)):
+            return None
+    if proj_tokens is None:
+        proj_tokens = _projection_source_tokens(select_expr, proj_idx, source_sql, "duckdb")
+    sql_len = len(source_sql)
+    if proj_tokens:
+        from sqlglot.tokens import TokenType
+
+        end_tok = proj_tokens[-1]
+        if end_tok.token_type in (TokenType.STRING, TokenType.IDENTIFIER):
+            return None
+        idx = len(proj_tokens) - 1
+        while idx > 0 and proj_tokens[idx].start == proj_tokens[idx - 1].end + 1:
+            prev_tt = proj_tokens[idx - 1].token_type
+            if prev_tt in (
+                TokenType.NUMBER,
+                TokenType.HEX_STRING,
+                TokenType.BIT_STRING,
+                TokenType.VAR,
+                TokenType.DOT,
+            ):
+                idx -= 1
+                continue
+            break
+        if (
+            proj_tokens[idx].token_type == TokenType.DOT
+            and idx > 0
+            and proj_tokens[idx].start == proj_tokens[idx - 1].end + 1
+            and proj_tokens[idx - 1].token_type
+            in (
+                TokenType.VAR,
+                TokenType.IDENTIFIER,
+                TokenType.R_PAREN,
+                TokenType.R_BRACKET,
+                TokenType.NUMBER,
+                TokenType.STRING,
+            )
+        ):
+            return None
+        if proj_tokens[idx].token_type not in (
+            TokenType.NUMBER,
+            TokenType.HEX_STRING,
+            TokenType.BIT_STRING,
+            TokenType.DOT,
+        ):
+            return None
+        if not (0 <= proj_tokens[idx].start <= end_tok.end < sql_len):
+            return None
+        chunk = source_sql[proj_tokens[idx].start : end_tok.end + 1]
+    else:
+        max_end: int | None = None
+        for sub in proj.walk():
+            e_off = (sub.meta or {}).get("end")
+            if isinstance(e_off, int) and (max_end is None or e_off > max_end):
+                max_end = e_off
+        if max_end is None or not (0 <= max_end < sql_len):
+            return None
+        s_i = max_end
+        while s_i > 0:
+            prev_ch = source_sql[s_i - 1]
+            if prev_ch.isalnum() or prev_ch in "_.$":
+                s_i -= 1
+                continue
+            if (
+                prev_ch in "+-"
+                and s_i - 2 >= 0
+                and source_sql[s_i - 2] in "eE"
+                and (source_sql[s_i].isdigit() or source_sql[s_i] == "_")
+            ):
+                s_i -= 1
+                continue
+            break
+        if (
+            source_sql[s_i] == "."
+            and s_i > 0
+            and (source_sql[s_i - 1].isalnum() or source_sql[s_i - 1] in "_)]\"'`")
+        ):
+            return None
+        chunk = source_sql[s_i : max_end + 1]
+    m = _DUCKDB_NUM_PREFIX_RE.match(chunk)
+    if m is None:
+        return None
+    rem = chunk[m.end() :]
+    if rem and _DUCKDB_IDENT_ALIAS_RE.match(rem):
+        return rem
+    return None
 
 
 def _normalize_duckdb_numeric_literal(raw: str) -> tuple[str, bool]:
@@ -3127,6 +3235,7 @@ def _restore_source_func_names(
     dialect: str | None = None,
     *,
     proj_tokens: list[Any] | None = None,
+    use_parsed_uplus: bool = False,
 ) -> exp.Expression:
     """Return an AST copy with SQLGlot-canonicalized function spellings and infix ``**``/``^`` restored.
 
@@ -3211,7 +3320,8 @@ def _restore_source_func_names(
         expr_node: exp.Expression, start_off: int | None
     ) -> exp.Expression:
         if (
-            dialect != "duckdb"
+            use_parsed_uplus
+            or dialect != "duckdb"
             or not isinstance(start_off, int)
             or not (0 < start_off <= sql_len)
             or "+" not in source_sql[:start_off]
@@ -3248,6 +3358,8 @@ def _restore_source_func_names(
 
     def _hoist_duckdb_uplus_from_this(holder: exp.Expression) -> exp.Expression:
         """Hoist unary `+` wrappers from `holder.this` outside tighter postfix ops (`::`, `[]`, `.`)."""
+        if use_parsed_uplus:
+            return holder
         hoisted = 0
         inner_t = holder.this
         while isinstance(inner_t, exp.Paren) and (inner_t.meta or {}).get("duckdb_unary_plus"):
@@ -3290,7 +3402,28 @@ def _restore_source_func_names(
                     r_closed = is_closed
         return r_end_out, r_node_out, r_closed
 
+    def _apply_parsed_uplus(expr_node: exp.Expression, uplus_n: int) -> exp.Expression:
+        if uplus_n <= 0:
+            return expr_node
+        if isinstance(expr_node, exp.Paren) and not (expr_node.meta or {}).get("duckdb_unary_plus"):
+            expr_node.meta["duckdb_unary_plus"] = True
+            if uplus_n > 1:
+                return _wrap_duckdb_synthetic_uplus(expr_node, uplus_n - 1)
+            return expr_node
+        return _wrap_duckdb_synthetic_uplus(expr_node, uplus_n)
+
     def _rewrite_bottom_up(cur: exp.Expression) -> exp.Expression:
+        parsed_uplus = (
+            (cur.meta or {}).pop("duckdb_parsed_uplus", 0)
+            if (dialect == "duckdb" and use_parsed_uplus)
+            else 0
+        )
+        out_node = _rewrite_node(cur)
+        if parsed_uplus > 0:
+            return _apply_parsed_uplus(out_node, parsed_uplus)
+        return out_node
+
+    def _rewrite_node(cur: exp.Expression) -> exp.Expression:
         for arg_key, arg_val in list(cur.args.items()):
             if isinstance(arg_val, exp.Expression):
                 new_child = _rewrite_bottom_up(arg_val)
@@ -3312,6 +3445,7 @@ def _restore_source_func_names(
 
         if (
             dialect == "duckdb"
+            and not use_parsed_uplus
             and isinstance(cur, exp.Paren)
             and not (cur.meta or {}).get("duckdb_unary_plus")
             and cur.this is not None
@@ -3690,7 +3824,12 @@ def _restore_source_func_names(
                 else:
                     cur.meta["duckdb_window_ambiguous"] = True
             return _hoist_duckdb_uplus_from_this(cur)
-        if dialect == "duckdb" and isinstance(cur, exp.Neg) and cur.this is not None:
+        if (
+            dialect == "duckdb"
+            and not use_parsed_uplus
+            and isinstance(cur, exp.Neg)
+            and cur.this is not None
+        ):
             n_start: int | None = None
             n_node: exp.Expression | None = None
             for sub in cur.this.walk():
@@ -3788,7 +3927,8 @@ def _restore_source_func_names(
                         cs_start = s_off
                         cs_node = sub
                 if (
-                    cs_start is not None
+                    not use_parsed_uplus
+                    and cs_start is not None
                     and cs_node is not None
                     and 0 < cs_start <= sql_len
                     and "+" in source_sql[:cs_start]
@@ -4063,7 +4203,8 @@ def _restore_source_func_names(
                                     c_start = s_off
                                     c_node = sub
                             if (
-                                c_start is not None
+                                not use_parsed_uplus
+                                and c_start is not None
                                 and c_node is not None
                                 and 0 < c_start <= sql_len
                                 and "+" in source_sql[:c_start]
@@ -4227,7 +4368,7 @@ def _restore_source_func_names(
                                                     open_br_start + tok_arr.end
                                                 )
                                                 break
-                                    if "+" in source_sql[:a_left]:
+                                    if not use_parsed_uplus and "+" in source_sql[:a_left]:
                                         check_idx = idx_a - 1
                                         if (
                                             check_idx >= 0
@@ -4550,7 +4691,7 @@ def _restore_source_func_names(
                                     )
                                     parsed_raw_ix = (
                                         _parse_duckdb_with_dot_spans(raw_inner)[0]
-                                        if dialect == "duckdb" and "." in raw_inner
+                                        if dialect == "duckdb"
                                         else sqlglot.parse_one(raw_inner, read=dialect)
                                     )
                                     parsed_ix = _shift_offsets(
@@ -4558,7 +4699,10 @@ def _restore_source_func_names(
                                         raw_start,
                                     )
                                     parsed_ix = _restore_source_func_names(
-                                        parsed_ix, source_sql, dialect
+                                        parsed_ix,
+                                        source_sql,
+                                        dialect,
+                                        use_parsed_uplus=(dialect == "duckdb"),
                                     )
                                     restored_ix_uplus = sum(
                                         1
@@ -4847,6 +4991,7 @@ def _unaliased_expr_name_groups(
     source_sql: str | None = None,
     proj_tokens: list[Any] | None = None,
     ambiguous_out: list[bool] | None = None,
+    use_parsed_uplus: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return ``(primary_names, all_names)`` for an unaliased expression.
 
@@ -4888,7 +5033,13 @@ def _unaliased_expr_name_groups(
         base_node = (
             node
             if already_restored
-            else _restore_source_func_names(node, source_sql, dialect, proj_tokens=proj_tokens)
+            else _restore_source_func_names(
+                node,
+                source_sql,
+                dialect,
+                proj_tokens=proj_tokens,
+                use_parsed_uplus=use_parsed_uplus,
+            )
         )
         render_nodes: list[exp.Expression] = [base_node]
         if any(getattr(ident, "quoted", False) for ident in base_node.find_all(exp.Identifier)):
@@ -5114,7 +5265,11 @@ def _unaliased_expr_name_groups(
                 _add_secondary(inner_name)
 
     restored_expr = _restore_source_func_names(
-        expr, source_sql, dialect, proj_tokens=proj_tokens
+        expr,
+        source_sql,
+        dialect,
+        proj_tokens=proj_tokens,
+        use_parsed_uplus=use_parsed_uplus,
     )
     if dialect == "duckdb" and proj_tokens is not None:
         from sqlglot.tokens import TokenType
@@ -5183,7 +5338,7 @@ def _unaliased_expr_name_groups(
         and source_sql
         and ambiguous_out is not None
     ):
-        if "+" in source_sql and _node_source_span(expr) == (None, None):
+        if "+" in source_sql and not use_parsed_uplus and _node_source_span(expr) == (None, None):
             ambiguous_out.append(True)
         elif "_" in source_sql and any(
             isinstance(lit, exp.Literal)
@@ -5413,6 +5568,8 @@ def _has_leading_unary_plus(
     dialect: str | None = None,
 ) -> bool:
     """Return True when a bare ``SELECT +col`` projection had a unary ``+`` stripped by SQLGlot."""
+    if dialect == "duckdb" and (col.meta or {}).get("duckdb_parsed_uplus", 0) > 0:
+        return True
     if not source_sql:
         return False
     parts = col.parts
@@ -5503,6 +5660,10 @@ class _PiiAnalyzer:
         self._table_rules = table_rules
         self._dialect = dialect
         self._source_sql = source_sql
+        self._has_parsed_uplus = bool(
+            dialect == "duckdb"
+            and (root_scope.expression.meta or {}).get("duckdb_parsed_with_meta")
+        )
         self._scope_by_expr_id: dict[int, Scope] = {
             id(s.expression): s for s in root_scope.traverse()
         }
@@ -6566,14 +6727,26 @@ class _PiiAnalyzer:
 
                 # Regular projection expression
                 has_ambiguous_name = False
-                if isinstance(proj, exp.Alias) and proj.alias:
+                duckdb_num_alias = (
+                    _duckdb_trailing_num_alias(proj, expr, proj_idx, self._source_sql)
+                    if self._dialect == "duckdb" and self._source_sql
+                    else None
+                )
+                if duckdb_num_alias is not None:
+                    is_quoted = False
+                    display_name = duckdb_num_alias
+                    output_name = duckdb_num_alias.lower()
+                    target_expr = proj.this if isinstance(proj, exp.Alias) else proj
+                    primary_generated_names = ()
+                    generated_names = ()
+                elif isinstance(proj, exp.Alias) and proj.alias:
                     alias_node = proj.args.get("alias")
                     is_quoted = bool(getattr(alias_node, "quoted", False))
-                    display_name: str | None = proj.alias if is_quoted else proj.alias.strip()
-                    output_name: str | None = display_name.lower() if display_name else None
+                    display_name = proj.alias if is_quoted else proj.alias.strip()
+                    output_name = display_name.lower() if display_name else None
                     target_expr = proj.this
-                    primary_generated_names: tuple[str, ...] = ()
-                    generated_names: tuple[str, ...] = ()
+                    primary_generated_names = ()
+                    generated_names = ()
                 elif isinstance(proj, exp.Column) and proj.name:
                     if _has_leading_unary_plus(proj, self._source_sql, self._dialect):
                         is_quoted = False
@@ -6587,6 +6760,7 @@ class _PiiAnalyzer:
                                 self._dialect,
                                 source_sql=self._source_sql,
                                 ambiguous_out=ambig_flag_col,
+                                use_parsed_uplus=self._has_parsed_uplus,
                             )
                             has_ambiguous_name = bool(ambig_flag_col)
                         else:
@@ -6626,6 +6800,7 @@ class _PiiAnalyzer:
                         source_sql=self._source_sql,
                         proj_tokens=proj_tokens,
                         ambiguous_out=ambig_flag,
+                        use_parsed_uplus=self._has_parsed_uplus,
                     )
                     has_ambiguous_name = bool(ambig_flag)
 
@@ -8223,7 +8398,7 @@ class _PiiAnalyzer:
 
 
 def _parse_duckdb_with_dot_spans(sql: str) -> list[exp.Expression]:
-    """Parse DuckDB SQL while attaching exact source spans to leading-dot numeric literals."""
+    """Parse DuckDB SQL while attaching exact source spans to leading-dot literals and unary `+` counts."""
     from sqlglot.dialects.dialect import Dialect
     from sqlglot.tokens import TokenType
 
@@ -8231,6 +8406,7 @@ def _parse_duckdb_with_dot_spans(sql: str) -> list[exp.Expression]:
     tokens = dialect_obj.tokenize(sql)
     parser = dialect_obj.parser()
     orig_parse_primary = parser._parse_primary
+    orig_parse_unary = parser._parse_unary
 
     def _parse_primary_with_dot_span() -> Any:
         curr_tok = parser._curr
@@ -8249,8 +8425,22 @@ def _parse_duckdb_with_dot_spans(sql: str) -> list[exp.Expression]:
             return node
         return orig_parse_primary()
 
+    def _parse_unary_with_uplus() -> Any:
+        uplus_n = 0
+        while parser._curr is not None and parser._curr.token_type == TokenType.PLUS:
+            parser._advance()
+            uplus_n += 1
+        node = orig_parse_unary()
+        if uplus_n > 0 and isinstance(node, exp.Expression):
+            node.meta["duckdb_parsed_uplus"] = node.meta.get("duckdb_parsed_uplus", 0) + uplus_n
+        return node
+
     parser._parse_primary = _parse_primary_with_dot_span  # type: ignore[method-assign]
-    return [stmt for stmt in parser.parse(tokens, sql) if stmt is not None]
+    parser._parse_unary = _parse_unary_with_uplus  # type: ignore[method-assign]
+    stmts = [stmt for stmt in parser.parse(tokens, sql) if stmt is not None]
+    for st in stmts:
+        st.meta["duckdb_parsed_with_meta"] = True
+    return stmts
 
 
 def analyze_query_pii(
@@ -8269,11 +8459,8 @@ def analyze_query_pii(
     if (
         norm_dialect == "duckdb"
         and source_sql
-        and "." in source_sql
-        and any(
-            isinstance(n, exp.Literal) and n.is_number and (n.meta or {}).get("start") is None
-            for n in stmt.walk()
-        )
+        and not (stmt.meta or {}).get("duckdb_parsed_with_meta")
+        and ("." in source_sql or "+" in source_sql)
     ):
         try:
             reparsed = _parse_duckdb_with_dot_spans(source_sql)
@@ -8321,7 +8508,7 @@ def analyze_sql_pii(
 
     norm_dialect = dialect.strip().lower() if dialect and dialect.strip() else None
     try:
-        if norm_dialect == "duckdb" and "." in sql:
+        if norm_dialect == "duckdb":
             statements = _parse_duckdb_with_dot_spans(sql)
         else:
             parsed = sqlglot.parse(sql, dialect=norm_dialect)
