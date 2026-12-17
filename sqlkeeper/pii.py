@@ -3415,16 +3415,27 @@ def _restore_source_func_names(
                             from sqlglot.dialects.dialect import Dialect
                             from sqlglot.tokens import TokenType
 
-                            pre_sib = Dialect.get_or_raise(dialect).tokenize(source_sql[:r_sib_s])
-                            frac_target = cur.this[1:]
-                            for idx_s in range(len(pre_sib) - 1, 0, -1):
+                            bin_op_tt = {
+                                exp.Add: TokenType.PLUS,
+                                exp.Sub: TokenType.DASH,
+                                exp.Mul: TokenType.STAR,
+                                exp.Div: TokenType.SLASH,
+                                exp.IntDiv: TokenType.DIV,
+                                exp.Mod: TokenType.PERCENT,
+                            }.get(type(cur.parent))
+                            if bin_op_tt is not None:
+                                pre_sib = Dialect.get_or_raise(dialect).tokenize(
+                                    source_sql[:r_sib_s]
+                                )
+                                frac_target = cur.this[1:]
                                 if (
-                                    pre_sib[idx_s].token_type == TokenType.NUMBER
-                                    and pre_sib[idx_s].text == frac_target
-                                    and pre_sib[idx_s - 1].token_type == TokenType.DOT
+                                    len(pre_sib) >= 3
+                                    and pre_sib[-1].token_type == bin_op_tt
+                                    and pre_sib[-2].token_type == TokenType.NUMBER
+                                    and pre_sib[-2].text == frac_target
+                                    and pre_sib[-3].token_type == TokenType.DOT
                                 ):
-                                    eff_lit_start = pre_sib[idx_s - 1].start
-                                    break
+                                    eff_lit_start = pre_sib[-3].start
                         except Exception:
                             pass
                 return _wrap_duckdb_uplus_at_offset(cur, eff_lit_start)
@@ -3602,6 +3613,7 @@ def _restore_source_func_names(
                 seen_refs: set[str] = set()
                 resolved_ok = False
                 win_defs_used: list[exp.Window] = []
+                copied_win_clauses: list[exp.Expression] = []
                 while ref_name and ref_name not in seen_refs and len(seen_refs) < 8:
                     seen_refs.add(ref_name)
                     w_def = named_windows.get(ref_name)
@@ -3614,10 +3626,15 @@ def _restore_source_func_names(
                             _rewrite_bottom_up(p.copy()) for p in w_def.args.get("partition_by")
                         ]
                         cur.set("partition_by", pb_copy)
+                        copied_win_clauses.extend(pb_copy)
                     if cur.args.get("order") is None and w_def.args.get("order") is not None:
-                        cur.set("order", _rewrite_bottom_up(w_def.args["order"].copy()))
+                        ord_copy = _rewrite_bottom_up(w_def.args["order"].copy())
+                        cur.set("order", ord_copy)
+                        copied_win_clauses.append(ord_copy)
                     if cur.args.get("spec") is None and w_def.args.get("spec") is not None:
-                        cur.set("spec", _rewrite_bottom_up(w_def.args["spec"].copy()))
+                        spec_copy = _rewrite_bottom_up(w_def.args["spec"].copy())
+                        cur.set("spec", spec_copy)
+                        copied_win_clauses.append(spec_copy)
                     next_alias = w_def.args.get("alias")
                     if next_alias is None:
                         break
@@ -3630,6 +3647,10 @@ def _restore_source_func_names(
                 if resolved_ok:
                     cur.set("alias", None)
                     cur.meta["duckdb_expanded_named_window"] = True
+                    for clause_n in copied_win_clauses:
+                        for p_w in clause_n.find_all(exp.Paren):
+                            if (p_w.meta or {}).get("duckdb_unary_plus"):
+                                p_w.meta["duckdb_from_named_window"] = True
                     # Verify unary `+` and numeric-underscore invariants inside expanded WINDOW clauses.
                     try:
                         from sqlglot.dialects.dialect import Dialect
@@ -3685,16 +3706,11 @@ def _restore_source_func_names(
                                             win_invalid_u = True
                         restored_win_uplus = sum(
                             1
-                            for clause_n in (
-                                *(cur.args.get("partition_by") or ()),
-                                cur.args.get("order"),
-                                cur.args.get("spec"),
-                            )
-                            if isinstance(clause_n, exp.Expression)
+                            for clause_n in copied_win_clauses
                             for p_w in clause_n.find_all(exp.Paren)
                             if (p_w.meta or {}).get("duckdb_unary_plus")
                         )
-                        if win_invalid_u or restored_win_uplus < win_uplus_total:
+                        if win_invalid_u or restored_win_uplus != win_uplus_total:
                             cur.meta["duckdb_window_ambiguous"] = True
                     except Exception:
                         pass
@@ -5151,6 +5167,7 @@ def _unaliased_expr_name_groups(
             1
             for p in restored_expr.find_all(exp.Paren)
             if (p.meta or {}).get("duckdb_unary_plus")
+            and not (p.meta or {}).get("duckdb_from_named_window")
         )
         if (
             restored_uplus_count == 0
@@ -5166,10 +5183,6 @@ def _unaliased_expr_name_groups(
             ):
                 restored_expr = _wrap_duckdb_synthetic_uplus(restored_expr, lead_n)
                 restored_uplus_count = lead_n
-        expanded_win = any(
-            (w.meta or {}).get("duckdb_expanded_named_window")
-            for w in restored_expr.find_all(exp.Window)
-        )
         has_invalid_underscore_num = False
         if source_sql and "_" in source_sql:
             src_len_u = len(source_sql)
@@ -5183,9 +5196,7 @@ def _unaliased_expr_name_groups(
                         has_invalid_underscore_num = True
                         break
         if ambiguous_out is not None and (
-            has_invalid_underscore_num
-            or restored_uplus_count < proj_uplus_count
-            or (restored_uplus_count > proj_uplus_count and not expanded_win)
+            has_invalid_underscore_num or restored_uplus_count != proj_uplus_count
         ):
             ambiguous_out.append(True)
     elif (

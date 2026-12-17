@@ -10231,3 +10231,78 @@ class TestCodexRound51PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound52PiiFixes:
+    """Regression tests for Codex round-52 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r52_findings_1_to_3_repeated_leading_dot_and_isolated_named_window_uplus_counts(
+        self,
+    ):
+        """Repeated leading-dot literals, named-window `+id` alongside `sum(+.1)`, and excess window unary `+` all enforce accurately."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        blocked_cases = (
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT .1 + +.1 * 1 + +.2 "
+                    "  UNION ALL BY NAME "
+                    "  SELECT +.1 + +.1 * 1 + .2, email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT sum(+.1) OVER w FROM users "
+                    "  WINDOW w AS (ORDER BY +id) "
+                    "  UNION ALL BY NAME "
+                    "  SELECT sum(.1) OVER v, email FROM users "
+                    "  WINDOW v AS (ORDER BY +id)"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT sum(id) OVER w FROM users "
+                    "  WINDOW w AS (ORDER BY id ROWS .1 + +.1 * id PRECEDING) "
+                    "  UNION ALL BY NAME "
+                    "  SELECT sum(id) OVER v, email FROM users "
+                    "  WINDOW v AS (ORDER BY id ROWS +.1 + +.1 * id PRECEDING)"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+        )
+        for sql, out_col in blocked_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
