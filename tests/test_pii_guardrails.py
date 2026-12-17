@@ -10812,3 +10812,149 @@ class TestCodexRound56PiiFixes:
             )
             == 0
         )
+
+
+class TestCodexRound57PiiFixes:
+    """Regression tests for Codex round-57 Unicode whitespace/ident parity and inner-AST normalization."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r57_findings_1_to_3_unicode_whitespace_and_inner_ast_normalization(self):
+        """DuckDB non-ASCII whitespace, SQLGlot-skipped DuckDB ident chars, and inner ASTs all align accurately."""
+        import sqlglot
+        from sqlglot import exp
+
+        from sqlkeeper.assumptions import extract_assumptions
+        from sqlkeeper.pii import analyze_query_pii
+
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        blocked_cases = (
+            (
+                'SELECT b FROM (SELECT 1_\u200b UNION ALL BY NAME SELECT 1 AS "_", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\u2060 UNION ALL BY NAME SELECT 1 AS "_", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\ufeff UNION ALL BY NAME SELECT 1 AS "_", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\u3000 UNION ALL BY NAME SELECT 1 AS "_", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\u00a0 UNION ALL BY NAME SELECT 1 AS "_", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                "SELECT email\u200bFROM users",
+                "email",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\u2028x UNION ALL BY NAME SELECT 1 AS "_\u2028x", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\u2028 UNION ALL BY NAME SELECT 1 AS "_\u2028", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\u2029x UNION ALL BY NAME SELECT 1 AS "_\u2029x", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\u0085x UNION ALL BY NAME SELECT 1 AS "_\u0085x", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1_\u1680x UNION ALL BY NAME SELECT 1 AS "_\u1680x", email FROM users) z(a, b)',
+                "b",
+            ),
+        )
+        for sql, out_col in blocked_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            assert (
+                len(extract_assumptions(sql, dialect="duckdb", pii_config=pii_block).pii_violations)
+                == 1
+            )
+            try:
+                stmt = sqlglot.parse_one(sql, read="duckdb")
+            except Exception:
+                stmt = None
+            if stmt is not None:
+                assert (
+                    len(
+                        analyze_query_pii(
+                            stmt, pii_config=pii_block, dialect="duckdb", source_sql=sql
+                        ).violations
+                    )
+                    == 1
+                )
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        safe_cases = (
+            'SELECT a FROM (SELECT 1_\u200b UNION ALL BY NAME SELECT 1 AS "_", email FROM users) z(a, b)',
+            'SELECT a FROM (SELECT 1_\u2028x UNION ALL BY NAME SELECT 1 AS "_\u2028x", email FROM users) z(a, b)',
+        )
+        for sql in safe_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 0
+            assert (
+                len(extract_assumptions(sql, dialect="duckdb", pii_config=pii_block).pii_violations)
+                == 0
+            )
+            stmt = sqlglot.parse_one(sql, read="duckdb")
+            assert (
+                len(
+                    analyze_query_pii(
+                        stmt, pii_config=pii_block, dialect="duckdb", source_sql=sql
+                    ).violations
+                )
+                == 0
+            )
+
+        # Finding 3: inner subquery ASTs still receive DuckDB numeric-alias normalization.
+        for outer_sql in (
+            'SELECT b FROM (SELECT b FROM (SELECT 1_a UNION ALL BY NAME SELECT 1 AS "_a", email FROM users) z(a, b)) q',
+            'SELECT b FROM (SELECT b FROM (SELECT 1_\u2028x UNION ALL BY NAME SELECT 1 AS "_\u2028x", email FROM users) z(a, b)) q',
+        ):
+            outer_ast = sqlglot.parse_one(outer_sql, read="duckdb")
+            inner_sub = outer_ast.find(exp.Subquery)
+            assert inner_sub is not None and inner_sub.this is not None
+            assert (
+                len(
+                    analyze_query_pii(
+                        inner_sub.this,
+                        pii_config=pii_block,
+                        dialect="duckdb",
+                        source_sql=outer_sql,
+                    ).violations
+                )
+                == 1
+            )
