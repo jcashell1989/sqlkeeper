@@ -8364,3 +8364,115 @@ class TestCodexRound38PiiFixes:
             sql = "SELECT " + "[1][" * depth + "1" + "]" * depth
             analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb")
             assert calls <= 4, f"depth {depth} triggered {calls} _restore_source_func_names calls"
+
+
+class TestCodexRound39PiiFixes:
+    """Regression tests for Codex round-39 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r39_findings_1_and_2_uplus_slice_and_paren_nested_subscript(self):
+        """Unary-plus slice bounds and parenthesized nested subscript arithmetic keep distinct names."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        cases = (
+            # Finding 1: unary-plus slice bounds
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT 'ab'[+1:2] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT 'ab'[1:2], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT 'ab'[+1:2] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "\'ab\'[+(1):2]", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+            # Finding 2: parenthesized nested subscript arithmetic
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT [1][([1][1]+0)] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT [1][[1][1]], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT [1][([1][1]+0)] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "main.list_value(1)[(main.list_value(1)[1] + 0)]", '
+                    "         email FROM users"
+                    ") z(a, b)"
+                ),
+            ),
+        )
+        for col_name, sql in cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col_name], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(
+                [col_name], [[None], ["canary"]], None, a_hash, pii_hash
+            )
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r39_finding3_nested_list_value_qualification_matches_per_call(self):
+        """Outer/inner `main.list_value(` vs `list_value(` qualifications are compared per call."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        for sql in (
+            (
+                "SELECT b FROM ("
+                "  SELECT [[NULL]][1+0] "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "list_value(main.list_value(NULL))[(1 + 0)]", email FROM users'
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT [[NULL]][1+0] "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "main.list_value(list_value(NULL))[(1 + 0)]", email FROM users'
+                ") z(a, b, c)"
+            ),
+        ):
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]

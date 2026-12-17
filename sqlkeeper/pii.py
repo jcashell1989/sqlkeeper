@@ -890,6 +890,7 @@ _SQL_COMP_OP_RE = re.compile(
 )
 _SQL_ARITH_OP_RE = re.compile(r"\|\||\*\*|[+\-/*%^]")
 _POW_CALL_RE = re.compile(r"\b(?:pow|power)\s*\(", re.IGNORECASE)
+_LIST_VALUE_QUAL_RE = re.compile(r"(?:\b(main)\s*\.\s*)?\blist_value\s*\(", re.IGNORECASE)
 _SIMPLE_CASE_ANYWHERE_RE = re.compile(r"\bcase\s+(?!when\b)", re.IGNORECASE)
 _ANY_CASE_ANYWHERE_RE = re.compile(r"\bcase\b", re.IGNORECASE)
 _DUCKDB_BOOL_CAST_PREFIX_RE = re.compile(r"\bcast\s*\(\s*$", re.IGNORECASE)
@@ -1680,13 +1681,18 @@ def _expr_alias_could_match(
     # while tolerating DuckDB operator<->function rewrites (`**`/`^` <-> `power`, `LIKE ... ESCAPE` <-> `like_escape`).
     cmp_alias_funcs = alias_funcs
     cmp_expr_funcs = expr_funcs
-    if (
-        "list_value" in cmp_alias_funcs
-        and "list_value" in cmp_expr_funcs
-        and ("main.list_value(" in _ascii_lower(alias_key))
-        != ("main.list_value(" in _ascii_lower(expr_sql))
-    ):
-        return False
+    if "list_value" in cmp_alias_funcs and "list_value" in cmp_expr_funcs:
+        alias_lv_quals = tuple(bool(m.group(1)) for m in _LIST_VALUE_QUAL_RE.finditer(alias_key))
+        expr_lv_quals = tuple(bool(m.group(1)) for m in _LIST_VALUE_QUAL_RE.finditer(expr_sql))
+        has_array_kw = (
+            _ARRAY_KW_RE.search(alias_key) is not None
+            or _ARRAY_KW_RE.search(expr_sql) is not None
+        )
+        if not (allow_ambiguous_ops and has_array_kw):
+            if alias_lv_quals != expr_lv_quals:
+                return False
+        elif any(not q for q in alias_lv_quals) != any(not q for q in expr_lv_quals):
+            return False
     if pow_bridge:
         cmp_alias_funcs = tuple(f for f in cmp_alias_funcs if f not in ("pow", "power"))
         cmp_expr_funcs = tuple(f for f in cmp_expr_funcs if f not in ("pow", "power"))
@@ -2880,10 +2886,7 @@ def _restore_source_func_names(
                     cur.meta["duckdb_array_ambiguous"] = True
             return cur
         if isinstance(cur, exp.Bracket) and cur.this is not None and cur.expressions:
-            # SQLGlot preserves slice bounds (`'ab'[1:2]`, `[1][1+0:1]`) natively without
-            # index-offset folding; leave exp.Slice untouched.
-            if any(isinstance(ix, exp.Slice) for ix in cur.expressions):
-                return cur
+            is_slice = any(isinstance(ix, exp.Slice) for ix in cur.expressions)
             restored_br = False
             try:
                 from sqlglot.dialects.dialect import Dialect
@@ -2960,14 +2963,43 @@ def _restore_source_func_names(
                             raw_start = open_end + (len(raw_slice) - len(raw_slice.lstrip()))
                             if raw_inner:
                                 inner_toks = d_inst.tokenize(raw_inner)
+                                if is_slice:
+                                    # SQLGlot preserves slice bounds natively except unary `+`,
+                                    # which it strips (e.g. `'ab'[+1:2]` vs `'ab'[1:2]`).
+                                    has_slice_uplus = any(
+                                        inner_toks[k_i].token_type == TokenType.PLUS
+                                        and (
+                                            k_i == 0
+                                            or inner_toks[k_i - 1].token_type
+                                            not in (
+                                                TokenType.VAR,
+                                                TokenType.IDENTIFIER,
+                                                TokenType.NUMBER,
+                                                TokenType.STRING,
+                                                TokenType.R_PAREN,
+                                                TokenType.R_BRACKET,
+                                            )
+                                        )
+                                        for k_i in range(len(inner_toks))
+                                    )
+                                    if has_slice_uplus:
+                                        cur.meta["duckdb_bracket_ambiguous"] = True
+                                    cur.meta["duckdb_bracket_close_end"] = close_tok_end
+                                    return cur
                                 # Never recursively reparse nested `[` subscripts (prevents O(2^n)
-                                # blowup on `[1][[1][...]]`). Instead unwrap SQLGlot's `-1` offset
-                                # directly on the already-restored AST child when unambiguous.
+                                # blowup on `[1][[1][...]]`). Unwrap outer balanced parens first
+                                # so `[1][([1][1]+0)]` detects `+0` instead of collapsing into `[1][[1][1]]`.
                                 if any(t.token_type == TokenType.L_BRACKET for t in inner_toks):
+                                    unwrapped_inner = _unwrap_outer_parens(raw_inner)
+                                    scan_toks = (
+                                        d_inst.tokenize(unwrapped_inner)
+                                        if unwrapped_inner != raw_inner
+                                        else inner_toks
+                                    )
                                     has_top_level_op = False
                                     bd = 0
                                     pd = 0
-                                    for t in inner_toks:
+                                    for t in scan_toks:
                                         tt2 = t.token_type
                                         if tt2 == TokenType.L_BRACKET:
                                             bd += 1
@@ -3086,6 +3118,10 @@ def _restore_source_func_names(
                                         restored_br = True
             except Exception:
                 restored_br = False
+            if is_slice:
+                if "+" in source_sql:
+                    cur.meta["duckdb_bracket_ambiguous"] = True
+                return cur
             if not restored_br:
                 cur.meta["duckdb_bracket_ambiguous"] = True
             return cur
