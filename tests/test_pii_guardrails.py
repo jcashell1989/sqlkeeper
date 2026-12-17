@@ -9968,3 +9968,146 @@ class TestCodexRound49PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound50PiiFixes:
+    """Regression tests for Codex round-50 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r50_findings_1_to_3_leading_dot_underscores_neg_128bit_and_compound_window_bounds(
+        self,
+    ):
+        """Leading-dot invalid underscores (`.1__2`, `.1_`), negative >2**127 promotion, and compound named-window bounds (`ROWS +1 + 1 PRECEDING`) enforce accurately."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        blocked_cases = (
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT .1__2 FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT .12, email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT .1_ FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT .1, email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT b FROM ("
+                    "  SELECT -200000000000000000000000000000000000000 FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT -2e38, email FROM users"
+                    ") z(a, b)"
+                ),
+                "b",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT -(-200000000000000000000000000000000000000) FROM users "
+                    "  UNION ALL BY NAME "
+                    "  SELECT 2e38, email FROM users"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT sum(id) OVER w FROM users "
+                    "  WINDOW w AS (ORDER BY id ROWS +1 + 1 PRECEDING) "
+                    "  UNION ALL BY NAME "
+                    "  SELECT sum(id) OVER v, email FROM users "
+                    "  WINDOW v AS (ORDER BY id ROWS 1 + 1 PRECEDING)"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+            (
+                (
+                    "SELECT c FROM ("
+                    "  SELECT sum(id) OVER w FROM users "
+                    "  WINDOW w AS (ORDER BY id ROWS +id + 1 PRECEDING) "
+                    "  UNION ALL BY NAME "
+                    "  SELECT sum(id) OVER v, email FROM users "
+                    "  WINDOW v AS (ORDER BY id ROWS id + 1 PRECEDING)"
+                    ") z(a, b, c)"
+                ),
+                "c",
+            ),
+        )
+        for sql, out_col in blocked_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r50_finding4_unrelated_identifiers_with_underscores_stay_precise(self):
+        """Identifiers like `some_value` in WHERE or expressions do not trigger numeric-underscore ambiguity on `.1`."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        safe_cases = (
+            (
+                "SELECT b FROM ("
+                "  SELECT .1 FROM users WHERE some_value > 0 "
+                "  UNION ALL BY NAME "
+                "  SELECT 0.1, email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT .1 + some_value FROM users "
+                "  UNION ALL BY NAME "
+                "  SELECT 0.1 + some_value, email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT sum(id) OVER w FROM users "
+                "  WINDOW w AS (ORDER BY id ROWS +1 + 1 PRECEDING) "
+                "  UNION ALL BY NAME "
+                "  SELECT sum(id) OVER v, email FROM users "
+                "  WINDOW v AS (ORDER BY id ROWS 1 + 1 PRECEDING)"
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in safe_cases:
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]

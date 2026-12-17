@@ -2472,6 +2472,9 @@ def _projection_source_tokens(
             elif p_depth == 0 and b_depth == 0 and c_depth == 0:
                 if tt == TokenType.COMMA:
                     if cur_idx == proj_idx:
+                        for t_out in cur_tokens:
+                            t_out.start += sel_start_char
+                            t_out.end += sel_start_char
                         return cur_tokens or None
                     cur_idx += 1
                     cur_tokens = []
@@ -2483,6 +2486,9 @@ def _projection_source_tokens(
                 cur_tokens.append(tok)
             i += 1
         if cur_idx == proj_idx and cur_tokens:
+            for t_out in cur_tokens:
+                t_out.start += sel_start_char
+                t_out.end += sel_start_char
             return cur_tokens
         return None
     except Exception:
@@ -2678,7 +2684,31 @@ def _canonicalize_duckdb_ast(
                 and isinstance(inner_neg.this, exp.Literal)
                 and not inner_neg.this.is_string
             ):
-                return inner_neg.this
+                unneg = (inner_neg.this.meta or {}).get("duckdb_unnegated_int")
+                return exp.Literal.number(unneg) if isinstance(unneg, str) else inner_neg.this
+            if (
+                isinstance(inner_neg, exp.Literal)
+                and not inner_neg.is_string
+                and isinstance(inner_neg.this, str)
+                and inner_neg.this.isdigit()
+            ):
+                stripped_neg = inner_neg.this.lstrip("0") or "0"
+                if len(stripped_neg) > 309:
+                    out_nlit = exp.Literal.number("1e1000")
+                    out_nlit.meta["duckdb_unnegated_int"] = stripped_neg
+                    return exp.Neg(this=out_nlit)
+                if len(stripped_neg) > 39 or (
+                    len(stripped_neg) == 39 and int(stripped_neg) > _DUCKDB_MAX_NEG_HUGEINT
+                ):
+                    try:
+                        fval_n = float(stripped_neg)
+                        out_nlit = exp.Literal.number(
+                            "1e1000" if math.isinf(fval_n) else str(fval_n)
+                        )
+                        out_nlit.meta["duckdb_unnegated_int"] = stripped_neg
+                        return exp.Neg(this=out_nlit)
+                    except Exception:
+                        pass
             if (
                 isinstance(inner_neg, exp.Paren)
                 and (inner_neg.meta or {}).get("duckdb_unary_plus")
@@ -2921,9 +2951,7 @@ _SKIP_SOURCE_FUNC_RESTORE_TYPES = (
 _DUCKDB_VALID_NUM_LITERAL_RE = re.compile(
     r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$"
 )
-_DUCKDB_INVALID_UNDERSCORE_NUM_RE = re.compile(
-    r"(?:\d|\.)[0-9_]*_(?:[eE.]|[+-])|(?:[eE][+-]?|\.)_[0-9A-Za-z_]*"
-)
+_DUCKDB_MAX_NEG_HUGEINT = 1 << 127
 _DUCKDB_MAX_UHUGEINT = (1 << 128) - 1
 
 
@@ -3125,7 +3153,16 @@ def _restore_source_func_names(
                 return True
             if isinstance(
                 parent,
-                (exp.Cast, exp.TryCast, exp.Bracket, exp.Dot, exp.Window, exp.Filter, exp.WithinGroup),
+                (
+                    exp.Binary,
+                    exp.Cast,
+                    exp.TryCast,
+                    exp.Bracket,
+                    exp.Dot,
+                    exp.Window,
+                    exp.Filter,
+                    exp.WithinGroup,
+                ),
             ) and parent.this is child:
                 child = parent
                 parent = parent.parent
@@ -3146,7 +3183,16 @@ def _restore_source_func_names(
                 return True
             if isinstance(
                 parent,
-                (exp.Cast, exp.TryCast, exp.Bracket, exp.Dot, exp.Window, exp.Filter, exp.WithinGroup),
+                (
+                    exp.Binary,
+                    exp.Cast,
+                    exp.TryCast,
+                    exp.Bracket,
+                    exp.Dot,
+                    exp.Window,
+                    exp.Filter,
+                    exp.WithinGroup,
+                ),
             ) and parent.this is child:
                 child = parent
                 parent = parent.parent
@@ -3336,12 +3382,8 @@ def _restore_source_func_names(
                     raw_src is not None
                     and "_" in raw_src
                     and _DUCKDB_VALID_NUM_LITERAL_RE.match(raw_src) is None
-                ) or (
-                    l_s is None
-                    and "_" in source_sql
-                    and _DUCKDB_INVALID_UNDERSCORE_NUM_RE.search(source_sql) is not None
                 ):
-                    # DuckDB parses invalid underscore placement (e.g. `1_e0`, `.1_e0`, `.1e_0`, `1._0`)
+                    # DuckDB parses invalid underscore placement (e.g. `1_e0`, `1._0`, `1e_0`)
                     # as an implicit alias (`1 AS _e0`), whereas SQLGlot parses it as a number.
                     cur.meta["duckdb_literal_ambiguous"] = True
                 elif l_s is None and cur.this.startswith("0.") and "e" not in cur.this.lower():
@@ -5020,8 +5062,21 @@ def _unaliased_expr_name_groups(
             (w.meta or {}).get("duckdb_expanded_named_window")
             for w in restored_expr.find_all(exp.Window)
         )
+        has_invalid_underscore_num = False
+        if source_sql and "_" in source_sql:
+            src_len_u = len(source_sql)
+            for tok_u in proj_tokens:
+                if (
+                    tok_u.token_type == TokenType.NUMBER
+                    and 0 <= tok_u.start <= tok_u.end < src_len_u
+                ):
+                    raw_num_tok = source_sql[tok_u.start : tok_u.end + 1]
+                    if "_" in raw_num_tok and _DUCKDB_VALID_NUM_LITERAL_RE.match(raw_num_tok) is None:
+                        has_invalid_underscore_num = True
+                        break
         if ambiguous_out is not None and (
-            restored_uplus_count < proj_uplus_count
+            has_invalid_underscore_num
+            or restored_uplus_count < proj_uplus_count
             or (restored_uplus_count > proj_uplus_count and not expanded_win)
         ):
             ambiguous_out.append(True)
@@ -6439,7 +6494,10 @@ class _PiiAnalyzer:
                         if self._source_sql
                         and (
                             _node_source_span(target_expr) == (None, None)
-                            or (self._dialect == "duckdb" and "+" in self._source_sql)
+                            or (
+                                self._dialect == "duckdb"
+                                and ("+" in self._source_sql or "_" in self._source_sql)
+                            )
                         )
                         else None
                     )
