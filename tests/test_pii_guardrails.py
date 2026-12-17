@@ -11116,3 +11116,145 @@ class TestCodexRound58PiiFixes:
             == 1
         )
         assert len(analyze_sql_pii(f3_sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+
+
+class TestCodexRound59PiiFixes:
+    """Regression tests for Codex round-59 comment-aware Unicode preprocessing and trimmed-span inner AST matching."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r59_findings_1_to_3_comments_unicode_numeric_aliases_and_shrunk_inner_span(self):
+        """Comment-aware Unicode pre-pass preserves standalone/numeric Unicode aliases and trimmed-span inner AST matching."""
+        import sqlglot
+        from sqlglot import exp
+
+        from sqlkeeper.assumptions import extract_assumptions
+        from sqlkeeper.pii import analyze_query_pii
+
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        blocked_cases = (
+            (
+                'SELECT b FROM (SELECT 1 /*note*/ \u2028 UNION ALL BY NAME SELECT 1 AS "\u2028", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1 /*note*/ \u2029 UNION ALL BY NAME SELECT 1 AS "\u2029", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1 /*note*/ \u0085 UNION ALL BY NAME SELECT 1 AS "\u0085", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1 /*note*/ \u1680 UNION ALL BY NAME SELECT 1 AS "\u1680", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1 -- note \u2028\n \u2028 UNION ALL BY NAME SELECT 1 AS "\u2028", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1 /* a /* \u2028 */ b */ \u2028 UNION ALL BY NAME SELECT 1 AS "\u2028", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1 AS \u20281 UNION ALL BY NAME SELECT 1 AS "\u20281", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1 AS \u20291 UNION ALL BY NAME SELECT 1 AS "\u20291", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1 AS \u00851 UNION ALL BY NAME SELECT 1 AS "\u00851", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT b FROM (SELECT 1 AS \u16801 UNION ALL BY NAME SELECT 1 AS "\u16801", email FROM users) z(a, b)',
+                "b",
+            ),
+            (
+                'SELECT c FROM (SELECT 1 AS \u20281, \'\ue000\u200b\' UNION ALL BY NAME SELECT 1 AS "\u20281", \'\ue000\u200b\', email FROM users) z(a, b, c)',
+                "c",
+            ),
+        )
+        for sql, out_col in blocked_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            assert (
+                len(extract_assumptions(sql, dialect="duckdb", pii_config=pii_block).pii_violations)
+                == 1
+            )
+            try:
+                stmt = sqlglot.parse_one(sql, read="duckdb")
+            except Exception:
+                stmt = None
+            if stmt is not None:
+                assert (
+                    len(
+                        analyze_query_pii(
+                            stmt, pii_config=pii_block, dialect="duckdb", source_sql=sql
+                        ).violations
+                    )
+                    == 1
+                )
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction([out_col], [[None], ["canary"]], None, a_hash, pii_hash)
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+        safe_cases = (
+            'SELECT a FROM (SELECT 1 /*note*/ \u2028 UNION ALL BY NAME SELECT 1 AS "\u2028", email FROM users) z(a, b)',
+            'SELECT b FROM (SELECT 1 /* \u2028 */ UNION ALL BY NAME SELECT 1 AS "\u2028", email FROM users) z(a, b, c)',
+            'SELECT a FROM (SELECT 1 AS \u20281 UNION ALL BY NAME SELECT 1 AS "\u20281", email FROM users) z(a, b)',
+        )
+        for sql in safe_cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 0
+            assert (
+                len(extract_assumptions(sql, dialect="duckdb", pii_config=pii_block).pii_violations)
+                == 0
+            )
+
+        # Finding 3: inner AST mapping succeeds even when Unicode whitespace trims the normalized span.
+        for shrunk_sql in (
+            "SELECT \u200b(SELECT \u200bemail FROM users)",
+            "SELECT \u200b(SELECT email FROM users\u200b)",
+        ):
+            raw_outer = sqlglot.parse_one(shrunk_sql, read="duckdb")
+            inner_selects = [s for s in raw_outer.find_all(exp.Select) if s is not raw_outer]
+            assert len(inner_selects) == 1
+            assert (
+                len(
+                    analyze_query_pii(
+                        inner_selects[0],
+                        pii_config=pii_block,
+                        dialect="duckdb",
+                        source_sql=shrunk_sql,
+                    ).violations
+                )
+                == 1
+            )
+            assert (
+                len(analyze_sql_pii(shrunk_sql, pii_config=pii_block, dialect="duckdb").violations)
+                == 1
+            )
