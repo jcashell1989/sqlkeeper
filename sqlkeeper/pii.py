@@ -3008,7 +3008,10 @@ def _restore_source_func_names(
             for end_key, is_closed in (
                 ("duckdb_cast_end", True),
                 ("duckdb_bracket_close_end", True),
+                ("duckdb_array_end", True),
                 ("duckdb_case_end", True),
+                ("duckdb_func_end", True),
+                ("duckdb_window_end", True),
                 ("end", False),
             ):
                 e_off = sub_m.get(end_key)
@@ -3116,6 +3119,10 @@ def _restore_source_func_names(
                     col_start = s_off
             return _wrap_duckdb_uplus_at_offset(cur, col_start)
         if dialect == "duckdb" and isinstance(cur, exp.Dot) and cur.this is not None:
+            if cur.expression is not None and isinstance(
+                (cur.expression.meta or {}).get("duckdb_func_end"), int
+            ):
+                cur.meta["duckdb_func_end"] = cur.expression.meta["duckdb_func_end"]
             hoisted_dot = _hoist_duckdb_uplus_from_this(cur)
             if hoisted_dot is not cur:
                 return hoisted_dot
@@ -3127,6 +3134,49 @@ def _restore_source_func_names(
                         dot_start = s_off
                 return _wrap_duckdb_uplus_at_offset(cur, dot_start)
             return cur
+        if (
+            dialect == "duckdb"
+            and isinstance(cur, (exp.Window, exp.Filter, exp.WithinGroup))
+            and cur.this is not None
+        ):
+            try:
+                from sqlglot.dialects.dialect import Dialect
+                from sqlglot.tokens import TokenType
+
+                d_inst_w = Dialect.get_or_raise(dialect)
+                r_end_w, _, _ = _find_rightmost_end(cur.this)
+                if r_end_w is not None and 0 <= r_end_w < sql_len:
+                    after_w = d_inst_w.tokenize(source_sql[r_end_w + 1 :])
+                    ti_w = 0
+                    while ti_w < len(after_w) and after_w[ti_w].token_type in (
+                        TokenType.R_PAREN,
+                        TokenType.R_BRACKET,
+                    ):
+                        ti_w += 1
+                    if ti_w < len(after_w):
+                        kw_w = after_w[ti_w].text.upper()
+                        if kw_w in ("OVER", "FILTER", "WITHIN"):
+                            ti_w += 1
+                            if kw_w == "WITHIN" and ti_w < len(after_w) and after_w[ti_w].text.upper() == "GROUP":
+                                ti_w += 1
+                            if ti_w < len(after_w) and after_w[ti_w].token_type == TokenType.L_PAREN:
+                                w_dep = 0
+                                while ti_w < len(after_w):
+                                    if after_w[ti_w].token_type == TokenType.L_PAREN:
+                                        w_dep += 1
+                                    elif after_w[ti_w].token_type == TokenType.R_PAREN:
+                                        w_dep -= 1
+                                        if w_dep == 0:
+                                            cur.meta["duckdb_window_end"] = (
+                                                r_end_w + 1 + after_w[ti_w].end
+                                            )
+                                            break
+                                    ti_w += 1
+                            elif kw_w == "OVER" and ti_w < len(after_w):
+                                cur.meta["duckdb_window_end"] = r_end_w + 1 + after_w[ti_w].end
+            except Exception:
+                pass
+            return _hoist_duckdb_uplus_from_this(cur)
         if dialect == "duckdb" and isinstance(cur, exp.Neg) and cur.this is not None:
             n_start: int | None = None
             n_node: exp.Expression | None = None
@@ -3151,6 +3201,7 @@ def _restore_source_func_names(
                         cp_n.meta or {}
                     ).get("duckdb_prefix_cast"):
                         skip_lp_n += 1
+                        skip_dash_n = 0
                     elif isinstance(cp_n, exp.Neg):
                         skip_dash_n += 1
                     cp_n = cp_n.parent
@@ -3172,6 +3223,15 @@ def _restore_source_func_names(
                                 skip_lp_n -= 1
                             else:
                                 break
+                        elif p_dep_n == 0 and tt_n in (
+                            TokenType.SELECT,
+                            TokenType.UNION,
+                            TokenType.INTERSECT,
+                            TokenType.EXCEPT,
+                            TokenType.COMMA,
+                            TokenType.SEMICOLON,
+                        ):
+                            break
                         elif tt_n == TokenType.DASH and p_dep_n == 0 and skip_lp_n == 0:
                             if skip_dash_n > 0:
                                 skip_dash_n -= 1
@@ -3205,15 +3265,24 @@ def _restore_source_func_names(
                                 break
                             cs_dep -= 1
                 cs_start: int | None = None
+                cs_node: exp.Expression | None = None
                 for sub in cur.walk():
                     s_off = (sub.meta or {}).get("start")
                     if isinstance(s_off, int) and (cs_start is None or s_off < cs_start):
                         cs_start = s_off
+                        cs_node = sub
                 if (
                     cs_start is not None
+                    and cs_node is not None
                     and 0 < cs_start <= sql_len
                     and "+" in source_sql[:cs_start]
                 ):
+                    skip_case = 0
+                    cp_cs = cs_node.parent
+                    while cp_cs is not None and cp_cs is not cur:
+                        if isinstance(cp_cs, exp.Case):
+                            skip_case += 1
+                        cp_cs = cp_cs.parent
                     pre_cs = d_inst_case.tokenize(source_sql[:cs_start])
                     cs_back = 0
                     idx_cs = len(pre_cs) - 1
@@ -3222,14 +3291,17 @@ def _restore_source_func_names(
                         if tt_cs == TokenType.END:
                             cs_back += 1
                         elif tt_cs == TokenType.CASE:
-                            if cs_back == 0:
+                            if cs_back > 0:
+                                cs_back -= 1
+                            elif skip_case > 0:
+                                skip_case -= 1
+                            else:
                                 uplus_cs = _count_leading_unary_plus(
                                     pre_cs, idx_cs - 1, _duckdb_unary_plus_prev_tokens()
                                 )
                                 if uplus_cs > 0:
                                     return _wrap_duckdb_synthetic_uplus(cur, uplus_cs)
                                 break
-                            cs_back -= 1
                         idx_cs -= 1
             except Exception:
                 pass
@@ -3252,11 +3324,20 @@ def _restore_source_func_names(
                     if not (probe_this.meta or {}).get("duckdb_synthetic_uplus"):
                         close_parens_c += 1
                     probe_this = probe_this.this
-                prev_end_c = (probe_this.meta or {}).get("duckdb_cast_end")
-                if not isinstance(prev_end_c, int):
-                    prev_end_c = (probe_this.meta or {}).get("duckdb_bracket_close_end")
-                if not isinstance(prev_end_c, int):
-                    prev_end_c = (probe_this.meta or {}).get("duckdb_case_end")
+                prev_end_c = None
+                probe_m = probe_this.meta or {}
+                for end_k in (
+                    "duckdb_cast_end",
+                    "duckdb_bracket_close_end",
+                    "duckdb_array_end",
+                    "duckdb_case_end",
+                    "duckdb_func_end",
+                    "duckdb_window_end",
+                ):
+                    cand_end = probe_m.get(end_k)
+                    if isinstance(cand_end, int):
+                        prev_end_c = cand_end
+                        break
                 if isinstance(prev_end_c, int):
                     start_after_c = prev_end_c + 1
                 else:
@@ -3458,6 +3539,26 @@ def _restore_source_func_names(
                     anon = exp.Anonymous(this=orig_fn, expressions=list(cur.expressions))
                     anon.meta["start"] = a_start
                     anon.meta["end"] = a_end
+                    if dialect == "duckdb":
+                        try:
+                            from sqlglot.dialects.dialect import Dialect
+                            from sqlglot.tokens import TokenType
+
+                            after_lv = Dialect.get_or_raise(dialect).tokenize(
+                                source_sql[a_end + 1 :]
+                            )
+                            if after_lv and after_lv[0].token_type == TokenType.L_PAREN:
+                                lv_dep = 0
+                                for tok_lv in after_lv:
+                                    if tok_lv.token_type == TokenType.L_PAREN:
+                                        lv_dep += 1
+                                    elif tok_lv.token_type == TokenType.R_PAREN:
+                                        lv_dep -= 1
+                                        if lv_dep == 0:
+                                            anon.meta["duckdb_func_end"] = a_end + 1 + tok_lv.end
+                                            break
+                        except Exception:
+                            pass
                     return _wrap_duckdb_uplus_at_offset(anon, a_start)
             arr_kind = _is_array_keyword_syntax(cur, source_sql, dialect)
             if arr_kind is True:
@@ -3497,12 +3598,7 @@ def _restore_source_func_names(
                     if isinstance(s_off, int) and (a_left is None or s_off < a_left):
                         a_left = s_off
                         a_lnode = sub
-                if (
-                    a_left is not None
-                    and a_lnode is not None
-                    and 0 < a_left <= sql_len
-                    and "+" in source_sql[:a_left]
-                ):
+                if a_left is not None and a_lnode is not None and 0 < a_left <= sql_len:
                     skip_lb = 0
                     cp_a = a_lnode.parent
                     while cp_a is not None and cp_a is not cur:
@@ -3513,7 +3609,8 @@ def _restore_source_func_names(
                         from sqlglot.dialects.dialect import Dialect
                         from sqlglot.tokens import TokenType
 
-                        pre_a = Dialect.get_or_raise(dialect).tokenize(source_sql[:a_left])
+                        d_inst_a = Dialect.get_or_raise(dialect)
+                        pre_a = d_inst_a.tokenize(source_sql[:a_left])
                         b_dep_a = 0
                         idx_a = len(pre_a) - 1
                         while idx_a >= 0:
@@ -3526,14 +3623,31 @@ def _restore_source_func_names(
                                 elif skip_lb > 0:
                                     skip_lb -= 1
                                 else:
-                                    check_idx = idx_a - 1
-                                    if check_idx >= 0 and pre_a[check_idx].token_type == TokenType.ARRAY:
-                                        check_idx -= 1
-                                    uplus_a = _count_leading_unary_plus(
-                                        pre_a, check_idx, _duckdb_unary_plus_prev_tokens()
-                                    )
-                                    if uplus_a > 0:
-                                        return _wrap_duckdb_synthetic_uplus(cur, uplus_a)
+                                    open_br_start = pre_a[idx_a].start
+                                    after_arr = d_inst_a.tokenize(source_sql[open_br_start:])
+                                    arr_dep = 0
+                                    for tok_arr in after_arr:
+                                        if tok_arr.token_type == TokenType.L_BRACKET:
+                                            arr_dep += 1
+                                        elif tok_arr.token_type == TokenType.R_BRACKET:
+                                            arr_dep -= 1
+                                            if arr_dep == 0:
+                                                cur.meta["duckdb_array_end"] = (
+                                                    open_br_start + tok_arr.end
+                                                )
+                                                break
+                                    if "+" in source_sql[:a_left]:
+                                        check_idx = idx_a - 1
+                                        if (
+                                            check_idx >= 0
+                                            and pre_a[check_idx].token_type == TokenType.ARRAY
+                                        ):
+                                            check_idx -= 1
+                                        uplus_a = _count_leading_unary_plus(
+                                            pre_a, check_idx, _duckdb_unary_plus_prev_tokens()
+                                        )
+                                        if uplus_a > 0:
+                                            return _wrap_duckdb_synthetic_uplus(cur, uplus_a)
                                     break
                             idx_a -= 1
                     except Exception:
@@ -3551,9 +3665,20 @@ def _restore_source_func_names(
                 probe_br = cur.this
                 while isinstance(probe_br, exp.Paren) and probe_br.this is not None:
                     probe_br = probe_br.this
-                prev_br_end = (probe_br.meta or {}).get("duckdb_bracket_close_end")
-                if not isinstance(prev_br_end, int):
-                    prev_br_end = (probe_br.meta or {}).get("duckdb_cast_end")
+                prev_br_end = None
+                probe_br_m = probe_br.meta or {}
+                for end_k in (
+                    "duckdb_bracket_close_end",
+                    "duckdb_array_end",
+                    "duckdb_cast_end",
+                    "duckdb_func_end",
+                    "duckdb_window_end",
+                    "duckdb_case_end",
+                ):
+                    cand_br_end = probe_br_m.get(end_k)
+                    if isinstance(cand_br_end, int):
+                        prev_br_end = cand_br_end
+                        break
                 if isinstance(prev_br_end, int):
                     start_after = prev_br_end + 1
                 elif not isinstance(probe_br, exp.Bracket):
@@ -3960,15 +4085,29 @@ def _restore_source_func_names(
             out_fn = exp.Anonymous(this=orig_name, expressions=list(cur.iter_expressions()))
             out_fn.meta["start"] = start
             out_fn.meta["end"] = end
-        if (
-            dialect == "duckdb"
-            and not (isinstance(cur.parent, exp.Dot) and cur.parent.expression is cur)
-            and (
-                isinstance(cur, exp.Pow)
-                or not isinstance(cur, (exp.Cast, exp.TryCast, exp.Binary, exp.Unary))
-            )
+        if dialect == "duckdb" and (
+            isinstance(cur, exp.Pow)
+            or not isinstance(cur, (exp.Cast, exp.TryCast, exp.Binary, exp.Unary))
         ):
-            return _wrap_duckdb_uplus_at_offset(out_fn, start)
+            try:
+                from sqlglot.dialects.dialect import Dialect
+                from sqlglot.tokens import TokenType
+
+                after_fn = Dialect.get_or_raise(dialect).tokenize(source_sql[end + 1 :])
+                if after_fn and after_fn[0].token_type == TokenType.L_PAREN:
+                    fn_dep = 0
+                    for tok_fn in after_fn:
+                        if tok_fn.token_type == TokenType.L_PAREN:
+                            fn_dep += 1
+                        elif tok_fn.token_type == TokenType.R_PAREN:
+                            fn_dep -= 1
+                            if fn_dep == 0:
+                                out_fn.meta["duckdb_func_end"] = end + 1 + tok_fn.end
+                                break
+            except Exception:
+                pass
+            if not (isinstance(cur.parent, exp.Dot) and cur.parent.expression is cur):
+                return _wrap_duckdb_uplus_at_offset(out_fn, start)
         return out_fn
 
     return _rewrite_bottom_up(node.copy())
@@ -5695,9 +5834,19 @@ class _PiiAnalyzer:
                         display_name = None
                         output_name = None
                         target_expr = proj
-                        primary_generated_names, generated_names = _unary_plus_column_names(
-                            proj, self._dialect
-                        )
+                        if self._dialect == "duckdb" and self._source_sql:
+                            ambig_flag_col: list[bool] = []
+                            primary_generated_names, generated_names = _unaliased_expr_name_groups(
+                                target_expr,
+                                self._dialect,
+                                source_sql=self._source_sql,
+                                ambiguous_out=ambig_flag_col,
+                            )
+                            has_ambiguous_name = bool(ambig_flag_col)
+                        else:
+                            primary_generated_names, generated_names = _unary_plus_column_names(
+                                proj, self._dialect
+                            )
                     else:
                         is_quoted = bool(getattr(proj.this, "quoted", False))
                         display_name = proj.name if is_quoted else proj.name.strip()
