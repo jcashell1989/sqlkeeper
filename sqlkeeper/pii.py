@@ -2954,113 +2954,142 @@ _DUCKDB_VALID_NUM_LITERAL_RE = re.compile(
 _DUCKDB_NUM_PREFIX_RE = re.compile(
     r"^(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?"
 )
-_DUCKDB_IDENT_ALIAS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+_DUCKDB_NEEDS_META_REPARSE_RE = re.compile(r"[.+_]|\d(?:[^\W\d]|\$)")
 _DUCKDB_MAX_NEG_HUGEINT = 1 << 127
 _DUCKDB_MAX_UHUGEINT = (1 << 128) - 1
 
 
-def _duckdb_trailing_num_alias(
-    proj: exp.Expression,
-    select_expr: exp.Expression,
-    proj_idx: int,
-    source_sql: str,
-    proj_tokens: list[Any] | None = None,
-) -> str | None:
-    """Detect DuckDB implicit identifier aliases attached to trailing numeric literals.
+def _is_duckdb_ident(text: str) -> bool:
+    """Return True if ``text`` is a valid unquoted DuckDB identifier (Unicode letters, ``_``, ``$``)."""
+    if not text:
+        return False
+    c0 = text[0]
+    if not (c0 == "_" or c0.isalpha()):
+        return False
+    return all(c == "_" or c == "$" or c.isalnum() for c in text[1:])
 
-    DuckDB's lexer splits e.g. ``.1_e0`` -> ``.1 AS _e0``, ``1._0`` -> ``1. AS _0``,
-    ``1email`` -> ``1 AS email``, and ``1 + .1_e0`` -> ``1 + .1 AS _e0``, whereas
-    SQLGlot either parses them as a single numeric literal or splits ``1email`` as
-    ``1e AS mail``.
+
+def _normalize_duckdb_num_tokens(
+    tokens: list[Any], sql: str, keywords: dict[str, Any]
+) -> list[Any]:
+    """Split adjacent DuckDB numeric + identifier/keyword token runs to match DuckDB's lexer.
+
+    DuckDB splits e.g. ``.1_e0`` -> ``.1``, ``_e0``; ``1_é`` -> ``1``, ``_é``;
+    ``1_$abc`` -> ``1``, ``_$abc``; ``1email`` -> ``1``, ``email``; and ``1ELSE`` -> ``1``, ``ELSE``,
+    whereas SQLGlot either merges invalid underscores into a single NUMBER token or splits
+    at the wrong boundary (``1e`` + ``mail``, ``1_`` + ``$`` + ``abc``).
     """
-    if isinstance(proj, exp.Alias):
-        alias_node = proj.args.get("alias")
-        if bool(getattr(alias_node, "quoted", False)):
-            return None
-    if proj_tokens is None:
-        proj_tokens = _projection_source_tokens(select_expr, proj_idx, source_sql, "duckdb")
-    sql_len = len(source_sql)
-    if proj_tokens:
-        from sqlglot.tokens import TokenType
+    from sqlglot.tokens import Token, TokenType
 
-        end_tok = proj_tokens[-1]
-        if end_tok.token_type in (TokenType.STRING, TokenType.IDENTIFIER):
-            return None
-        idx = len(proj_tokens) - 1
-        while idx > 0 and proj_tokens[idx].start == proj_tokens[idx - 1].end + 1:
-            prev_tt = proj_tokens[idx - 1].token_type
-            if prev_tt in (
-                TokenType.NUMBER,
-                TokenType.HEX_STRING,
-                TokenType.BIT_STRING,
-                TokenType.VAR,
-                TokenType.DOT,
-            ):
-                idx -= 1
-                continue
-            break
-        if (
-            proj_tokens[idx].token_type == TokenType.DOT
-            and idx > 0
-            and proj_tokens[idx].start == proj_tokens[idx - 1].end + 1
-            and proj_tokens[idx - 1].token_type
-            in (
-                TokenType.VAR,
-                TokenType.IDENTIFIER,
-                TokenType.R_PAREN,
-                TokenType.R_BRACKET,
-                TokenType.NUMBER,
-                TokenType.STRING,
+    n = len(tokens)
+    sql_len = len(sql)
+    out: list[Any] = []
+    i = 0
+    prev_blocks_dot = {
+        TokenType.VAR,
+        TokenType.IDENTIFIER,
+        TokenType.R_PAREN,
+        TokenType.R_BRACKET,
+        TokenType.NUMBER,
+        TokenType.STRING,
+    }
+    while i < n:
+        tok = tokens[i]
+        is_leading_dot = (
+            tok.token_type == TokenType.DOT
+            and i + 1 < n
+            and tokens[i + 1].token_type == TokenType.NUMBER
+            and tokens[i + 1].start == tok.end + 1
+            and not (
+                i > 0
+                and tokens[i - 1].end + 1 == tok.start
+                and tokens[i - 1].token_type in prev_blocks_dot
             )
-        ):
-            return None
-        if proj_tokens[idx].token_type not in (
-            TokenType.NUMBER,
-            TokenType.HEX_STRING,
-            TokenType.BIT_STRING,
-            TokenType.DOT,
-        ):
-            return None
-        if not (0 <= proj_tokens[idx].start <= end_tok.end < sql_len):
-            return None
-        chunk = source_sql[proj_tokens[idx].start : end_tok.end + 1]
-    else:
-        max_end: int | None = None
-        for sub in proj.walk():
-            e_off = (sub.meta or {}).get("end")
-            if isinstance(e_off, int) and (max_end is None or e_off > max_end):
-                max_end = e_off
-        if max_end is None or not (0 <= max_end < sql_len):
-            return None
-        s_i = max_end
-        while s_i > 0:
-            prev_ch = source_sql[s_i - 1]
-            if prev_ch.isalnum() or prev_ch in "_.$":
-                s_i -= 1
-                continue
-            if (
-                prev_ch in "+-"
-                and s_i - 2 >= 0
-                and source_sql[s_i - 2] in "eE"
-                and (source_sql[s_i].isdigit() or source_sql[s_i] == "_")
-            ):
-                s_i -= 1
-                continue
-            break
-        if (
-            source_sql[s_i] == "."
-            and s_i > 0
-            and (source_sql[s_i - 1].isalnum() or source_sql[s_i - 1] in "_)]\"'`")
-        ):
-            return None
-        chunk = source_sql[s_i : max_end + 1]
-    m = _DUCKDB_NUM_PREFIX_RE.match(chunk)
-    if m is None:
-        return None
-    rem = chunk[m.end() :]
-    if rem and _DUCKDB_IDENT_ALIAS_RE.match(rem):
-        return rem
-    return None
+        )
+        if not (tok.token_type == TokenType.NUMBER or is_leading_dot):
+            out.append(tok)
+            i += 1
+            continue
+        start_idx = i
+        end_idx = i + 1 if is_leading_dot else i
+        while end_idx + 1 < n:
+            nxt = tokens[end_idx + 1]
+            if nxt.start != tokens[end_idx].end + 1:
+                break
+            if nxt.token_type in (TokenType.STRING, TokenType.IDENTIFIER):
+                break
+            if not (0 <= nxt.start <= nxt.end < sql_len):
+                break
+            nxt_raw = sql[nxt.start : nxt.end + 1]
+            if not all(c == "_" or c == "$" or c.isalnum() for c in nxt_raw):
+                break
+            end_idx += 1
+        s_off = tokens[start_idx].start
+        e_off = tokens[end_idx].end
+        if not (0 <= s_off <= e_off < sql_len):
+            out.extend(tokens[start_idx : end_idx + 1])
+            i = end_idx + 1
+            continue
+        chunk = sql[s_off : e_off + 1]
+        m = _DUCKDB_NUM_PREFIX_RE.match(chunk)
+        if m is None or m.end() == len(chunk):
+            out.extend(tokens[start_idx : end_idx + 1])
+            i = end_idx + 1
+            continue
+        num_part = chunk[: m.end()]
+        rem = chunk[m.end() :]
+        if not _is_duckdb_ident(rem):
+            out.extend(tokens[start_idx : end_idx + 1])
+            i = end_idx + 1
+            continue
+        num_end = s_off + len(num_part) - 1
+        if num_part.startswith("."):
+            out.append(
+                Token(
+                    TokenType.DOT,
+                    ".",
+                    line=tok.line,
+                    col=tok.col,
+                    start=s_off,
+                    end=s_off,
+                )
+            )
+            out.append(
+                Token(
+                    TokenType.NUMBER,
+                    num_part[1:].replace("_", ""),
+                    line=tok.line,
+                    col=tok.col + 1,
+                    start=s_off + 1,
+                    end=num_end,
+                )
+            )
+        else:
+            out.append(
+                Token(
+                    TokenType.NUMBER,
+                    num_part.replace("_", ""),
+                    line=tok.line,
+                    col=tok.col,
+                    start=s_off,
+                    end=num_end,
+                )
+            )
+        rem_start = num_end + 1
+        rem_tt = keywords.get(rem.upper(), TokenType.VAR)
+        out.append(
+            Token(
+                rem_tt,
+                rem,
+                line=tok.line,
+                col=tok.col + len(num_part),
+                start=rem_start,
+                end=e_off,
+                comments=tokens[end_idx].comments,
+            )
+        )
+        i = end_idx + 1
+    return out
 
 
 def _normalize_duckdb_numeric_literal(raw: str) -> tuple[str, bool]:
@@ -5317,7 +5346,7 @@ def _unaliased_expr_name_groups(
                 restored_expr = _wrap_duckdb_synthetic_uplus(restored_expr, lead_n)
                 restored_uplus_count = lead_n
         has_invalid_underscore_num = False
-        if source_sql and "_" in source_sql:
+        if source_sql and "_" in source_sql and not use_parsed_uplus:
             src_len_u = len(source_sql)
             for tok_u in proj_tokens:
                 if (
@@ -6727,26 +6756,14 @@ class _PiiAnalyzer:
 
                 # Regular projection expression
                 has_ambiguous_name = False
-                duckdb_num_alias = (
-                    _duckdb_trailing_num_alias(proj, expr, proj_idx, self._source_sql)
-                    if self._dialect == "duckdb" and self._source_sql
-                    else None
-                )
-                if duckdb_num_alias is not None:
-                    is_quoted = False
-                    display_name = duckdb_num_alias
-                    output_name = duckdb_num_alias.lower()
-                    target_expr = proj.this if isinstance(proj, exp.Alias) else proj
-                    primary_generated_names = ()
-                    generated_names = ()
-                elif isinstance(proj, exp.Alias) and proj.alias:
+                if isinstance(proj, exp.Alias) and proj.alias:
                     alias_node = proj.args.get("alias")
                     is_quoted = bool(getattr(alias_node, "quoted", False))
-                    display_name = proj.alias if is_quoted else proj.alias.strip()
-                    output_name = display_name.lower() if display_name else None
+                    display_name: str | None = proj.alias if is_quoted else proj.alias.strip()
+                    output_name: str | None = display_name.lower() if display_name else None
                     target_expr = proj.this
-                    primary_generated_names = ()
-                    generated_names = ()
+                    primary_generated_names: tuple[str, ...] = ()
+                    generated_names: tuple[str, ...] = ()
                 elif isinstance(proj, exp.Column) and proj.name:
                     if _has_leading_unary_plus(proj, self._source_sql, self._dialect):
                         is_quoted = False
@@ -8403,7 +8420,9 @@ def _parse_duckdb_with_dot_spans(sql: str) -> list[exp.Expression]:
     from sqlglot.tokens import TokenType
 
     dialect_obj = Dialect.get_or_raise("duckdb")
-    tokens = dialect_obj.tokenize(sql)
+    tokens = _normalize_duckdb_num_tokens(
+        dialect_obj.tokenize(sql), sql, dialect_obj.tokenizer_class.KEYWORDS
+    )
     parser = dialect_obj.parser()
     orig_parse_primary = parser._parse_primary
     orig_parse_unary = parser._parse_unary
@@ -8460,11 +8479,11 @@ def analyze_query_pii(
         norm_dialect == "duckdb"
         and source_sql
         and not (stmt.meta or {}).get("duckdb_parsed_with_meta")
-        and ("." in source_sql or "+" in source_sql)
+        and _DUCKDB_NEEDS_META_REPARSE_RE.search(source_sql) is not None
     ):
         try:
             reparsed = _parse_duckdb_with_dot_spans(source_sql)
-            if len(reparsed) == 1 and reparsed[0] == stmt:
+            if len(reparsed) == 1:
                 stmt = reparsed[0]
         except Exception:
             pass

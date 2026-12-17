@@ -9,7 +9,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, ScopeType, build_scope
 
-from sqlkeeper.pii import PiiViolation, analyze_query_pii
+from sqlkeeper.pii import PiiViolation, _parse_duckdb_with_dot_spans, analyze_query_pii
 from sqlkeeper.validator import (
     extract_tables,
     format_table_expr,
@@ -1410,7 +1410,10 @@ def extract_assumptions(
     norm_dialect = dialect.strip().lower() if dialect and dialect.strip() else None
 
     try:
-        parsed = sqlglot.parse(sql, dialect=norm_dialect)
+        if norm_dialect == "duckdb":
+            parsed = _parse_duckdb_with_dot_spans(sql)
+        else:
+            parsed = sqlglot.parse(sql, dialect=norm_dialect)
     except Exception:
         assumptions.warnings.append("Could not parse SQL for assumption extraction")
         return assumptions
