@@ -389,6 +389,244 @@ class PreflightConfig:
         return cls(**cls._normalize_raw_dict(raw))
 
 
+_VALID_PII_ENFORCEMENT = frozenset({"warn", "block"})
+_VALID_PII_REDACTION = frozenset({"none", "redact", "hash"})
+
+_PII_KEY_ALIASES: dict[str, str] = {
+    "enabled": "enabled",
+    "enforcement": "enforcement",
+    "redaction": "redaction",
+    "restricted_columns": "restricted_columns",
+    "pii_columns": "restricted_columns",
+    "redact_placeholder": "redact_placeholder",
+}
+
+_PII_FORBIDDEN_YAML_KEYS: frozenset[str] = frozenset(
+    {"hash_salt", "pii_hash_salt", "salt"}
+)
+
+
+def _parse_strict_bool(value: Any, *, field_name: str) -> bool:
+    """Parse a boolean strictly, rejecting ints/lists/dicts and empty strings."""
+    if type(value) is bool:
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in ("1", "true", "yes", "on"):
+            return True
+        if cleaned in ("0", "false", "no", "off"):
+            return False
+    raise ValueError(
+        f"{field_name} must be a boolean, got {type(value).__name__}: {value!r}"
+    )
+
+
+def _parse_strict_enum(
+    value: Any,
+    *,
+    valid: frozenset[str],
+    field_name: str,
+) -> str:
+    """Validate an enum string strictly, rejecting non-strings (including falsy values)."""
+    if not isinstance(value, str):
+        raise TypeError(
+            f"{field_name} must be a string, got {type(value).__name__}: {value!r}"
+        )
+    cleaned = value.strip().lower()
+    if cleaned not in valid:
+        allowed = ", ".join(sorted(valid))
+        raise ValueError(f"Invalid {field_name}: {value!r} (must be one of: {allowed})")
+    return cleaned
+
+
+def _dedup_strict_column_list(value: Any, *, field_name: str) -> list[str]:
+    """Validate and deduplicate a list (or single string) of non-empty column names."""
+    raw_items: list[Any]
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError(f"{field_name} must contain non-empty column names.")
+        raw_items = [value]
+    elif isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        raise TypeError(
+            f"{field_name} must be a list of column names, got {type(value).__name__}: {value!r}"
+        )
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"{field_name} entries must be non-empty strings, got {type(item).__name__}: {item!r}"
+            )
+        col = item.strip()
+        key = col.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(col)
+    return cleaned
+
+
+def _normalize_pii_restricted_columns(
+    value: Any,
+    *,
+    field_name: str = "pii.restricted_columns",
+) -> dict[str, list[str]]:
+    """Normalize list or per-table mapping syntax for PII restricted columns.
+
+    - List syntax ``["ssn", "email"]`` normalizes to ``{"*": ["ssn", "email"]}``.
+    - Mapping syntax ``{"users": ["email"], "*": ["ssn"]}`` normalizes table keys
+      and deduplicates column names case-insensitively per table.
+    """
+    if isinstance(value, (list, tuple)):
+        cols = _dedup_strict_column_list(value, field_name=field_name)
+        return {"*": cols} if cols else {}
+
+    if isinstance(value, dict):
+        normalized: dict[str, list[str]] = {}
+        canonical_keys: dict[str, str] = {}
+        for raw_table, raw_cols in value.items():
+            if not isinstance(raw_table, str) or not raw_table.strip():
+                raise ValueError(
+                    f"{field_name} table keys must be non-empty strings, "
+                    f"got {type(raw_table).__name__}: {raw_table!r}"
+                )
+            tbl = raw_table.strip()
+            cols = _dedup_strict_column_list(
+                raw_cols, field_name=f"{field_name}[{tbl!r}]"
+            )
+            if not cols:
+                continue
+            tbl_lower = tbl.lower()
+            target_key = canonical_keys.setdefault(tbl_lower, tbl)
+            existing = normalized.setdefault(target_key, [])
+            seen = {c.lower() for c in existing}
+            for col in cols:
+                if col.lower() not in seen:
+                    seen.add(col.lower())
+                    existing.append(col)
+        return normalized
+
+    raise ValueError(
+        f"{field_name} must be a list of column names or a mapping of table to column names, "
+        f"got {type(value).__name__}: {value!r}"
+    )
+
+
+@dataclass
+class PiiConfig:
+    """Configuration for opt-in PII / restricted-column guardrails and result redaction.
+
+    Strictly opt-in by default: ``enabled`` is ``False`` unless explicitly enabled
+    or explicit ``pii:`` settings are configured (without ``enabled: false``).
+    """
+
+    enabled: bool | None = None
+    enforcement: str = "warn"  # "warn" or "block"
+    redaction: str = "none"  # "none", "redact", or "hash"
+    restricted_columns: dict[str, list[str]] = field(default_factory=dict)
+    redact_placeholder: str = "[REDACTED]"
+
+    def __post_init__(self) -> None:
+        self.enforcement = _parse_strict_enum(
+            self.enforcement,
+            valid=_VALID_PII_ENFORCEMENT,
+            field_name="pii.enforcement",
+        )
+        self.redaction = _parse_strict_enum(
+            self.redaction,
+            valid=_VALID_PII_REDACTION,
+            field_name="pii.redaction",
+        )
+        if not isinstance(self.redact_placeholder, str) or not self.redact_placeholder.strip():
+            raise ValueError(
+                "pii.redact_placeholder must be a non-empty string, "
+                f"got {type(self.redact_placeholder).__name__}: {self.redact_placeholder!r}"
+            )
+        self.restricted_columns = _normalize_pii_restricted_columns(
+            self.restricted_columns, field_name="pii.restricted_columns"
+        )
+
+        if self.enabled is None:
+            self.enabled = self.has_explicit_settings
+        else:
+            self.enabled = _parse_strict_bool(self.enabled, field_name="pii.enabled")
+
+    @property
+    def has_explicit_settings(self) -> bool:
+        """Return True if any non-default PII guardrail setting is configured."""
+        return (
+            bool(self.restricted_columns)
+            or self.enforcement != "warn"
+            or self.redaction != "none"
+            or self.redact_placeholder != "[REDACTED]"
+        )
+
+    @classmethod
+    def _normalize_raw_dict(
+        cls,
+        raw: dict[str, Any],
+        *,
+        seen_sources: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Map pii keys/aliases to canonical names, rejecting unknown, secret, or duplicate keys."""
+        if not isinstance(raw, dict):
+            raise TypeError(
+                f"'pii' configuration must be a YAML mapping, got {type(raw).__name__}"
+            )
+        normalized: dict[str, Any] = {}
+        seen = seen_sources if seen_sources is not None else {}
+        allowed = ", ".join(
+            sorted(
+                {
+                    "enabled",
+                    "enforcement",
+                    "redaction",
+                    "restricted_columns",
+                    "redact_placeholder",
+                }
+            )
+        )
+        for key, value in raw.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    f"Unknown pii config key {key!r} (allowed keys: {allowed})"
+                )
+            raw_key = key
+            lowered = raw_key.strip().lower()
+            if lowered in _PII_FORBIDDEN_YAML_KEYS:
+                raise ValueError(
+                    "PII hash salt cannot be configured in YAML; "
+                    "set the SQLKEEPER_PII_HASH_SALT environment variable instead."
+                )
+            canonical = _PII_KEY_ALIASES.get(lowered)
+            if canonical is None:
+                raise ValueError(
+                    f"Unknown pii config key {key!r} (allowed keys: {allowed})"
+                )
+            if canonical in seen:
+                raise ValueError(
+                    f"Duplicate pii config setting for '{canonical}': "
+                    f"both {seen[canonical]!r} and {raw_key!r} were specified"
+                )
+            seen[canonical] = raw_key
+            if value is None:
+                raise ValueError(
+                    f"pii.{raw_key} cannot be null (omit the key to use the default)."
+                )
+            normalized[canonical] = value
+        return normalized
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PiiConfig:
+        """Construct PiiConfig from a YAML dict, auto-enabling when settings are present."""
+        normalized = cls._normalize_raw_dict(raw)
+        if normalized and "enabled" not in normalized:
+            normalized["enabled"] = True
+        return cls(**normalized)
+
+
 @dataclass
 class BackendConfig:
     """Configuration for either DirectBackend or McpProxyBackend."""
@@ -637,6 +875,7 @@ class Config:
     knowledge_backend: str = "local"
     atproto: AtprotoKnowledgeConfig = field(default_factory=AtprotoKnowledgeConfig)
     preflight: PreflightConfig = field(default_factory=PreflightConfig)
+    pii: PiiConfig = field(default_factory=PiiConfig)
     # Legacy Trino connection fields (kept for backward-compatible TRINO_* fallback)
     trino_host: str = ""
     trino_port: int = 0
@@ -719,6 +958,12 @@ class Config:
             self.atproto = AtprotoKnowledgeConfig.from_dict(self.atproto)
         if isinstance(self.preflight, dict):
             self.preflight = PreflightConfig.from_dict(self.preflight)
+        if isinstance(self.pii, dict):
+            self.pii = PiiConfig.from_dict(self.pii)
+        elif not isinstance(self.pii, PiiConfig):
+            raise TypeError(
+                f"pii configuration must be a PiiConfig or mapping, got {type(self.pii).__name__}"
+            )
 
         kb_type = str(self.knowledge_backend or "local").strip().lower()
         if kb_type not in _VALID_KNOWLEDGE_BACKENDS:
@@ -1011,6 +1256,25 @@ def load_config(config_path: str | None = None) -> Config:
             preflight_seen_sources["enabled"] = "preflight_cost_check"
             preflight_data["enabled"] = raw_toggle
 
+    # Normalize optional pii / pii_guardrails YAML blocks into canonical keys
+    # BEFORE applying environment variable overrides.
+    pii_data: dict[str, Any] = {}
+    pii_seen_sources: dict[str, str] = {}
+    for block_name in ("pii_guardrails", "pii"):
+        if block_name in data:
+            raw_block = data.pop(block_name)
+            if raw_block is not None:
+                if not isinstance(raw_block, dict):
+                    raise ValueError(
+                        f"'{block_name}' configuration must be a YAML mapping, got {type(raw_block).__name__}"
+                    )
+                pii_data.update(
+                    PiiConfig._normalize_raw_dict(
+                        raw_block,
+                        seen_sources=pii_seen_sources,
+                    )
+                )
+
     # Env var overrides for top-level Config fields
     env_map = {
         "SQLKEEPER_DIALECT": "dialect",
@@ -1135,6 +1399,37 @@ def load_config(config_path: str | None = None) -> Config:
 
     if preflight_data:
         data["preflight"] = PreflightConfig.from_dict(preflight_data)
+
+    # Env var overrides for PiiConfig fields (SQLKEEPER_PII_HASH_SALT is read at hash time only)
+    pii_enabled_env = os.environ.get("SQLKEEPER_PII_ENABLED")
+    if pii_enabled_env is not None:
+        pii_data["enabled"] = _parse_strict_bool(
+            pii_enabled_env, field_name="SQLKEEPER_PII_ENABLED"
+        )
+    pii_enforcement_env = os.environ.get("SQLKEEPER_PII_ENFORCEMENT")
+    if pii_enforcement_env is not None:
+        pii_data["enforcement"] = pii_enforcement_env
+    pii_redaction_env = os.environ.get("SQLKEEPER_PII_REDACTION")
+    if pii_redaction_env is not None:
+        pii_data["redaction"] = pii_redaction_env
+    pii_cols_env = os.environ.get("SQLKEEPER_PII_RESTRICTED_COLUMNS")
+    if pii_cols_env is not None:
+        env_cols = [part.strip() for part in pii_cols_env.split(",") if part.strip()]
+        if "restricted_columns" in pii_data:
+            existing_rc = _normalize_pii_restricted_columns(
+                pii_data["restricted_columns"],
+                field_name="pii.restricted_columns",
+            )
+            if env_cols:
+                existing_rc["*"] = env_cols
+            else:
+                existing_rc.pop("*", None)
+            pii_data["restricted_columns"] = existing_rc
+        elif env_cols:
+            pii_data["restricted_columns"] = {"*": env_cols}
+
+    if pii_data:
+        data["pii"] = PiiConfig.from_dict(pii_data)
 
     return Config(**data)
 

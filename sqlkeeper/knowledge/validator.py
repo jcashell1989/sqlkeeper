@@ -279,8 +279,12 @@ def _validate_entry_columns(
                         )
                     )
 
-    # Validate entry-level partition_by and required_filters against EACH table that inherits them
-    rule_cols = list(dict.fromkeys([*entry.partition_by, *entry.required_filters]))
+    # Validate entry-level partition_by, required_filters, and restricted_columns against EACH table that inherits them
+    rule_cols = list(
+        dict.fromkeys(
+            [*entry.partition_by, *entry.required_filters, *entry.restricted_columns]
+        )
+    )
     if rule_cols:
         reported_entry_rule: set[tuple[str, str]] = set()
         for tbl_ref in resolved_entry_tables:
@@ -300,7 +304,7 @@ def _validate_entry_columns(
                                 filepath=entry.filepath,
                                 table=target_label,
                                 issue=(
-                                    f"Guardrail column '{col}' (partition_by/required_filters) "
+                                    f"Guardrail column '{col}' (partition_by/required_filters/restricted_columns) "
                                     f"not found on table '{target_label}'"
                                 ),
                                 severity="broken",
@@ -324,7 +328,13 @@ def _validate_entry_columns(
                 )
             continue
         per_table_cols = list(
-            dict.fromkeys([*cfg.get("partition_by", []), *cfg.get("required_filters", [])])
+            dict.fromkeys(
+                [
+                    *cfg.get("partition_by", []),
+                    *cfg.get("required_filters", []),
+                    *cfg.get("restricted_columns", []),
+                ]
+            )
         )
         for matched_key in matched_keys:
             known_cols = schema_index.get(matched_key)

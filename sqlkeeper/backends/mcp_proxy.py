@@ -172,6 +172,17 @@ def validate_metadata_tool_conflicts(
 
 def _is_auth_text(message: str) -> bool:
     low = message.lower()
+    if any(
+        marker in low
+        for marker in (
+            "conversion error:",
+            "could not convert string",
+            "invalid input syntax for type",
+            "cannot cast",
+            "failed to cast",
+        )
+    ):
+        return False
     return (
         "401" in low
         or "unauthorized" in low
@@ -729,6 +740,28 @@ def _try_parse_json(text: str, call_result: Any) -> Any:
         return None
 
 
+def _normalize_structured_row(row: Any, columns: list[str]) -> list[Any]:
+    """Normalize a structured MCP row (list, tuple, or column-keyed dict) into positional cells."""
+    if isinstance(row, (list, tuple)):
+        return list(row)
+    if isinstance(row, dict):
+        lower_map = {str(k).lower(): v for k, v in row.items()}
+        col_lowers = {c.lower() for c in columns}
+        if len(columns) > 1 or bool(col_lowers & set(lower_map.keys())):
+            lower_counts: dict[str, int] = {}
+            for c in columns:
+                cl = c.lower()
+                lower_counts[cl] = lower_counts.get(cl, 0) + 1
+            return [
+                row[c]
+                if c in row
+                else (None if lower_counts[c.lower()] > 1 else lower_map.get(c.lower()))
+                for c in columns
+            ]
+        return [row]
+    return [row]
+
+
 def _parse_execution_result(
     call_result: Any, *, max_rows: int, elapsed_ms: int
 ) -> BackendExecutionResult:
@@ -742,9 +775,22 @@ def _parse_execution_result(
         if isinstance(raw_cols, list) and isinstance(raw_rows, list):
             columns = [str(c) for c in raw_cols]
             truncated = len(raw_rows) > max_rows
+            sliced_rows = raw_rows[:max_rows]
+            # When rows are dicts and `columns` contains exact duplicate names (e.g. `["id", "id"]`),
+            # a JSON dict collapses duplicate keys to one entry; deduplicate exact duplicates only
+            # so distinct case-variant keys like `["ID", "id"]` are preserved.
+            if any(isinstance(r, dict) for r in sliced_rows):
+                dedup_cols: list[str] = []
+                seen_exact: set[str] = set()
+                for c in columns:
+                    if c not in seen_exact:
+                        seen_exact.add(c)
+                        dedup_cols.append(c)
+                if len(dedup_cols) < len(columns):
+                    columns = dedup_cols
             rows = [
-                list(r) if isinstance(r, (list, tuple)) else [r]
-                for r in raw_rows[:max_rows]
+                _normalize_structured_row(r, columns)
+                for r in sliced_rows
             ]
             return BackendExecutionResult(
                 columns=columns,

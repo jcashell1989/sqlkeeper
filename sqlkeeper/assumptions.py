@@ -9,6 +9,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, ScopeType, build_scope
 
+from sqlkeeper.pii import PiiViolation, _parse_duckdb_with_dot_spans, analyze_query_pii
 from sqlkeeper.validator import (
     extract_tables,
     format_table_expr,
@@ -20,14 +21,17 @@ from sqlkeeper.validator import (
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from sqlkeeper.config import PiiConfig
+
 
 @dataclass
 class TableRule:
-    """Knowledge-driven guardrail rule for a table (partition keys / required filters)."""
+    """Knowledge-driven guardrail rule for a table (partition keys / required filters / restricted columns)."""
 
     table: str
     partition_by: list[str] = field(default_factory=list)
     required_filters: list[str] = field(default_factory=list)
+    restricted_columns: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -51,6 +55,21 @@ class Assumptions:
     unknowns: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     filter_violations: list[FilterViolation] = field(default_factory=list)
+    pii_violations: list[PiiViolation] = field(default_factory=list)
+    referenced_restricted_columns: list[str] = field(default_factory=list)
+
+
+def _merge_col_lists(*lists: list[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for items in lists:
+        for item in items:
+            cleaned = item.strip()
+            key = cleaned.lower()
+            if cleaned and key not in seen:
+                seen.add(key)
+                merged.append(cleaned)
+    return merged
 
 
 def rules_from_entries(entries: Iterable[object]) -> list[TableRule]:
@@ -66,20 +85,29 @@ def rules_from_entries(entries: Iterable[object]) -> list[TableRule]:
                     continue
                 p_by = _as_str_list(cfg.get("partition_by"))
                 r_flt = _as_str_list(cfg.get("required_filters"))
-                if tbl and (p_by or r_flt):
+                r_cols = _merge_col_lists(
+                    _as_str_list(cfg.get("restricted_columns")),
+                    _as_str_list(cfg.get("pii_columns")),
+                )
+                if tbl and (p_by or r_flt or r_cols):
                     rules.append(
                         TableRule(
                             table=str(tbl),
                             partition_by=p_by,
                             required_filters=r_flt,
+                            restricted_columns=r_cols,
                         )
                     )
 
-        # Support entry-level partition_by / required_filters applying to entry.tables
+        # Support entry-level partition_by / required_filters / restricted_columns applying to entry.tables
         tables = getattr(entry, "tables", None) or meta.get("tables") or []
         partition_by = _as_str_list(meta.get("partition_by"))
         required_filters = _as_str_list(meta.get("required_filters"))
-        if not partition_by and not required_filters:
+        restricted_columns = _merge_col_lists(
+            _as_str_list(meta.get("restricted_columns")),
+            _as_str_list(meta.get("pii_columns")),
+        )
+        if not partition_by and not required_filters and not restricted_columns:
             continue
         for tbl in tables:
             if tbl:
@@ -88,6 +116,7 @@ def rules_from_entries(entries: Iterable[object]) -> list[TableRule]:
                         table=str(tbl),
                         partition_by=list(partition_by),
                         required_filters=list(required_filters),
+                        restricted_columns=list(restricted_columns),
                     )
                 )
     return rules
@@ -1372,6 +1401,7 @@ def extract_assumptions(
     *,
     dialect: str | None = None,
     table_rules: list[TableRule] | None = None,
+    pii_config: PiiConfig | None = None,
 ) -> Assumptions:
     """Parse SQL with sqlglot and extract assumptions and knowledge-driven warnings."""
     assumptions = Assumptions()
@@ -1380,7 +1410,10 @@ def extract_assumptions(
     norm_dialect = dialect.strip().lower() if dialect and dialect.strip() else None
 
     try:
-        parsed = sqlglot.parse(sql, dialect=norm_dialect)
+        if norm_dialect == "duckdb":
+            parsed = _parse_duckdb_with_dot_spans(sql)
+        else:
+            parsed = sqlglot.parse(sql, dialect=norm_dialect)
     except Exception:
         assumptions.warnings.append("Could not parse SQL for assumption extraction")
         return assumptions
@@ -1457,6 +1490,22 @@ def extract_assumptions(
     assumptions.filter_violations = violations
     for v in violations:
         assumptions.warnings.append(v.message)
+
+    # Opt-in PII / restricted-column guardrails (never runs unless pii_config.enabled is True)
+    if pii_config is not None and pii_config.enabled:
+        pii_analysis = analyze_query_pii(
+            stmt,
+            pii_config=pii_config,
+            table_rules=table_rules,
+            dialect=norm_dialect,
+            source_sql=sql,
+        )
+        assumptions.pii_violations = pii_analysis.violations
+        assumptions.referenced_restricted_columns = sorted(
+            pii_analysis.referenced_restricted_columns
+        )
+        for pv in pii_analysis.violations:
+            assumptions.warnings.append(pv.message)
 
     return assumptions
 

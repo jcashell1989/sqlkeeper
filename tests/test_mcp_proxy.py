@@ -528,3 +528,60 @@ class TestMcpProxyHttpAndFallback:
 
         tables = _parse_table_list(await srv.call_tool("list_tables_typed", {}))
         assert [t.full_name for t in tables] == ["sales.orders", "sales.items"]
+
+    def test_parse_execution_result_preserves_case_distinct_columns_for_dict_rows(self):
+        import json
+        from types import SimpleNamespace
+
+        from sqlkeeper.backends.mcp_proxy import _parse_execution_result
+
+        # Case-variant keys (`"ID"` vs `"id"`) are distinct in JSON objects and must be preserved.
+        res_distinct = _parse_execution_result(
+            SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        text=json.dumps({"columns": ["ID", "id"], "rows": [{"ID": 7, "id": 8}]})
+                    )
+                ],
+                structured_content=None,
+                is_error=False,
+            ),
+            max_rows=10,
+            elapsed_ms=1,
+        )
+        assert res_distinct.columns == ["ID", "id"]
+        assert res_distinct.rows == [[7, 8]]
+
+        # Exact duplicate keys (`"id"`, `"id"`) still deduplicate cleanly for dict rows.
+        res_dup = _parse_execution_result(
+            SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        text=json.dumps({"columns": ["id", "id"], "rows": [{"id": 8}]})
+                    )
+                ],
+                structured_content=None,
+                is_error=False,
+            ),
+            max_rows=10,
+            elapsed_ms=1,
+        )
+        assert res_dup.columns == ["id"]
+        assert res_dup.rows == [[8]]
+
+        # Missing case-variant key does not clone its sibling column's value.
+        res_missing = _parse_execution_result(
+            SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        text=json.dumps({"columns": ["ID", "id"], "rows": [{"id": 8}]})
+                    )
+                ],
+                structured_content=None,
+                is_error=False,
+            ),
+            max_rows=10,
+            elapsed_ms=1,
+        )
+        assert res_missing.columns == ["ID", "id"]
+        assert res_missing.rows == [[None, 8]]

@@ -759,12 +759,15 @@ def create_server(
                 lines.append(f"### {entry.title}")
                 p_by = list(entry.partition_by)
                 r_flt = list(entry.required_filters)
+                r_cols = list(entry.restricted_columns)
                 for rule_tbl, rule_cfg in entry.table_rules.items():
                     if table_matches(target_table, rule_tbl):
                         p_by.extend(rule_cfg.get("partition_by", []))
                         r_flt.extend(rule_cfg.get("required_filters", []))
+                        r_cols.extend(rule_cfg.get("restricted_columns", []))
                 p_by = list(dict.fromkeys(p_by))
                 r_flt = list(dict.fromkeys(r_flt))
+                r_cols = list(dict.fromkeys(r_cols))
                 if p_by:
                     lines.append(
                         f"- **Partitioned by:** {', '.join(f'`{p}`' for p in p_by)}"
@@ -772,6 +775,10 @@ def create_server(
                 if r_flt:
                     lines.append(
                         f"- **Required filters:** {', '.join(f'`{f}`' for f in r_flt)}"
+                    )
+                if r_cols:
+                    lines.append(
+                        f"- **Restricted columns:** {', '.join(f'`{c}`' for c in r_cols)}"
                     )
                 body_to_render = entry.body
                 if entry.entry_type == "domain_catalog":
@@ -868,6 +875,19 @@ def create_server(
                 lines.append(f"> ℹ️ **Pre-flight note:** {result.preflight.diagnostic}")
             for warning in result.preflight_warnings:
                 lines.append(f"> ⚠️ **Pre-flight warning:** {warning}")
+            lines.append("")
+
+        if result.redacted_columns:
+            mode = cfg.pii.redaction
+            if result.redacted_columns == ["raw_text"]:
+                lines.append(
+                    f"> 🔒 **PII redaction (`{mode}`):** Unstructured text output suppressed to protect restricted columns."
+                )
+            else:
+                cols_md = ", ".join(f"`{c}`" for c in result.redacted_columns)
+                lines.append(
+                    f"> 🔒 **PII redaction (`{mode}`):** Applied to column(s): {cols_md}."
+                )
             lines.append("")
 
         if result.raw_text is not None and not result.columns:
@@ -983,6 +1003,10 @@ def create_server(
                 lines.append(
                     f"Required filters: {', '.join(f'`{f}`' for f in entry.required_filters)}"
                 )
+            if entry.restricted_columns:
+                lines.append(
+                    f"Restricted columns: {', '.join(f'`{c}`' for c in entry.restricted_columns)}"
+                )
             if entry.table_rules:
                 rule_parts: list[str] = []
                 for rule_tbl, rule_cfg in entry.table_rules.items():
@@ -994,6 +1018,10 @@ def create_server(
                     if rule_cfg.get("required_filters"):
                         details.append(
                             f"required_filters={', '.join(f'`{c}`' for c in rule_cfg['required_filters'])}"
+                        )
+                    if rule_cfg.get("restricted_columns"):
+                        details.append(
+                            f"restricted_columns={', '.join(f'`{c}`' for c in rule_cfg['restricted_columns'])}"
                         )
                     if details:
                         rule_parts.append(f"`{rule_tbl}` ({'; '.join(details)})")
@@ -1067,6 +1095,7 @@ def create_server(
             aliases: list[str] | None = None,
             partition_by: list[str] | None = None,
             required_filters: list[str] | None = None,
+            restricted_columns: list[str] | None = None,
             table_rules: dict[str, dict[str, list[str]]] | None = None,
             columns: list[str] | None = None,
         ) -> str:
@@ -1075,8 +1104,8 @@ def create_server(
             Approval is performed by a human via CLI (`knowledge approve`) or git PR.
             Pass optional ``aliases`` (e.g. ``["ARR", "annual recurring revenue"]``) for
             synonyms, acronyms, or alternate business terms used to retrieve this entry.
-            For multi-table entries, scope partition/filter guardrails per table using
-            ``table_rules={"schema.table": {"partition_by": [...], "required_filters": [...]}}``.
+            For multi-table entries, scope partition/filter/PII guardrails per table using
+            ``table_rules={"schema.table": {"partition_by": [...], "required_filters": [...], "restricted_columns": [...]}}``.
 
             Allowed ``entry_type`` values:
             - ``term_mapping``: business term or metric mapped to tables/columns/filters
@@ -1096,6 +1125,7 @@ def create_server(
                     aliases=aliases,
                     partition_by=partition_by,
                     required_filters=required_filters,
+                    restricted_columns=restricted_columns,
                     table_rules=table_rules,
                     columns=columns,
                 )
@@ -1118,6 +1148,7 @@ def create_server(
             aliases: list[str] | None = None,
             partition_by: list[str] | None = None,
             required_filters: list[str] | None = None,
+            restricted_columns: list[str] | None = None,
             table_rules: dict[str, dict[str, list[str]]] | None = None,
             columns: list[str] | None = None,
         ) -> str:
@@ -1125,8 +1156,8 @@ def create_server(
 
             Pass optional ``aliases`` (e.g. ``["ARR", "annual recurring revenue"]``) for
             synonyms, acronyms, or alternate business terms used to retrieve this entry.
-            For multi-table entries, scope partition/filter guardrails per table using
-            ``table_rules={"schema.table": {"partition_by": [...], "required_filters": [...]}}``.
+            For multi-table entries, scope partition/filter/PII guardrails per table using
+            ``table_rules={"schema.table": {"partition_by": [...], "required_filters": [...], "restricted_columns": [...]}}``.
 
             Allowed ``entry_type`` values:
             - ``term_mapping``: business term or metric mapped to tables/columns/filters
@@ -1146,6 +1177,7 @@ def create_server(
                     aliases=aliases,
                     partition_by=partition_by,
                     required_filters=required_filters,
+                    restricted_columns=restricted_columns,
                     table_rules=table_rules,
                     columns=columns,
                 )
@@ -1441,6 +1473,10 @@ def _format_table_rules_inline(table_rules: dict[str, dict[str, list[str]]]) -> 
             details.append(
                 f"required_filters={', '.join(f'`{c}`' for c in rule_cfg['required_filters'])}"
             )
+        if rule_cfg.get("restricted_columns"):
+            details.append(
+                f"restricted_columns={', '.join(f'`{c}`' for c in rule_cfg['restricted_columns'])}"
+            )
         if details:
             rule_parts.append(f"`{rule_tbl}` ({'; '.join(details)})")
     return ", ".join(rule_parts)
@@ -1493,6 +1529,10 @@ def _render_entry_metadata_lines(
     if entry.required_filters:
         lines.append(
             f"- **Required filters:** {', '.join(f'`{f}`' for f in entry.required_filters)}"
+        )
+    if entry.restricted_columns:
+        lines.append(
+            f"- **Restricted columns:** {', '.join(f'`{c}`' for c in entry.restricted_columns)}"
         )
     if entry.table_rules:
         rendered_rules = _format_table_rules_inline(entry.table_rules)

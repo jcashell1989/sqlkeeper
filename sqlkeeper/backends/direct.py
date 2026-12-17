@@ -263,6 +263,51 @@ def _extract_error_without_sql(exc: Exception) -> tuple[BaseException, str]:
     return exc, raw_msg
 
 
+_NON_AUTH_ERROR_CLASS_TOKENS: tuple[str, ...] = (
+    "conversionexception",
+    "conversionerror",
+    "dataerror",
+    "invalidtextrepresentation",
+    "invalidinputexception",
+    "invalidparametervalue",
+    "numericvalueoutofrange",
+    "invaliddatetimeformat",
+    "divisionbyzero",
+    "outofrangeexception",
+    "parserexception",
+    "binderexception",
+    "catalogexception",
+    "syntaxerror",
+    "typeerror",
+    "valueerror",
+)
+
+_NON_AUTH_MESSAGE_MARKERS: tuple[str, ...] = (
+    "conversion error:",
+    "could not convert string",
+    "invalid input syntax for type",
+    "cannot cast",
+    "failed to cast",
+    "data exception",
+    "division by zero",
+)
+
+
+def _is_non_auth_data_error(exc: Exception, target: BaseException, low_msg: str) -> bool:
+    """Return True if ``exc`` is clearly a data/conversion/syntax error rather than auth."""
+    for err in (exc, target):
+        pgcode = getattr(err, "pgcode", None) or getattr(err, "sqlstate", None)
+        if isinstance(pgcode, str):
+            code_u = pgcode.upper()
+            if code_u.startswith(("22", "23")) or code_u == "42601":
+                return True
+        for cls in type(err).__mro__:
+            cls_low = cls.__name__.lower()
+            if any(tok in cls_low for tok in _NON_AUTH_ERROR_CLASS_TOKENS):
+                return True
+    return any(marker in low_msg for marker in _NON_AUTH_MESSAGE_MARKERS)
+
+
 def _is_auth_failure(exc: Exception) -> bool:
     if isinstance(exc, BackendAuthError):
         return True
@@ -293,8 +338,13 @@ def _is_auth_failure(exc: Exception) -> bool:
     ):
         return True
 
-    # 3. Specific auth phrases on the underlying error (never matching SQL text or bare "401")
+    # Never misclassify data/conversion/syntax errors (whose values may contain
+    # words like "unauthorized") as authentication failures.
     low = msg.lower()
+    if _is_non_auth_data_error(exc, target, low):
+        return False
+
+    # 3. Specific auth phrases on the underlying error (never matching SQL text or bare "401")
     if "httperror" in cls_name and re.search(r"\b(?:401|403)\b", low):
         return True
     if re.search(r"\b(?:http|status(?:\s+code)?|error)\s*[:=]?\s*(?:401|403)\b", low):

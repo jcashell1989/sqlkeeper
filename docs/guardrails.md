@@ -64,6 +64,51 @@ You can also configure or override thresholds with flat environment variables: `
 
 Pre-flight estimates, warnings, and block errors surface consistently across `run_query` (MCP), `sqlkeeper query`, and `sqlkeeper check` (when a backend is configured and pre-flight is enabled or `--preflight` is passed). In `sqlkeeper check --strict`, pre-flight warnings cause a non-zero exit code; when no backend is configured, `sqlkeeper check` stays 100% offline.
 
+## PII & Restricted-Column Guardrails (Opt-In)
+
+When opted in, `sqlkeeper` analyzes query projections with `sqlglot` scope lineage to detect direct and wildcard access to restricted columns (such as `email`, `ssn`, or `phone`), warn or block before execution, and optionally redact or deterministically hash restricted values in returned rows.
+
+- **Strictly opt-in by default:** `pii.enabled` defaults to `false`. Existing configs and `.sqlkeeper/` frontmatter alone do not warn, block, or alter query results unless explicitly enabled (`pii.enabled: true`, `SQLKEEPER_PII_ENABLED=true`, or explicit settings under `pii:` / `pii_guardrails:` without `enabled: false`).
+- **Scope-aware AST lineage:** tracks restricted columns across unqualified/qualified references, aliases (`email AS contact`), expressions (`LOWER(email)`, `CASE`, `COALESCE`, scalar subqueries), `JOIN`s, CTEs, derived tables, and set operations (`UNION`, `INTERSECT`, `EXCEPT`).
+- **Wildcard & `EXCLUDE`/`EXCEPT` handling:** flags `SELECT *` and `SELECT t.*` on tables with restricted columns, and clears the wildcard violation only when **all** restricted columns for that table are excluded (e.g., `SELECT * EXCLUDE (email, ssn)` in DuckDB/Snowflake or `SELECT * EXCEPT (email, ssn)` in BigQuery).
+- **Enforcement modes:**
+  - `warn` (default): attaches structured warnings (`pii_violations` in `sqlkeeper check --json`) and fails `sqlkeeper check --strict`.
+  - `block`: rejects the query with `"Blocked by PII / restricted-column policy: ..."` before touching the backend.
+- **Optional result redaction / hashing:**
+  - `none` (default): leaves query rows unchanged.
+  - `redact`: replaces non-`NULL` restricted values with `redact_placeholder` (default `"[REDACTED]"`), preserving `NULL` as `NULL`.
+  - `hash`: replaces non-`NULL` restricted values with deterministic `sha256:<16 hex chars>` digests (optionally salted via the `SQLKEEPER_PII_HASH_SALT` environment variable—never stored in YAML).
+  - Applies to columns identified by AST output lineage (aliases, expressions, CTE renames, positional `UNION`s) **and** runtime column-name matching (for `SELECT *` / `t.*`). When an unstructured backend (such as an `McpProxyBackend` returning non-tabular `raw_text`) produces text output for a query with PII violations while redaction is active, `sqlkeeper` suppresses `raw_text` with a redaction notice rather than leaking unredacted text.
+
+### Configuration (`sqlkeeper.yaml`, `.sqlkeeper/`, & Environment Variables)
+
+Configure under `pii:` (or alias `pii_guardrails:`), using either global list syntax or per-table mapping syntax (`restricted_columns:` or alias `pii_columns:`):
+
+```yaml
+# sqlkeeper.yaml
+pii:
+  enabled: true
+  enforcement: warn          # "warn" (default) or "block"
+  redaction: redact          # "none" (default), "redact", or "hash"
+  redact_placeholder: "[REDACTED]"
+  restricted_columns:
+    "*": [ssn]               # applies globally to all non-system tables
+    public.users: [email, phone]
+```
+
+You can also declare restricted columns alongside `partition_by` and `required_filters` in `.sqlkeeper/` frontmatter (entry-level for single-table entries or per-table under `table_rules`):
+
+```yaml
+---
+type: gotcha
+domain: identity
+tables: [public.users]
+restricted_columns: [email, ssn]   # alias: pii_columns
+---
+```
+
+Flat environment variables override YAML settings: `SQLKEEPER_PII_ENABLED`, `SQLKEEPER_PII_ENFORCEMENT`, `SQLKEEPER_PII_REDACTION`, `SQLKEEPER_PII_RESTRICTED_COLUMNS` (comma-separated global columns under `"*"`), and `SQLKEEPER_PII_HASH_SALT` (env-only salt for `redaction: hash`).
+
 ## Knowledge-Driven Assumptions & Filter Rules
 
 For every query, `sqlkeeper` extracts:

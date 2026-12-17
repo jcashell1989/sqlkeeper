@@ -79,6 +79,15 @@
             },
             "maxLength": 100
           },
+          "restrictedColumns": {
+            "type": "array",
+            "description": "Entry-level restricted / PII column names (for single-table entries).",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "maxLength": 100
+          },
           "table_rules": {
             "type": "array",
             "description": "Per-table guardrail rules scoped to individual tables.",
@@ -162,7 +171,7 @@
     },
     "tableRule": {
       "type": "object",
-      "description": "Per-table partition and required-filter guardrails.",
+      "description": "Per-table partition, required-filter, and restricted-column guardrails.",
       "required": [
         "table"
       ],
@@ -182,6 +191,15 @@
         },
         "required_filters": {
           "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "maxLength": 100
+        },
+        "restrictedColumns": {
+          "type": "array",
+          "description": "Per-table restricted / PII column names.",
           "items": {
             "type": "string",
             "maxLength": 128

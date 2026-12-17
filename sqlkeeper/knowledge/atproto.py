@@ -35,6 +35,7 @@ from sqlkeeper.knowledge.store import (
     _assert_no_symlink_inside,
     _assert_no_symlink_path,
     _build_frontmatter,
+    _dedup_str_list,
     _ensure_within,
     _merge_tables,
     _normalize_aliases,
@@ -471,6 +472,8 @@ def _serialize_table_rules(
             rule_obj["partition_by"] = list(cfg["partition_by"])
         if cfg.get("required_filters"):
             rule_obj["required_filters"] = list(cfg["required_filters"])
+        if cfg.get("restricted_columns"):
+            rule_obj["restrictedColumns"] = list(cfg["restricted_columns"])
         items.append(rule_obj)
     return items
 
@@ -525,14 +528,15 @@ def _parse_local_table_rules(raw: Any) -> dict[str, dict[str, list[str]]]:
         return {}
     if not isinstance(raw, dict):
         raise TypeError(
-            "Local frontmatter 'table_rules' must be a mapping of table name to {partition_by, required_filters}."
+            "Local frontmatter 'table_rules' must be a mapping of table name to "
+            "{partition_by, required_filters, restricted_columns}."
         )
     normalized = _normalize_table_rules(raw, strict=True)
     if len(normalized) > MAX_TABLES:
         raise ValueError(f"table_rules exceeds maximum length ({MAX_TABLES}).")
     for tbl, cfg in normalized.items():
         _validate_bounded_str(tbl, field_name="table_rules.table", max_bytes=MAX_TABLE_ITEM_BYTES)
-        for key in ("partition_by", "required_filters"):
+        for key in ("partition_by", "required_filters", "restricted_columns"):
             if key in cfg:
                 _strict_str_list(
                     cfg[key],
@@ -551,7 +555,7 @@ def _deserialize_table_rules(raw: Any) -> dict[str, dict[str, list[str]]]:
         raise TypeError("table_rules must be a list of tableRule objects.")
     if len(raw) > MAX_TABLES:
         raise ValueError(f"table_rules exceeds maximum length ({MAX_TABLES}).")
-    allowed_item_keys = {"table", "partition_by", "required_filters"}
+    allowed_item_keys = {"table", "partition_by", "required_filters", "restrictedColumns"}
     mapping: dict[str, dict[str, Any]] = {}
     for idx, item in enumerate(raw):
         if not isinstance(item, dict):
@@ -579,6 +583,13 @@ def _deserialize_table_rules(raw: Any) -> dict[str, dict[str, list[str]]]:
             cfg["required_filters"] = _strict_str_list(
                 item["required_filters"],
                 field_name=f"table_rules[{idx}].required_filters",
+                max_items=MAX_FILTERS,
+                max_item_bytes=MAX_FILTER_ITEM_BYTES,
+            )
+        if "restrictedColumns" in item and item["restrictedColumns"] is not None:
+            cfg["restricted_columns"] = _strict_str_list(
+                item["restrictedColumns"],
+                field_name=f"table_rules[{idx}].restrictedColumns",
                 max_items=MAX_FILTERS,
                 max_item_bytes=MAX_FILTER_ITEM_BYTES,
             )
@@ -721,8 +732,12 @@ def _deserialize_columns(
 
 
 def compute_content_hash(payload: dict[str, Any]) -> str:
-    """Compute a stable SHA-256 hex digest over canonical semantic entry fields."""
-    canonical = {
+    """Compute a stable SHA-256 hex digest over canonical semantic entry fields.
+
+    Preserves byte-for-byte identical hashes for legacy entries with no restricted
+    columns by omitting ``restrictedColumns`` and per-table restriction fields when empty.
+    """
+    canonical: dict[str, Any] = {
         "type": payload.get("type") or "",
         "domain": payload.get("domain") or "",
         "title": payload.get("title") or "",
@@ -740,6 +755,17 @@ def compute_content_hash(payload: dict[str, Any]) -> str:
         "space": payload.get("space") or "",
         "body": payload.get("body") or "",
     }
+    restricted_cols = payload.get("restrictedColumns") or payload.get("restricted_columns") or []
+    if restricted_cols:
+        canonical["restrictedColumns"] = restricted_cols
+    raw_table_rules_camel = payload.get("tableRules") or []
+    table_rule_restrictions = [
+        {"table": tr.get("table", ""), "restrictedColumns": tr.get("restrictedColumns")}
+        for tr in raw_table_rules_camel
+        if isinstance(tr, dict) and tr.get("restrictedColumns")
+    ]
+    if table_rule_restrictions:
+        canonical["tableRuleRestrictedColumns"] = table_rule_restrictions
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -863,13 +889,33 @@ def entry_to_atproto_record(
         max_items=MAX_FILTERS,
         max_item_bytes=MAX_FILTER_ITEM_BYTES,
     )
+    restricted_columns = _dedup_str_list(
+        _strict_metadata_str_list(
+            entry.metadata.get("restricted_columns"),
+            field_name="restricted_columns",
+            max_items=MAX_FILTERS,
+            max_item_bytes=MAX_FILTER_ITEM_BYTES,
+        ),
+        _strict_metadata_str_list(
+            entry.metadata.get("pii_columns"),
+            field_name="pii_columns",
+            max_items=MAX_FILTERS,
+            max_item_bytes=MAX_FILTER_ITEM_BYTES,
+        ),
+    )
+    if len(restricted_columns) > MAX_FILTERS:
+        raise ValueError(f"'restrictedColumns' exceeds maximum length ({MAX_FILTERS}).")
     raw_table_rules = entry.metadata.get("table_rules")
     table_rules = (
         _parse_local_table_rules(raw_table_rules) if raw_table_rules is not None else {}
     )
     effective_tables = _merge_tables(tables, table_rules)
     _validate_guardrail_scoping(
-        effective_tables, partition_by or None, required_filters or None, table_rules or None
+        effective_tables,
+        partition_by or None,
+        required_filters or None,
+        table_rules or None,
+        restricted_columns=restricted_columns or None,
     )
 
     validated_collection = validate_collection(collection)
@@ -891,6 +937,8 @@ def entry_to_atproto_record(
         record["partition_by"] = list(partition_by)
     if required_filters:
         record["required_filters"] = list(required_filters)
+    if restricted_columns:
+        record["restrictedColumns"] = list(restricted_columns)
     if table_rules:
         record["table_rules"] = _serialize_table_rules(table_rules)
 
@@ -1077,6 +1125,13 @@ def validate_lexicon_record(
         max_item_bytes=MAX_FILTER_ITEM_BYTES,
         errors=errors,
     )
+    _check_string_list(
+        record.get("restrictedColumns"),
+        field_name="restrictedColumns",
+        max_items=MAX_FILTERS,
+        max_item_bytes=MAX_FILTER_ITEM_BYTES,
+        errors=errors,
+    )
 
     parsed_table_rules: dict[str, dict[str, list[str]]] = {}
     table_rules_valid = True
@@ -1098,10 +1153,12 @@ def validate_lexicon_record(
         raw_tables = record.get("tables")
         raw_pby = record.get("partition_by")
         raw_rflt = record.get("required_filters")
+        raw_rcols = record.get("restrictedColumns")
         if (
             (raw_tables is None or all(isinstance(t, str) for t in raw_tables))
             and (raw_pby is None or (isinstance(raw_pby, list) and all(isinstance(c, str) for c in raw_pby)))
             and (raw_rflt is None or (isinstance(raw_rflt, list) and all(isinstance(c, str) for c in raw_rflt)))
+            and (raw_rcols is None or (isinstance(raw_rcols, list) and all(isinstance(c, str) for c in raw_rcols)))
         ):
             effective_tables = _merge_tables(raw_tables, parsed_table_rules)
             try:
@@ -1110,6 +1167,7 @@ def validate_lexicon_record(
                     raw_pby,
                     raw_rflt,
                     parsed_table_rules or None,
+                    restricted_columns=raw_rcols,
                 )
             except ValueError as exc:
                 errors.append(str(exc))
@@ -1176,10 +1234,15 @@ def atproto_record_to_entry_parts(
     aliases = _normalize_aliases(record.get("aliases"), strict=True)
     partition_by = _as_str_list(record.get("partition_by"))
     required_filters = _as_str_list(record.get("required_filters"))
+    restricted_columns = _dedup_str_list(_as_str_list(record.get("restrictedColumns")))
     table_rules = _deserialize_table_rules(record.get("table_rules"))
     effective_tables = _merge_tables(tables, table_rules)
     _validate_guardrail_scoping(
-        effective_tables, partition_by or None, required_filters or None, table_rules or None
+        effective_tables,
+        partition_by or None,
+        required_filters or None,
+        table_rules or None,
+        restricted_columns=restricted_columns or None,
     )
     columns = _deserialize_columns(
         record.get("columns"), expected_collection=verified_collection
@@ -1207,6 +1270,7 @@ def atproto_record_to_entry_parts(
         aliases=aliases,
         partition_by=partition_by or None,
         required_filters=required_filters or None,
+        restricted_columns=restricted_columns or None,
         table_rules=table_rules or None,
         columns=columns,
     )
@@ -2034,6 +2098,7 @@ class AtprotoKnowledgeBackend:
         aliases: list[str] | None = None,
         partition_by: list[str] | None = None,
         required_filters: list[str] | None = None,
+        restricted_columns: list[str] | None = None,
         table_rules: dict[str, dict[str, Any]] | None = None,
         columns: list[str] | dict[str, Any] | None = None,
         confidence: str = "medium",
@@ -2047,6 +2112,7 @@ class AtprotoKnowledgeBackend:
             aliases=aliases,
             partition_by=partition_by,
             required_filters=required_filters,
+            restricted_columns=restricted_columns,
             table_rules=table_rules,
             columns=columns,
             confidence=confidence,
@@ -2063,6 +2129,7 @@ class AtprotoKnowledgeBackend:
         aliases: list[str] | None = None,
         partition_by: list[str] | None = None,
         required_filters: list[str] | None = None,
+        restricted_columns: list[str] | None = None,
         table_rules: dict[str, dict[str, Any]] | None = None,
         columns: list[str] | dict[str, Any] | None = None,
         confidence: str = "medium",
@@ -2076,6 +2143,7 @@ class AtprotoKnowledgeBackend:
             aliases=aliases,
             partition_by=partition_by,
             required_filters=required_filters,
+            restricted_columns=restricted_columns,
             table_rules=table_rules,
             columns=columns,
             confidence=confidence,
