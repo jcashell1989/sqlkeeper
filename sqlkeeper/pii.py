@@ -3399,7 +3399,35 @@ def _restore_source_func_names(
                 isinstance(cur.parent, exp.Paren)
                 and (cur.parent.meta or {}).get("duckdb_unary_plus")
             ):
-                return _wrap_duckdb_uplus_at_offset(cur, (cur.meta or {}).get("start"))
+                eff_lit_start = (cur.meta or {}).get("start")
+                if (
+                    eff_lit_start is None
+                    and isinstance(cur.this, str)
+                    and cur.this.startswith(".")
+                    and isinstance(cur.parent, exp.Binary)
+                    and cur.parent.this is cur
+                    and cur.parent.expression is not None
+                    and "+" in source_sql
+                ):
+                    r_sib_s, _ = _node_source_span(cur.parent.expression)
+                    if r_sib_s is not None and 0 < r_sib_s <= sql_len:
+                        try:
+                            from sqlglot.dialects.dialect import Dialect
+                            from sqlglot.tokens import TokenType
+
+                            pre_sib = Dialect.get_or_raise(dialect).tokenize(source_sql[:r_sib_s])
+                            frac_target = cur.this[1:]
+                            for idx_s in range(len(pre_sib) - 1, 0, -1):
+                                if (
+                                    pre_sib[idx_s].token_type == TokenType.NUMBER
+                                    and pre_sib[idx_s].text == frac_target
+                                    and pre_sib[idx_s - 1].token_type == TokenType.DOT
+                                ):
+                                    eff_lit_start = pre_sib[idx_s - 1].start
+                                    break
+                        except Exception:
+                            pass
+                return _wrap_duckdb_uplus_at_offset(cur, eff_lit_start)
             return cur
         if (
             dialect == "duckdb"
@@ -3573,12 +3601,14 @@ def _restore_source_func_names(
                 )
                 seen_refs: set[str] = set()
                 resolved_ok = False
+                win_defs_used: list[exp.Window] = []
                 while ref_name and ref_name not in seen_refs and len(seen_refs) < 8:
                     seen_refs.add(ref_name)
                     w_def = named_windows.get(ref_name)
                     if w_def is None:
                         break
                     resolved_ok = True
+                    win_defs_used.append(w_def)
                     if not cur.args.get("partition_by") and w_def.args.get("partition_by"):
                         pb_copy = [
                             _rewrite_bottom_up(p.copy()) for p in w_def.args.get("partition_by")
@@ -3600,6 +3630,74 @@ def _restore_source_func_names(
                 if resolved_ok:
                     cur.set("alias", None)
                     cur.meta["duckdb_expanded_named_window"] = True
+                    # Verify unary `+` and numeric-underscore invariants inside expanded WINDOW clauses.
+                    try:
+                        from sqlglot.dialects.dialect import Dialect
+                        from sqlglot.tokens import TokenType
+
+                        d_inst_wn = Dialect.get_or_raise(dialect)
+                        uplus_prev_wn = _duckdb_unary_plus_prev_tokens()
+                        win_uplus_total = 0
+                        win_invalid_u = False
+                        for wd in win_defs_used:
+                            wd_end = (wd.this.meta or {}).get("end") if wd.this is not None else None
+                            if not isinstance(wd_end, int) or not (0 <= wd_end < sql_len):
+                                continue
+                            after_wd = d_inst_wn.tokenize(source_sql[wd_end + 1 :])
+                            wi = 0
+                            while wi < len(after_wd) and after_wd[wi].token_type != TokenType.L_PAREN:
+                                wi += 1
+                            if wi >= len(after_wd):
+                                continue
+                            w_dep_n = 0
+                            wd_toks: list[Any] = []
+                            while wi < len(after_wd):
+                                tw = after_wd[wi]
+                                if tw.token_type == TokenType.L_PAREN:
+                                    w_dep_n += 1
+                                    if w_dep_n > 1:
+                                        wd_toks.append(tw)
+                                elif tw.token_type == TokenType.R_PAREN:
+                                    w_dep_n -= 1
+                                    if w_dep_n == 0:
+                                        break
+                                    wd_toks.append(tw)
+                                else:
+                                    wd_toks.append(tw)
+                                wi += 1
+                            for k_w, tw in enumerate(wd_toks):
+                                if tw.token_type == TokenType.PLUS and (
+                                    k_w == 0
+                                    or wd_toks[k_w - 1].token_type in uplus_prev_wn
+                                    or wd_toks[k_w - 1].token_type in (TokenType.ROWS, TokenType.RANGE)
+                                    or wd_toks[k_w - 1].text.upper() == "GROUPS"
+                                ):
+                                    win_uplus_total += 1
+                                elif tw.token_type == TokenType.NUMBER:
+                                    s_abs = wd_end + 1 + tw.start
+                                    e_abs = wd_end + 1 + tw.end
+                                    if 0 <= s_abs <= e_abs < sql_len:
+                                        raw_wn = source_sql[s_abs : e_abs + 1]
+                                        if (
+                                            "_" in raw_wn
+                                            and _DUCKDB_VALID_NUM_LITERAL_RE.match(raw_wn) is None
+                                        ):
+                                            win_invalid_u = True
+                        restored_win_uplus = sum(
+                            1
+                            for clause_n in (
+                                *(cur.args.get("partition_by") or ()),
+                                cur.args.get("order"),
+                                cur.args.get("spec"),
+                            )
+                            if isinstance(clause_n, exp.Expression)
+                            for p_w in clause_n.find_all(exp.Paren)
+                            if (p_w.meta or {}).get("duckdb_unary_plus")
+                        )
+                        if win_invalid_u or restored_win_uplus < win_uplus_total:
+                            cur.meta["duckdb_window_ambiguous"] = True
+                    except Exception:
+                        pass
                 else:
                     cur.meta["duckdb_window_ambiguous"] = True
             return _hoist_duckdb_uplus_from_this(cur)
@@ -3663,7 +3761,10 @@ def _restore_source_func_names(
                                 skip_dash_n -= 1
                             else:
                                 uplus_neg = _count_leading_unary_plus(
-                                    pre_n, idx_n - 1, _duckdb_unary_plus_prev_tokens()
+                                    pre_n,
+                                    idx_n - 1,
+                                    _duckdb_unary_plus_prev_tokens(),
+                                    allow_window_frame=_is_window_spec_bound(cur),
                                 )
                                 if uplus_neg > 0:
                                     return _wrap_duckdb_synthetic_uplus(cur, uplus_neg)
@@ -3723,7 +3824,10 @@ def _restore_source_func_names(
                                 skip_case -= 1
                             else:
                                 uplus_cs = _count_leading_unary_plus(
-                                    pre_cs, idx_cs - 1, _duckdb_unary_plus_prev_tokens()
+                                    pre_cs,
+                                    idx_cs - 1,
+                                    _duckdb_unary_plus_prev_tokens(),
+                                    allow_window_frame=_is_window_spec_bound(cur),
                                 )
                                 if uplus_cs > 0:
                                     return _wrap_duckdb_synthetic_uplus(cur, uplus_cs)
@@ -4006,6 +4110,7 @@ def _restore_source_func_names(
                                                     pre_c,
                                                     idx_c - 2,
                                                     _duckdb_unary_plus_prev_tokens(),
+                                                    allow_window_frame=_is_window_spec_bound(cur),
                                                 )
                                                 if uplus_c > 0:
                                                     return _wrap_duckdb_synthetic_uplus(
@@ -4141,7 +4246,10 @@ def _restore_source_func_names(
                                         ):
                                             check_idx -= 1
                                         uplus_a = _count_leading_unary_plus(
-                                            pre_a, check_idx, _duckdb_unary_plus_prev_tokens()
+                                            pre_a,
+                                            check_idx,
+                                            _duckdb_unary_plus_prev_tokens(),
+                                            allow_window_frame=_is_window_spec_bound(cur),
                                         )
                                         if uplus_a > 0:
                                             return _wrap_duckdb_synthetic_uplus(cur, uplus_a)
@@ -5084,11 +5192,32 @@ def _unaliased_expr_name_groups(
         dialect == "duckdb"
         and proj_tokens is None
         and source_sql
-        and "+" in source_sql
-        and _node_source_span(expr) == (None, None)
         and ambiguous_out is not None
     ):
-        ambiguous_out.append(True)
+        if "+" in source_sql and _node_source_span(expr) == (None, None):
+            ambiguous_out.append(True)
+        elif "_" in source_sql and any(
+            isinstance(lit, exp.Literal)
+            and not lit.is_string
+            and (lit.meta or {}).get("start") is None
+            for lit in expr.find_all(exp.Literal)
+        ):
+            try:
+                from sqlglot.dialects.dialect import Dialect
+                from sqlglot.tokens import TokenType
+
+                src_len_f = len(source_sql)
+                for tok_f in Dialect.get_or_raise(dialect).tokenize(source_sql):
+                    if (
+                        tok_f.token_type == TokenType.NUMBER
+                        and 0 <= tok_f.start <= tok_f.end < src_len_f
+                    ):
+                        raw_nf = source_sql[tok_f.start : tok_f.end + 1]
+                        if "_" in raw_nf and _DUCKDB_VALID_NUM_LITERAL_RE.match(raw_nf) is None:
+                            ambiguous_out.append(True)
+                            break
+            except Exception:
+                pass
     expanded = _add_sql_forms(restored_expr, already_restored=True)
 
     # Unwrap outer parentheses for engine-default naming rules (never strip DuckDB unary `+`).
