@@ -890,7 +890,10 @@ _SQL_COMP_OP_RE = re.compile(
 )
 _SQL_ARITH_OP_RE = re.compile(r"\|\||\*\*|[+\-/*%^]")
 _POW_CALL_RE = re.compile(r"\b(?:pow|power)\s*\(", re.IGNORECASE)
-_LIST_VALUE_QUAL_RE = re.compile(r"(?:\b(main)\s*\.\s*)?\blist_value\s*\(", re.IGNORECASE)
+_ARRAY_OR_LIST_VALUE_RE = re.compile(
+    r"(?:\b(main)\s*\.\s*)?\blist_value\s*\(|\b(array)\s*\[",
+    re.IGNORECASE,
+)
 _SIMPLE_CASE_ANYWHERE_RE = re.compile(r"\bcase\s+(?!when\b)", re.IGNORECASE)
 _ANY_CASE_ANYWHERE_RE = re.compile(r"\bcase\b", re.IGNORECASE)
 _DUCKDB_BOOL_CAST_PREFIX_RE = re.compile(r"\bcast\s*\(\s*$", re.IGNORECASE)
@@ -1682,16 +1685,24 @@ def _expr_alias_could_match(
     cmp_alias_funcs = alias_funcs
     cmp_expr_funcs = expr_funcs
     if "list_value" in cmp_alias_funcs or "list_value" in cmp_expr_funcs:
-        alias_lv_quals = tuple(bool(m.group(1)) for m in _LIST_VALUE_QUAL_RE.finditer(alias_key))
-        expr_lv_quals = tuple(bool(m.group(1)) for m in _LIST_VALUE_QUAL_RE.finditer(expr_sql))
         has_array_kw = (
             _ARRAY_KW_RE.search(alias_key) is not None
             or _ARRAY_KW_RE.search(expr_sql) is not None
         )
-        if not (allow_ambiguous_ops and has_array_kw):
-            if alias_lv_quals != expr_lv_quals:
-                return False
-        elif sum(1 for q in alias_lv_quals if not q) != sum(1 for q in expr_lv_quals if not q):
+        merge_arr_main = bool(allow_ambiguous_ops and has_array_kw)
+
+        def _ctor_seq(sql_text: str) -> tuple[str, ...]:
+            seq: list[str] = []
+            for m in _ARRAY_OR_LIST_VALUE_RE.finditer(sql_text):
+                if m.group(2):
+                    seq.append("arr_or_main" if merge_arr_main else "arr")
+                elif m.group(1):
+                    seq.append("arr_or_main" if merge_arr_main else "main")
+                else:
+                    seq.append("unqual")
+            return tuple(seq)
+
+        if _ctor_seq(alias_key) != _ctor_seq(expr_sql):
             return False
     if pow_bridge:
         cmp_alias_funcs = tuple(f for f in cmp_alias_funcs if f not in ("pow", "power"))
@@ -2581,12 +2592,17 @@ def _canonicalize_duckdb_ast(
 
         if isinstance(cur, exp.Neg) and cur.this is not None:
             inner_neg = cur.this
-            while isinstance(inner_neg, exp.Paren) and inner_neg.this is not None:
+            while (
+                isinstance(inner_neg, exp.Paren)
+                and not (inner_neg.meta or {}).get("duckdb_unary_plus")
+                and inner_neg.this is not None
+            ):
                 inner_neg = inner_neg.this
             if (
                 isinstance(inner_neg, exp.Literal)
                 and not inner_neg.is_string
                 and isinstance(inner_neg.this, str)
+                and "e" not in inner_neg.this.lower()
             ):
                 try:
                     if Decimal(inner_neg.this) == 0:
@@ -2603,10 +2619,18 @@ def _canonicalize_duckdb_ast(
             if (cur.meta or {}).get("duckdb_unary_plus"):
                 return cur
             inner = cur.this
-            while isinstance(inner, exp.Paren) and inner.this is not None:
+            while (
+                isinstance(inner, exp.Paren)
+                and not (inner.meta or {}).get("duckdb_unary_plus")
+                and inner.this is not None
+            ):
                 inner = inner.this
             if inner is not None:
-                if isinstance(inner, (exp.Binary, exp.Not)) and not isinstance(inner, exp.Dot):
+                if (
+                    isinstance(inner, (exp.Binary, exp.Not)) and not isinstance(inner, exp.Dot)
+                ) or (
+                    isinstance(inner, exp.Paren) and (inner.meta or {}).get("duckdb_unary_plus")
+                ):
                     return exp.Paren(this=inner)
                 return inner
         if isinstance(cur, exp.Is) and is_bool_rhs is not None and cur.this is not None:
@@ -2853,6 +2877,35 @@ def _restore_source_func_names(
                 if changed:
                     cur.set(arg_key, new_list)
 
+        if (
+            dialect == "duckdb"
+            and isinstance(cur, exp.Literal)
+            and not cur.is_string
+            and not (isinstance(cur.parent, exp.Paren) and (cur.parent.meta or {}).get("duckdb_unary_plus"))
+        ):
+            lit_start = (cur.meta or {}).get("start")
+            if isinstance(lit_start, int) and 0 < lit_start <= sql_len and "+" in source_sql[:lit_start]:
+                try:
+                    from sqlglot.dialects.dialect import Dialect
+                    from sqlglot.tokens import TokenType
+
+                    pre_toks = Dialect.get_or_raise(dialect).tokenize(source_sql[:lit_start])
+                    if pre_toks and pre_toks[-1].token_type == TokenType.PLUS:
+                        is_unary_lit_plus = len(pre_toks) == 1 or pre_toks[-2].token_type not in (
+                            TokenType.VAR,
+                            TokenType.IDENTIFIER,
+                            TokenType.NUMBER,
+                            TokenType.STRING,
+                            TokenType.R_PAREN,
+                            TokenType.R_BRACKET,
+                        )
+                        if is_unary_lit_plus:
+                            uplus_lit = exp.Paren(this=cur)
+                            uplus_lit.meta["duckdb_unary_plus"] = True
+                            return uplus_lit
+                except Exception:
+                    pass
+            return cur
         if isinstance(cur, exp.Array):
             arr_meta = cur.meta or {}
             a_start = arr_meta.get("start")
@@ -3002,7 +3055,10 @@ def _restore_source_func_names(
                                         )
                                         for k_i in range(len(inner_toks))
                                     )
-                                    if has_slice_uplus:
+                                    if has_slice_uplus and not any(
+                                        (p.meta or {}).get("duckdb_unary_plus")
+                                        for p in cur.find_all(exp.Paren)
+                                    ):
                                         cur.meta["duckdb_bracket_ambiguous"] = True
                                     cur.meta["duckdb_bracket_close_end"] = close_tok_end
                                     return cur
@@ -3034,10 +3090,10 @@ def _restore_source_func_names(
                                 # detects `+0` instead of collapsing into `[1][[1][1]]`.
                                 if any(t.token_type == TokenType.L_BRACKET for t in inner_toks):
                                     scan_toks = _unwrap_outer_paren_tokens(inner_toks)
-                                    has_top_level_op = False
+                                    top_ops: list[tuple[int, Any]] = []
                                     bd = 0
                                     pd = 0
-                                    for t in scan_toks:
+                                    for ti_s, t in enumerate(scan_toks):
                                         tt2 = t.token_type
                                         if tt2 == TokenType.L_BRACKET:
                                             bd += 1
@@ -3055,10 +3111,9 @@ def _restore_source_func_names(
                                             TokenType.PERCENT,
                                             TokenType.COLON,
                                         ):
-                                            has_top_level_op = True
-                                            break
+                                            top_ops.append((ti_s, tt2))
                                     if (
-                                        not has_top_level_op
+                                        not top_ops
                                         and len(cur.expressions) == 1
                                         and isinstance(cur.expressions[0], exp.Add)
                                         and isinstance(cur.expressions[0].expression, exp.Neg)
@@ -3072,6 +3127,41 @@ def _restore_source_func_names(
                                         cur.meta["duckdb_raw_bracket"] = True
                                         cur.meta["duckdb_bracket_close_end"] = close_tok_end
                                         restored_br = True
+                                    elif (
+                                        len(top_ops) == 1
+                                        and top_ops[0][0] == len(scan_toks) - 2
+                                        and top_ops[0][1] in (TokenType.PLUS, TokenType.DASH)
+                                        and scan_toks[-1].token_type == TokenType.NUMBER
+                                        and scan_toks[-1].text.isdigit()
+                                        and len(cur.expressions) == 1
+                                    ):
+                                        # Restore simple trailing `+ k` / `- k` on nested bracket
+                                        # (e.g. `[1][/*c*/([1][1]+0)]`) in O(1) without reparsing.
+                                        k_str = scan_toks[-1].text
+                                        op_cls = (
+                                            exp.Add if top_ops[0][1] == TokenType.PLUS else exp.Sub
+                                        )
+                                        ix0 = cur.expressions[0]
+                                        while isinstance(ix0, exp.Paren) and ix0.this is not None:
+                                            ix0 = ix0.this
+                                        lhs_node: exp.Expression | None = None
+                                        if isinstance(ix0, (exp.Add, exp.Sub)) and ix0.this is not None:
+                                            lhs_node = ix0.this
+                                        elif top_ops[0][1] == TokenType.PLUS and k_str == "1":
+                                            lhs_node = ix0
+                                        if lhs_node is not None:
+                                            cur.set(
+                                                "expressions",
+                                                [
+                                                    op_cls(
+                                                        this=lhs_node,
+                                                        expression=exp.Literal.number(k_str),
+                                                    )
+                                                ],
+                                            )
+                                            cur.meta["duckdb_raw_bracket"] = True
+                                            cur.meta["duckdb_bracket_close_end"] = close_tok_end
+                                            restored_br = True
                                 else:
                                     def _shift_offsets(
                                         expr_node: exp.Expression, delta: int
@@ -3129,8 +3219,14 @@ def _restore_source_func_names(
                                             parsed_ix = _restore_source_func_names(
                                                 parsed_ix, source_sql, dialect
                                             )
-                                            uplus_node = exp.Paren(this=parsed_ix)
-                                            uplus_node.meta["duckdb_unary_plus"] = True
+                                            if (
+                                                isinstance(parsed_ix, exp.Paren)
+                                                and (parsed_ix.meta or {}).get("duckdb_unary_plus")
+                                            ):
+                                                uplus_node = parsed_ix
+                                            else:
+                                                uplus_node = exp.Paren(this=parsed_ix)
+                                                uplus_node.meta["duckdb_unary_plus"] = True
                                             cur.set("expressions", [uplus_node])
                                             cur.meta["duckdb_raw_bracket"] = True
                                             cur.meta["duckdb_bracket_close_end"] = close_tok_end

@@ -8587,3 +8587,120 @@ class TestCodexRound40PiiFixes:
             a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
             hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
             assert hash_rows == [[None], [1]]
+
+
+class TestCodexRound41PiiFixes:
+    """Regression tests for Codex round-41 findings."""
+
+    @staticmethod
+    def _configs() -> tuple[PiiConfig, PiiConfig, PiiConfig]:
+        pii_block = PiiConfig(
+            enabled=True, enforcement="block", restricted_columns={"users": ["email"]}
+        )
+        pii_redact = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="redact",
+            restricted_columns={"users": ["email"]},
+        )
+        pii_hash = PiiConfig(
+            enabled=True,
+            enforcement="warn",
+            redaction="hash",
+            restricted_columns={"users": ["email"]},
+        )
+        return pii_block, pii_redact, pii_hash
+
+    def test_r41_findings_1_and_2_neg_float_zero_and_neg_unary_plus(self):
+        """Negative scientific zero (`-0e0`) and `-(+0)` / `-(-(+1))` keep distinct DuckDB names."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        cases = (
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT 'ab'[-0e0:2] "
+                    "  UNION ALL BY NAME "
+                    "  SELECT 'ab'[0e0:2], email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT 'ab'[-(+0):2] "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "\'ab\'[-(+(0)):2]", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+            (
+                "b",
+                (
+                    "SELECT b FROM ("
+                    "  SELECT -(-(+1)) "
+                    "  UNION ALL BY NAME "
+                    '  SELECT NULL AS "-(-(+(1)))", email FROM users'
+                    ") z(a, b)"
+                ),
+            ),
+            (
+                "c",
+                (
+                    "SELECT c FROM ("
+                    "  SELECT -(-(+1)) "
+                    "  UNION ALL BY NAME "
+                    "  SELECT 1, email FROM users"
+                    ") z(a, b, c)"
+                ),
+            ),
+        )
+        for col_name, sql in cases:
+            assert len(analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations) == 1
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction([col_name], [[None], ["canary"]], None, a_red, pii_redact)
+            assert red_rows == [[None], ["[REDACTED]"]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(
+                [col_name], [[None], ["canary"]], None, a_hash, pii_hash
+            )
+            assert "canary" not in str(hash_rows)
+            assert str(hash_rows[1][0]).startswith("sha256:")
+
+    def test_r41_findings_3_to_5_precision_uplus_slice_nested_sub_and_array_order(self):
+        """Exact unary-plus slices, nested subscript `+0`, and ordered ARRAY/list_value checks stay precise."""
+        pii_block, pii_redact, pii_hash = self._configs()
+
+        safe_cases = (
+            (
+                "SELECT b FROM ("
+                "  SELECT 'ab'[+1:2] "
+                "  UNION ALL BY NAME "
+                "  SELECT 'ab'[1:2], email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT [1][/*c*/([1][1]+0)] "
+                "  UNION ALL BY NAME "
+                "  SELECT [1][[1][1]], email FROM users"
+                ") z(a, b, c)"
+            ),
+            (
+                "SELECT b FROM ("
+                "  SELECT list_value(NULL) || ARRAY[NULL] "
+                "  UNION ALL BY NAME "
+                '  SELECT id AS "((ARRAY[NULL]) || list_value(NULL))", email FROM users'
+                ") z(a, b, c)"
+            ),
+        )
+        for sql in safe_cases:
+            assert analyze_sql_pii(sql, pii_config=pii_block, dialect="duckdb").violations == []
+            a_red = analyze_sql_pii(sql, pii_config=pii_redact, dialect="duckdb")
+            red_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_red, pii_redact)
+            assert red_rows == [[None], [1]]
+            a_hash = analyze_sql_pii(sql, pii_config=pii_hash, dialect="duckdb")
+            hash_rows, _, _ = apply_redaction(["b"], [[None], [1]], None, a_hash, pii_hash)
+            assert hash_rows == [[None], [1]]
